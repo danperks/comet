@@ -63,7 +63,7 @@
 	<key>NSCameraUsageDescription</key>
 	<string>Take photos to attach to messages.</string>
 	<key>NSLocalNetworkUsageDescription</key>
-	<string>Terminals connect straight to your computer on the same network, so typing shows up without a round trip through the cloud.</string>
+	<string>Connect to a Zeron server on your local network, and let terminals reach your computer directly so typing shows up without a round trip through the cloud.</string>
 	<key>UILaunchScreen</key>
 	<dict>
 		<key>UIColorName</key>

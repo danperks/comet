@@ -48,6 +48,11 @@ local UserMessage = require("@self/user_message")
 local Lightbox = require("@self/lightbox")
 local ReplyPicture = require("@self/reply_picture")
 local Visual = require("@self/visual")
+-- Forge: blocks the app draws itself (an Agent's `ask_human` card, a chat a
+-- call started), built by what it registered (ds/forge_blocks).
+local ForgeBlocks = require("@self/forge_blocks")
+-- Forge: the level of tool calls and thinking it shows (transcript-density).
+local Density = require("@self/forge_density")
 local Activity = require("@self/activity")
 local status = require("@self/status")
 local Working = require("@self/working")
@@ -59,6 +64,10 @@ local SelectionMenu = require("@self/selection_menu")
 local Rail = require("@self/rail")
 local motion = require("@self/motion")
 local locale = require("@self/locale")
+-- Forge: the line over a message another chat sent (ds/forge_agent_line).
+local AgentLine = require("@self/forge_agent_line")
+-- Forge: a message Stop cancelled before it ran (ds/forge_not_sent).
+local NotSent = require("@self/forge_not_sent")
 
 export type Tool = Activity.Tool
 export type Message = {
@@ -108,8 +117,13 @@ export type Message = {
 	to: string?,
 	from_mark: Mark.Name?,
 	to_mark: Mark.Name?,
-	-- A person's that another chat sent: which, and its title when it was sent.
-	sender: { chat: string, title: string }?,
+	-- A person's that another chat sent: which, and its title when it was sent
+	-- (Forge: and `reply`, its turn's reply Zeron delivered, not a message it
+	-- sent).
+	sender: { chat: string, title: string, reply: boolean? }?,
+	-- Forge: a person's that Stop cancelled before it ran. It stays, dimmed,
+	-- with why and "Send again" under it (`on_retry`, ds/forge_not_sent).
+	not_sent: boolean?,
 }
 
 export type Props = {
@@ -189,17 +203,22 @@ export type Props = {
 	-- names, a prompt's file mention): what opens it. Without it, it's
 	-- styled only.
 	open_link: ((target: string) -> ())?,
-	-- A chat as it's listed now: its title and agent's mark. Nil for one that
-	-- isn't listed, which a message from it can't open.
-	chat_of: ((id: string) -> { title: string, mark: Mark.Name? }?)?,
+	-- A chat as it's listed now: its title and agent's mark (Forge: and the
+	-- Agent it coordinates). Nil for one that isn't listed, which a message
+	-- from it can't open.
+	chat_of: ((id: string) -> AgentLine.Listed?)?,
 	-- What pressing `Message from Chat` does: opens that chat beside this one.
 	open_sender: ((chat: string, title: string) -> ())?,
+	-- Forge: what the app puts under the conversation's last row, within the
+	-- measure (the running side chats' card, screens/chat/forge_running_children).
+	-- Made with the row that's last; a node of no height while it says nothing.
+	tail: (() -> Node)?,
 	-- Those links' context menus where they aren't the web's (ds/markdown's
 	-- `link_menu`).
 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
 	-- What a link is drawn as: one of the chat's files or its agent's
 	-- skills, as a chip (ds/markdown `link_chip`).
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	link_chip: ((target: string) -> Markdown.LinkChip?)?,
 	-- A find over the conversation (screens/chat/find): its matches marked
 	-- in every message, the current one's message scrolled to and its block
 	-- into view. `current().row` is its message's place in `messages`.
@@ -223,7 +242,8 @@ export type Draft = { id: string, text: string, part: string?, part_text: string
 -- its own blocks, opened.
 export type Block = {
 	id: string,
-	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images",
+	-- (Forge: or a kind ds/forge_blocks has a builder for.)
+	kind: "text" | "tools" | "work" | "visual" | "display_failed" | "images" | "forge_ask" | "forge_started" | "forge_sign_in",
 	text: string?,
 	-- Pictures an agent showed (`show_image`, a generated image), one after
 	-- another: each a path on the chat's host and its name (ds/reply_picture).
@@ -239,6 +259,9 @@ export type Block = {
 	summary: string?,
 	live: boolean?,
 	blocks: { Block }?,
+	-- Forge: a group's call that In progress shows under it, closed, when
+	-- that isn't its last (src/chat/density.rs).
+	forge_shown: string?,
 }
 
 -- Rows not yet measured: about a short message.
@@ -273,6 +296,11 @@ local ROW_ESTIMATE: any = {
 							tools = { height = 38 },
 							work = { height = 38 },
 							display_failed = { height = 36 },
+							-- (Forge: an ask's card, a started chat's line, a
+							-- signed-out agent's sign-in card.)
+							forge_ask = { height = 128 },
+							forge_started = { height = 24 },
+							forge_sign_in = { height = 68 },
 						},
 						default = { height = 320 },
 					},
@@ -444,73 +472,8 @@ local function seam(m: Message): Node
 	}
 end
 
--- A message another chat sent: `Message from [mark] Chat`, muted, on the right
--- over its bubble (Zeron's `render_agent_sender`). The chat's title as it is
--- now, and a click opens it in the panel; one that isn't listed reads as it
--- did when sent.
-local function sender_line(m: Message, props: Props): Node
-	local from = m.sender :: { chat: string, title: string }
-	local function now(): { title: string, mark: Mark.Name? }?
-		return if props.chat_of then props.chat_of(from.chat) else nil
-	end
-	return ui.presence(function(): string
-		local c = now()
-		return if c then `known:{c.mark or ""}` else "unknown"
-	end, function(kind: string): Node
-		local known = kind ~= "unknown"
-		local c = now()
-		local mark = if c then c.mark else nil
-		local line: { [any]: any } = {
-			gap = ui.raw(6, "Zeron's caption gap"),
-			items = "center",
-			min_w = 0,
-			max_w = "80%",
-			text_size = "$font.size.md",
-			color = "$text.secondary",
-			selectable = false,
-			ui.text { locale.t("ds.transcript.message_from"), shrink = 0 },
-			ui.row {
-				gap = ui.raw(5, "Zeron's caption mark-to-name gap"),
-				items = "center",
-				min_w = 0,
-				ui.div {
-					aria_hidden = true,
-					if mark then Mark { name = mark, size = 14, bare = true } else Icon { name = "chat-round-line", size = 14 },
-				},
-				ui.text {
-					function(): string
-						local live = now()
-						return if live then live.title else from.title
-					end,
-					literal = true,
-					truncate = true,
-					weight = "$font.weight.medium",
-				},
-			},
-		}
-		if known then
-			line.label = function(): string
-				local live = now()
-				return `{locale.s("ds.transcript.message_from")} {if live then live.title else from.title}`
-			end
-			line.cursor = "pointer"
-			-- (A line of text that opens, not a control: no box of its own.)
-			line.h, line.px, line.py, line.bg = "auto" :: any, 0, 0, "#00000000"
-			line.hover = { color = "$text.primary" }
-			line.active = { color = "$text.primary" }
-			line.on_click = function()
-				if props.open_sender then
-					local live = now()
-					props.open_sender(from.chat, if live then live.title else from.title)
-				elseif props.open_link then
-					props.open_link(`zeron-chat:{from.chat}`)
-				end
-			end
-			return ui.row { w_full = true, justify = "end", ui.button(line) }
-		end
-		return ui.row { w_full = true, justify = "end", ui.row(line) }
-	end, { w_full = true, pb = ui.raw(6, "Zeron's USER_CAPTION_GAP") })
-end
+-- A message another chat sent is ds/forge_agent_line's (Forge): one line,
+-- `Message from [mark] Chat ⌄`, that folds its words under it.
 
 -- A reply's row: its tools, its text, and while it waits for either, that it
 -- is working.
@@ -690,6 +653,13 @@ type View = {
 	open_subagent: ((sub: any) -> ())?,
 	-- A message text's find (its key: `<id>:u`, `<id>:<block>`, `<id>:r`).
 	find: ((key: string) -> any)?,
+	-- Forge: Props' `chat_of` and `open_sender`, for a block that names a
+	-- chat (ds/forge_blocks).
+	chat_of: ((id: string) -> AgentLine.Listed?)?,
+	open_chat: ((chat: string, title: string) -> ())?,
+	-- Forge: the group of tools the transcript's level singles out, as
+	-- `<message>:<block>` (`Transcript`'s `latest_group`).
+	forge_latest: (() -> string?)?,
 }
 
 -- A reply's thought being written, for its row (ds/activity's `thought`): the
@@ -793,6 +763,12 @@ local function guess_block(b: Block): number
 		return math.max(24, h - 16)
 	elseif b.kind == "tools" or b.kind == "work" then
 		return if b.live then 26 * math.max(1, #(b.tools or {})) else 26
+	elseif b.kind == "forge_ask" then
+		return 128
+	elseif b.kind == "forge_started" then
+		return 24
+	elseif b.kind == "forge_sign_in" then
+		return 68
 	end
 	return 240
 end
@@ -821,8 +797,22 @@ end
 local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, draft: State<Draft>?, view: View?, aside: boolean?): Node
 	local function block(b: Block, brow: State<Block>): Node
 		if b.kind == "tools" or b.kind == "work" then
+			local group = `{m.id}:{b.id}`
+			local latest = if view then view.forge_latest else nil
 			return Activity {
-				key = `{m.id}:{b.id}`,
+				key = group,
+				-- Forge: a group of tools opens as the level says
+				-- (ds/forge_density); a compact reply's work as it did.
+				forge = if latest and b.kind == "tools"
+					then {
+						latest = function(): boolean
+							return latest() == group
+						end,
+						shown = function(): string?
+							return brow:get().forge_shown
+						end,
+					}
+					else nil,
 				open_subagent = if view then view.open_subagent else nil,
 				pictures = if view then view.shown_pictures else nil,
 				-- (A long group builds only what's near the view, as a long
@@ -852,6 +842,21 @@ local function blocks_of(list: () -> { Block }, m: Message, now: () -> Message, 
 					end
 					else nil,
 			}
+		end
+		-- Forge: a block the app draws itself (ds/forge_blocks). One its
+		-- builder draws nothing for is its words (a signed-out agent's
+		-- error, in a chat nobody can sign in from).
+		local own = ForgeBlocks.builder(b.kind)
+		local drawn = if own
+			then own(b, brow, {
+				message = m.id,
+				chat_of = if view then view.chat_of else nil,
+				open_chat = if view then view.open_chat else nil,
+				open_link = if view then view.open else nil,
+			})
+			else nil
+		if drawn then
+			return drawn
 		end
 		-- An agent's visual: built once, followed by the host (src/visuals.rs).
 		if b.kind == "visual" then
@@ -1451,6 +1456,58 @@ local function Transcript(props: Props): Node
 	end)
 	local count = ui.computed(function(): number
 		return messages:len()
+	end)
+	-- Forge (transcript-density): the group of tools the level singles out,
+	-- as `<message>:<block>`. Full: the conversation's latest group, which
+	-- stays open (looked for `Density.REACH` messages back from its end).
+	-- In progress: the group that ends the conversation, which shows the call
+	-- it's at under its line. Summary and Expanded single none out. (A
+	-- message at a time, from the end: never the whole list.)
+	local asked: { [string]: { runs: any, id: string?, trailing: boolean } } = {}
+	local function last_group_of(m: Message): (string?, boolean)
+		if m.blocks then
+			return Density.last_group(m.blocks)
+		end
+		if not m.runs then
+			return nil, false
+		end
+		-- (A long settled reply's blocks are the host's: asked, once for
+		-- the runs it says.)
+		local was = asked[m.id]
+		if was and was.runs == m.runs then
+			return was.id, was.trailing
+		end
+		local ok, said = pcall(ui.call_sync, "chat.forge_last_group", m.id)
+		local found = ok and type(said) == "table"
+		local now = { runs = m.runs, id = if found then said.id else nil, trailing = found and said.trailing == true }
+		asked[m.id] = now
+		return now.id, now.trailing
+	end
+	local latest_group = ui.computed(function(): string?
+		local level = Density.level()
+		local n = messages:len()
+		if level == "in-progress" then
+			local last = if n > 0 then messages:at(n) else nil
+			if last and last.role == "assistant" then
+				local id, trailing = last_group_of(last)
+				if id and trailing then
+					return `{last.id}:{id}`
+				end
+			end
+			return nil
+		elseif level ~= "default" then
+			return nil
+		end
+		for i = n, math.max(1, n - Density.REACH + 1), -1 do
+			local m = messages:at(i)
+			if m and m.role == "assistant" then
+				local id = last_group_of(m)
+				if id then
+					return `{m.id}:{id}`
+				end
+			end
+		end
+		return nil
 	end)
 
 	-- How long the conversation is, for its scrollbar: the rail over the
@@ -2522,6 +2579,25 @@ local function Transcript(props: Props): Node
 		local function hovered(): boolean
 			return hover:get() == m.id
 		end
+		-- A person's words: their bubble.
+		local function bubble(): Node
+			return UserMessage {
+				id = m.id,
+				text = m.text,
+				attachments = m.attachments,
+				-- (Its pictures follow the message: sent from here,
+				-- this Mac's files, then the chat's copies.)
+				now = function(): any
+					return state:get()
+				end,
+				open = props.open_link,
+				link_menu = props.link_menu,
+				pictures = props.sent_pictures,
+				find = if find_for then find_for(`{m.id}:u`) else nil,
+				-- (Forge: dimmed, one Stop cancelled before it ran.)
+				opacity = NotSent.dim(state),
+			}
+		end
 		if mine or m.role == "switch" then
 			tops[m.id] = outer
 			ui.on_cleanup(function()
@@ -2540,7 +2616,8 @@ local function Transcript(props: Props): Node
 		ui.on_cleanup(function()
 			runways[m.id] = nil
 		end)
-		return ui.row {
+		-- (A column: under the message, on the last row, the app's `tail`.)
+		return ui.column {
 			ref = outer,
 			on_wheel = wheeled,
 			on_resize = function(size: { w: number, h: number })
@@ -2558,8 +2635,7 @@ local function Transcript(props: Props): Node
 				end
 			end,
 			w_full = true,
-			justify = "center",
-			items = "start",
+			items = "center",
 			px = if props.side then ui.raw(props.side, "a little wider than the composer") else "$space.5",
 			pt = function(): number
 				return ui.raw(pt(), "Zeron's gaps over a message (transcript.rs top_gap_for)")
@@ -2605,26 +2681,33 @@ local function Transcript(props: Props): Node
 						class = "message message-user",
 						provide = { message = m.id },
 						w_full = true,
-						if m.sender then sender_line(m, props) else nil,
-						UserMessage {
-							id = m.id,
-							text = m.text,
-							attachments = m.attachments,
-							-- (Its pictures follow the message: sent from here,
-							-- this Mac's files, then the chat's copies.)
-							now = function(): any
-								return state:get()
-							end,
-							open = props.open_link,
-							link_menu = props.link_menu,
-							pictures = props.sent_pictures,
-							find = if find_for then find_for(`{m.id}:u`) else nil,
-						},
-						strip(m, state, hovered),
+						-- Forge: another chat's is its line, its words under
+						-- it once that's opened (and its lane with them).
+						if m.sender
+							then AgentLine.line { id = m.id, sender = m.sender, chat_of = props.chat_of, open = props.open_sender }
+							else nil,
+						if m.sender then AgentLine.body(m.id, bubble) else bubble(),
+						-- Forge: not sent, why, and sending it again.
+						NotSent.line(state, props.on_retry),
+						if m.sender
+							then AgentLine.body(m.id, function(): Node
+								return strip(m, state, hovered)
+							end, 0)
+							else strip(m, state, hovered),
 						waiting_line(state, props.on_retry, props.turn_state),
 					}
-					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, find = find_for }),
+					else reply(m, state, props.draft, hovered, props.compact, { turn_state = props.turn_state, view = list, offset = offset, at_end = at_end, row = outer, pictures = props.pictures, shown_pictures = props.sent_pictures, open = props.open_link, link_menu = props.link_menu, link_chip = props.link_chip, open_subagent = props.on_open_subagent, find = find_for, chat_of = props.chat_of, open_chat = props.open_sender, forge_latest = function(): string?
+						return latest_group:get()
+					end }),
 			},
+			-- Forge: under the last row's message, what the app says of the
+			-- chat past its messages (not part of the message: its height,
+			-- its hover and its place in the view don't count it).
+			if props.tail
+				then ui.presence(function(): string?
+					return if last() then "tail" else nil
+				end, props.tail, { w_full = true, max_w = measure, min_w = 0 })
+				else nil,
 		}
 	end
 

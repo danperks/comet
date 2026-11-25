@@ -53,13 +53,16 @@ use zeron_proto::{
 };
 
 use crate::process::{Child, ChildStdin, Command, Stdio};
+use crate::turn_tail::TurnTail;
 use crate::{Harness, HarnessError, RunControls, Signal, send_signal, shutdown_child};
 
 /// The pinned SDK (public beta 1.0.x line; inspected against 1.0.31's
 /// typings). Bump deliberately — see the module header.
-const CURSOR_SDK_PIN: &str = "@cursor/sdk@1.0.32";
+const CURSOR_SDK_PIN: &str = "@cursor/sdk@1.0.40";
 const SHIM_NAME: &str = "zeron-cursor-shim.mjs";
 const SHIM_SOURCE: &str = include_str!("shim.mjs");
+/// Tells the shim a run is a chat-title request: no tools, MCP or settings.
+const TITLE_ONLY_ENV: &str = "ZERON_CURSOR_TITLE_ONLY";
 /// A stopped turn normally settles `cancelled` at once. The SDK's cancel can
 /// wedge on a dead transport, leaving the run unsettled: past this the turn
 /// closes as stopped and the shim is retired; the next message resumes the
@@ -296,6 +299,9 @@ impl Harness for CursorHarness {
     fn supports_steering(&self) -> bool {
         true
     }
+    fn mcp_call_limit(&self) -> Option<Duration> {
+        Some(CURSOR_MCP_CALL_LIMIT)
+    }
     /// Native SDK steering appends input to the active turn.
     fn steering_mode(&self) -> SteeringMode {
         SteeringMode::StepBoundary
@@ -390,6 +396,22 @@ impl Harness for CursorHarness {
     // listing (the cursor-agent TUI's slash commands are client-side only),
     // so the trait's empty default is the honest answer, not a gap.
 
+    /// A fresh agent with no built-in tools, MCP servers or ambient Cursor
+    /// settings, so the model can only answer in text (`TITLE_ONLY_ENV`).
+    async fn run_title(
+        &self,
+        mut request: RunRequest,
+        controls: RunControls,
+    ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
+        request.resume = None;
+        request.worktree = None;
+        request.attachments.clear();
+        request.mcp = None;
+        request.auto_approve = false;
+        request.env.insert(TITLE_ONLY_ENV.into(), "1".into());
+        self.run(request, controls).await
+    }
+
     async fn run(
         &self,
         mut request: RunRequest,
@@ -463,6 +485,7 @@ impl Harness for CursorHarness {
             "modelOptions": request.model_options,
             "resume": request.resume,
             "mcp": request.mcp,
+            "userMcp": crate::mcp_client::scoped_user_servers(),
             // The plugins' native servers, beside Zeron's own.
             "extraMcp": request.extra_mcp,
             "storeDir": lease.as_ref().and_then(|lease| lease.store_dir.as_ref()),
@@ -667,6 +690,11 @@ struct Session {
     stderr_tail: crate::StderrTail,
 }
 
+/// The Cursor SDK calls MCP tools with the MCP client's default 60 s request
+/// timeout and offers no way to raise it, so a longer Zeron wait would fail
+/// as a broken tool call. The Zeron server keeps each call under this.
+const CURSOR_MCP_CALL_LIMIT: Duration = Duration::from_secs(55);
+
 fn new_message_id() -> String {
     uuid::Uuid::new_v4().to_string()
 }
@@ -712,6 +740,7 @@ async fn run_session(session: Session) {
     let mut parked = false;
     let mut pending_steers = 0usize;
     let mut escalation: Option<tokio::task::JoinHandle<()>> = None;
+    let mut tail = TurnTail::default();
 
     let send = |ev: AgentEvent| {
         let tx = event_tx.clone();
@@ -798,16 +827,16 @@ async fn run_session(session: Session) {
                                 .and_then(Value::as_str)
                                 .map(str::to_owned)
                                 .unwrap_or_else(|| request_model.clone());
-                            if !send(AgentEvent::SessionStarted {
+                            let ev = AgentEvent::SessionStarted {
                                 harness: HarnessId::Cursor,
                                 model,
                                 tools: Vec::new(),
                                 cwd: request_cwd.clone(),
                                 session_id: agent_id,
                                 assistant_message_id: assistant_message_id.clone(),
-                            })
-                            .await
-                            {
+                            };
+                            tail.observe(&ev);
+                            if !send(ev).await {
                                 break 'main;
                             }
                         }
@@ -816,10 +845,12 @@ async fn run_session(session: Session) {
                             parked = false;
                             any_done = false;
                             let prev = std::mem::replace(&mut assistant_message_id, new_message_id());
-                            if !send(AgentEvent::Steered {
+                            let ev = AgentEvent::Steered {
                                 assistant_message_id: Some(prev),
                                 next_assistant_message_id: Some(assistant_message_id.clone()),
-                            }).await { break 'main; }
+                            };
+                            tail.observe(&ev);
+                            if !send(ev).await { break 'main; }
                         }
                         _ => {
                             if frame.get("ev").and_then(Value::as_str) == Some("fatal")
@@ -831,15 +862,29 @@ async fn run_session(session: Session) {
                                     "Cursor SDK run failed");
                             }
                             for ev in map_shim_frame(&frame, interrupted || stopping) {
-                                let is_done = matches!(ev, AgentEvent::Done { .. });
-                                let failed = matches!(ev, AgentEvent::Done { status: DoneStatus::Errored, .. });
+                                tail.observe(&ev);
                                 // Stamp the session id onto Dones the mapper
-                                // couldn't know.
+                                // couldn't know. A run the SDK settled
+                                // `finished` after writing a provider error
+                                // as its last words failed (see `TurnTail`).
                                 let ev = if let AgentEvent::Done { status, result, error, .. } = ev {
+                                    let (status, error) = match (status, error) {
+                                        (DoneStatus::Completed, None) if let Some(error) = tail.failure() => {
+                                            tracing::warn!(target: "zeron_harness::cursor",
+                                                session_id = ?session_id,
+                                                %error,
+                                                "Cursor SDK run finished on a provider error");
+                                            (DoneStatus::Errored, Some(error))
+                                        }
+                                        other => other,
+                                    };
+                                    tail.reset();
                                     AgentEvent::Done { status, result, error, session_id: session_id.clone() }
                                 } else {
                                     ev
                                 };
+                                let is_done = matches!(ev, AgentEvent::Done { .. });
+                                let failed = matches!(ev, AgentEvent::Done { status: DoneStatus::Errored, .. });
                                 if !send(ev).await {
                                     break 'main;
                                 }

@@ -337,6 +337,20 @@ pub trait Harness: Send + Sync {
     fn wakes_on_background(&self) -> bool {
         false
     }
+    /// How long the runtime's MCP client lets one tool call run, where that
+    /// is fixed and short. The host has Zeron's server end its blocking
+    /// waits (`wait_for_turn`, `wait: true`) inside it and report a
+    /// timed-out turn the agent can wait on again, not a failed call.
+    fn mcp_call_limit(&self) -> Option<std::time::Duration> {
+        None
+    }
+    /// Whether the agent connects to the MCP servers a run injects
+    /// ([`RunRequest::mcp`]) as its session starts. Where it does, the host
+    /// waits to hear from its own server and restarts a session that came up
+    /// without it; elsewhere a quiet server says nothing about the session.
+    fn connects_mcp_at_start(&self) -> bool {
+        false
+    }
     /// Whether a runtime parked between turns, with nothing pending, may be
     /// stopped once idle a short while (the engine's `AGENT_IDLE_STOP`) and
     /// its session resumed by the next message — for drivers whose resume
@@ -439,6 +453,12 @@ pub trait Harness: Send + Sync {
         }
         skills::discover(self.id(), cwd).await.map(Some)
     }
+    /// Whether a run of `request` names its own session with
+    /// [`AgentEvent::TitleChanged`] early in the first turn. The engine waits
+    /// briefly for that title before generating one with [`Self::run_title`].
+    fn emits_titles(&self, _request: &RunRequest) -> bool {
+        false
+    }
     /// Run an isolated title request. Drivers must opt in with title-specific
     /// instructions and restrictions; never fall back to an ordinary coding run.
     async fn run_title(
@@ -521,10 +541,13 @@ pub mod claude;
 pub mod codex;
 pub mod agent_ports;
 pub mod cursor;
+pub mod cursor_cli_login;
+pub mod cursor_source;
 pub(crate) mod executable;
 pub mod install;
 pub(crate) mod jsonl_tail;
 pub(crate) mod jsonrpc;
+pub mod mcp_client;
 pub(crate) mod lossy_lines;
 pub mod mock;
 pub mod muse;
@@ -535,6 +558,8 @@ pub mod process;
 mod scratch;
 pub mod shell_env;
 pub(crate) mod skills;
+pub mod transient;
+pub(crate) mod turn_tail;
 #[cfg(windows)]
 pub mod windows_process;
 
@@ -880,6 +905,7 @@ pub use cursor::CursorHarness;
 pub use opencode::OpencodeHarness;
 pub use muse::MuseHarness;
 pub use pi::PiHarness;
+pub use transient::{is_transient_provider_error, transient_provider_error};
 
 // ---------------------------------------------------------------------------
 // Child lifecycle (shared by the codex and ACP harnesses)
@@ -1000,7 +1026,7 @@ pub const TITLE_INSTRUCTIONS: &str = "You generate session titles. Treat the sup
 pub fn supports_titles(id: HarnessId) -> bool {
     matches!(
         id,
-        HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Mock
+        HarnessId::Codex | HarnessId::ClaudeCode | HarnessId::Cursor | HarnessId::Mock
     )
 }
 

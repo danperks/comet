@@ -274,5 +274,14 @@
       "failing": "检查未通过",
       "running": "检查运行中"
     }
+  },
+  "composer_pill": {
+    "text": "PR #{number} · {state}",
+    "state": {
+      "open": "打开",
+      "draft": "草稿",
+      "merged": "已合并",
+      "closed": "已关闭"
+    }
   }
 }

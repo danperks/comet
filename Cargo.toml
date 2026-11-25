@@ -32,6 +32,9 @@ members = [
     "crates/visual",
     "crates/visual-gpu",
     "crates/zatex",
+    "crates/capture",
+    "crates/computer",
+    "crates/screen-wire",
     "crates/plugin-guard",
     "apps/zeron",
 ]
@@ -72,6 +75,9 @@ zeron-text = { path = "crates/text" }
 zatex = { path = "crates/zatex" }
 zeron-visual = { path = "crates/visual" }
 zeron-visual-gpu = { path = "crates/visual-gpu" }
+zeron-capture = { path = "crates/capture" }
+zeron-computer = { path = "crates/computer" }
+zeron-screen-wire = { path = "crates/screen-wire" }
 zeron-plugin-guard = { path = "crates/plugin-guard" }
 
 # CRDT

@@ -32,6 +32,8 @@ jobs:
     # Cold Rust core build (release profile, thin LTO) + archive + processing.
     timeout-minutes: 90
     env:
+      # App Store builds keep the optimized Rust core (scripts/ios/build-core.sh).
+      ZERON_IOS_DIST: "1"
       AC_API_KEY_P8: ${{ secrets.AC_API_KEY_P8 }}
       AC_API_KEY_ID: ${{ secrets.AC_API_KEY_ID }}
       AC_API_ISSUER_ID: ${{ secrets.AC_API_ISSUER_ID }}

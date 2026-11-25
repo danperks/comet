@@ -54,6 +54,8 @@ The main title-bar segment remembers the last successfully started Action for th
 
 Only creation of a new worktree can start the setup Action. Reusing an existing worktree and using the main checkout do not run setup again.
 
+Setup starts after the ignored files listed in the project's `.worktreeinclude` have been cloned into the worktree, so an Action can rely on them. [Worktree setup](worktree-setup.md) describes that file and the setup commands that stay cheap on a Mac with endpoint security.
+
 For desktop sends, the worktree directive rides the durable queued `Run` command. The owning engine creates the worktree and starts setup while draining that command, before dispatching the first agent turn. Setup runs with the new worktree as its cwd and always receives both `ZERON_PROJECT_ROOT` and `ZERON_WORKTREE_PATH`.
 
 The queue reply is not held open while the host creates the worktree. Desktop polls a short-lived, command-scoped handoff to attach the already-open setup terminal when it becomes available. A lost relay reply therefore cannot leave the composer stuck on `Sending…` while the agent runs remotely.

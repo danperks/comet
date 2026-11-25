@@ -55,20 +55,30 @@ Client→server:
 
 | frame | shape |
 |---|---|
-| hello | `{t:"hello", cursor: number\|null, device}` — must be first |
+| hello | `{t:"hello", cursor: number\|null, device, caps?: ["live"]}` — must be first |
 | push | `{t:"push", batch, ops: [Op]}` |
 | presence | `{t:"presence", at}` |
+| live | `{t:"live", at, chats: [chatId]}` — "these runs of mine are still alive": one beat per 15 s covering every running chat; never stored, never a seq bump |
 | probe | `{t:"probe"}` |
 
 Server→client:
 
 | frame | shape |
 |---|---|
-| state | `{t:"state", seq, full, rows, gcFloor, presence}` — hello reply; `full=false` ⇒ rows are the `seq > cursor` delta |
+| state | `{t:"state", seq, full, rows, gcFloor, presence, live?, caps?}` — hello reply; `full=false` ⇒ rows are the `seq > cursor` delta; `live`/`caps: ["live"]` only to a `live`-capable hello |
 | rows | `{t:"rows", seq, rows}` — merged full rows for every touched row, broadcast to all sockets |
 | ack | `{t:"ack", batch, seq, applied}` |
-| presence | `{t:"presence", device, at}` |
+| presence | `{t:"presence", device, at}` — pre-capability sockets only |
+| beat | `{t:"beat", presence: {device: at}, live: {device: {at, chats}}}` — ephemera coalesced per socket over a short window; `live`-capable sockets only |
 | probe-ok | `{t:"probe-ok", seq}` |
+
+Liveness is ephemeral (`docs/ios-energy-profile-2026-11.md` F4): a reader moves only
+`updatedAt` on the named session rows, touching no clock; the row itself is rewritten
+only when a field changes. A socket that did not declare `caps: ["live"]` instead gets
+liveness folded into a synthesized `rows` frame at the current seq (its `updatedAt`
+raised), and presence as 1:1 `presence` frames — the pre-capability shapes. An engine
+only sends `live` after the room echoed `caps: ["live"]`; against an older room its
+heartbeat stays a row write. `GET /rows?caps=live` is the pull twin.
 
 `Op = {kind, id, op: "upsert"|"update"|"delete", set?: {field: value|null}, hlc, clocks?}`
 `Row = {kind, id, seq, deleted, delHlc?, fields, clocks}`

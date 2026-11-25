@@ -5,7 +5,8 @@
 -- a draft that is only the command (`/model`) runs it as it's sent. Where
 -- the agent has a command of the same name, the agent's keeps it and
 -- Zeron's is `/zeron:name`. Those for a chat (files, terminal, rename,
--- stop) are offered only in one.
+-- stop) are offered only in one; `/space` (where a new chat works) only
+-- before it starts, where the composer has a Work-in panel to open.
 --
 -- (`/diff` is left out until the panel has a changes tab.)
 
@@ -13,7 +14,7 @@ local locale = require("@ds/locale")
 
 local M = {}
 
-export type Command = { name: string, detail: string, chat: boolean }
+export type Command = { name: string, detail: string, chat: boolean, new_chat: boolean? }
 
 M.CATALOG = {
 	{ name = "model", detail = "Zeron: choose agent, model, and reasoning", chat = false },
@@ -24,16 +25,18 @@ M.CATALOG = {
 	{ name = "terminal", detail = "Zeron: open a terminal", chat = true },
 	{ name = "rename", detail = "Zeron: rename this conversation", chat = true },
 	{ name = "stop", detail = "Zeron: stop the active run", chat = true },
+	{ name = "space", detail = "Zeron: start this conversation in another project", chat = false, new_chat = true },
 } :: { Command }
 
 -- The rows the `/` list ends with: Zeron's commands, named clear of the
--- agent's (`taken`: the names it uses), in a chat or not. (Each `detail`
--- in the locale shown, chat.zeron_commands.<name>; the catalog keeps the
--- English.)
-function M.rows(taken: { [string]: boolean }, in_chat: boolean): { any }
+-- agent's (`taken`: the names it uses), in a chat or not, and `/space`
+-- where `where` says the composer can open its Work-in panel. (Each
+-- `detail` in the locale shown, chat.zeron_commands.<name>; the catalog
+-- keeps the English.)
+function M.rows(taken: { [string]: boolean }, in_chat: boolean, where: boolean?): { any }
 	local out = {}
 	for _, c in M.CATALOG do
-		if c.chat and not in_chat then
+		if (c.chat and not in_chat) or (c.new_chat and (in_chat or not where)) then
 			continue
 		end
 		local name = c.name
@@ -89,6 +92,8 @@ function M.run(name: string, session: string?)
 		req("@app/screens/shell/sidebar").rename(session)
 	elseif name == "stop" and session then
 		req("@app/screens/chat/store").interrupt(session)
+	elseif name == "space" and not session then
+		req("@app/screens/chat/shared").open_where_picker()
 	end
 end
 

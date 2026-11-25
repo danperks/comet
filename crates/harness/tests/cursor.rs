@@ -475,6 +475,85 @@ async fn fatal_frame_surfaces_the_auth_fix_as_an_errored_done() {
     }
 }
 
+/// The SDK settled the run `finished` after writing the provider error as
+/// the reply's last delta (as cursor-agent did in chats b1b440a9, 2e8aee9a,
+/// b3564a4f; see tests/acp.rs for that path): the turn failed with that
+/// error, in the shape the engine's auto-resume reads, and the user still
+/// sees the text that streamed.
+#[tokio::test]
+async fn transient_provider_error_as_final_text_is_an_errored_done() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_first_done(&harness(), request("scenario:provider-error"), controls).await;
+    match events.last() {
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(message),
+            session_id: Some(session),
+            ..
+        }) => {
+            assert_eq!(
+                message,
+                "RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"
+            );
+            assert_eq!(
+                zeron_harness::transient_provider_error(message),
+                Some("retriable"),
+                "auto-resume classifies it transient"
+            );
+            assert_eq!(session, "agent-dropped", "the session to resume into");
+        }
+        other => panic!("expected errored done, got {other:?}"),
+    }
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::TextDelta { text } if text.contains("RetriableError")
+        )),
+        "the error text still reaches the transcript: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn transient_error_quoted_mid_reply_is_a_completed_turn() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_first_done(&harness(), request("scenario:quoted-error"), controls).await;
+    assert!(
+        matches!(
+            events.last(),
+            Some(AgentEvent::Done {
+                status: DoneStatus::Completed,
+                error: None,
+                ..
+            })
+        ),
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn transient_classifier_leaves_a_permanent_final_error_unresumed() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_first_done(&harness(), request("scenario:permanent-error"), controls).await;
+    match events.last() {
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(message),
+            ..
+        }) => {
+            assert_eq!(
+                message,
+                "NonRetriableError: [unauthenticated] Invalid User API Key"
+            );
+            assert_eq!(
+                zeron_harness::transient_provider_error(message),
+                None,
+                "a failed turn, but not one to resume"
+            );
+        }
+        other => panic!("expected errored done, got {other:?}"),
+    }
+}
+
 #[tokio::test]
 async fn shim_crash_mid_run_reports_stderr_tail() {
     let (controls, _steer, _token) = controls();

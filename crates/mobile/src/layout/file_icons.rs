@@ -17,6 +17,9 @@ struct Manifest {
     file_extensions: HashMap<String, String>,
     #[serde(default, rename = "fileNames")]
     file_names: HashMap<String, String>,
+    folder: Option<String>,
+    #[serde(default, rename = "folderNames")]
+    folder_names: HashMap<String, String>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +32,7 @@ static MANIFEST: LazyLock<Manifest> = LazyLock::new(|| {
     let mut m: Manifest = serde_json::from_str(include_str!("file-icons.json")).expect("bundled file-icon manifest");
     m.file_extensions = m.file_extensions.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
     m.file_names = m.file_names.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
+    m.folder_names = m.folder_names.into_iter().map(|(k, v)| (k.to_ascii_lowercase(), v)).collect();
     m
 });
 
@@ -61,10 +65,26 @@ fn resolve(name: &str) -> &'static str {
     MANIFEST.file.as_deref().and_then(definition_asset).unwrap_or("files/document.svg")
 }
 
+fn asset_name(asset: &str) -> String {
+    format!("fileicon-{}", asset.trim_end_matches(".svg").replace('/', "-"))
+}
+
 /// Asset name for a file path's icon: `fileicon-files-<name>`.
 pub(crate) fn file_icon_asset(path: &str) -> String {
-    let asset = resolve(&basename(path).to_ascii_lowercase());
-    format!("fileicon-{}", asset.trim_end_matches(".svg").replace('/', "-"))
+    asset_name(resolve(&basename(path).to_ascii_lowercase()))
+}
+
+/// Asset name for a folder's icon (`fileicon-folders-<name>`): its exact
+/// name, else the generic folder.
+pub(crate) fn folder_icon_asset(path: &str) -> String {
+    let name = basename(path.trim_end_matches(['/', '\\'])).to_ascii_lowercase();
+    let asset = MANIFEST
+        .folder_names
+        .get(&name)
+        .or(MANIFEST.folder.as_ref())
+        .and_then(|d| definition_asset(d))
+        .unwrap_or("folders/folder.svg");
+    asset_name(asset)
 }
 
 #[cfg(test)]

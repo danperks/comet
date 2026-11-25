@@ -54,6 +54,11 @@ final class SubagentViewController: UIViewController {
         list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         list.accessibilityIdentifier = "subagent-transcript"
         list.onSubagent = { [weak self] doc, title, running in self?.openNested(doc, title: title, running: running) }
+        // A subagent works on its root chat's host.
+        list.onOpenFile = { [weak self] link in
+            guard let self else { return }
+            TranscriptFileOpener.open(link, chatId: self.rootChatId, app: self.app, from: self)
+        }
         list.alpha = 0
         view.addSubview(list)
         setContentScrollView(list, for: .top)

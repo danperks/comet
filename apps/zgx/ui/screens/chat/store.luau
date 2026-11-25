@@ -63,6 +63,9 @@ export type Session = {
 	model: string?,
 	-- Its model's name: its catalog's, else its id (chat.rs `session_value`).
 	model_label: string?,
+	-- Forge: Cursor's Opus safety filter moved it to its fallback model for
+	-- good (`model` and `model_label` are that one's): screens/chat/forge_opus_lock.
+	forge_opus_locked: boolean?,
 	effort: string?,
 	fast: boolean?,
 	-- The choices made of the model's options (option id to choice id).
@@ -147,6 +150,8 @@ end
 -- the host nothing, and only a move to another chat (or letting go, as
 -- "Try again" does before asking again) reaches it.
 local watching = ui.shared("chat.watching", "")
+-- (Forge, open-chat-trace: a developer's knob, nothing unless it's on.)
+require("@app/screens/chat/forge_open_trace")
 function M.open(id: string?)
 	local key = id or ""
 	if watching:peek() == key then

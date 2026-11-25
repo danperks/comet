@@ -11,6 +11,12 @@
  * Runner JWTs (the Cloud device's bearer, runner-token.ts) are accepted
  * alongside WorkOS JWTs and come back as `kind: "runner"` with the device id
  * they were minted for; runner-policy.ts decides what a runner may not do.
+ *
+ * AUTH_MODE=none (self-host): no bearer required. The edge is a single-tenant
+ * trust boundary — every caller is the fixed user+org from `SELFHOST_USER_ID`
+ * / `SELFHOST_ORG_ID` (default `local`/`local`). Anyone who can reach the
+ * port is that user, so this mode belongs on a private network. The Worker
+ * turns browsers away first (`selfhostRefusal`, selfhost.ts).
  */
 import { createRemoteJWKSet, jwtVerify } from "jose";
 import type { Env } from "./env";
@@ -29,6 +35,21 @@ export interface Verified {
   /** Runners only: the account's logical Cloud device (`cld` claim). */
   readonly accountDeviceId?: string;
 }
+
+export type AuthMode = "workos" | "dev" | "none";
+
+/** Normalized `AUTH_MODE`; anything unrecognized is treated as `workos`. */
+export const authMode = (env: Env): AuthMode => {
+  const mode = (env.AUTH_MODE ?? "workos").trim().toLowerCase();
+  return mode === "dev" || mode === "none" ? mode : "workos";
+};
+
+/** The single identity every caller gets under AUTH_MODE=none. */
+export const selfhostIdentity = (env: Env): Verified => {
+  const userId = (env.SELFHOST_USER_ID ?? "local").trim() || "local";
+  const orgId = (env.SELFHOST_ORG_ID ?? "local").trim() || "local";
+  return { userId, orgId, kind: "user" };
+};
 
 const jwksCache = new Map<string, ReturnType<typeof createRemoteJWKSet>>();
 
@@ -49,6 +70,11 @@ export const bearerFromRequest = (request: Request): string | undefined => {
 };
 
 export const verifyToken = async (env: Env, token: string): Promise<Verified | undefined> => {
+  const mode = authMode(env);
+  if (mode === "none") {
+    // The bearer is ignored: self-host is open to whoever can reach the process.
+    return selfhostIdentity(env);
+  }
   if (!token) return undefined;
   // Runner JWTs are checked first and exclusively against our own key: a
   // token claiming our issuer never falls through to the WorkOS path (or to
@@ -57,7 +83,7 @@ export const verifyToken = async (env: Env, token: string): Promise<Verified | u
     const runner = await verifyRunnerJwt(env.RUNNER_JWT_PUBLIC_KEY, token);
     return runner && { ...runner, kind: "runner" };
   }
-  if (env.AUTH_MODE === "dev") {
+  if (mode === "dev") {
     // Dev mode mirrors the old apps/server: the bearer string IS the user id.
     // `userId@orgId` additionally carries a fake org claim so workspace-room
     // membership is exercisable locally (smoke tests), and
@@ -88,6 +114,7 @@ export const verifyToken = async (env: Env, token: string): Promise<Verified | u
 };
 
 export const authenticate = async (env: Env, request: Request): Promise<Verified | undefined> => {
+  if (authMode(env) === "none") return selfhostIdentity(env);
   const token = bearerFromRequest(request);
   if (!token) return undefined;
   return verifyToken(env, token);

@@ -22,8 +22,16 @@ case "$PLATFORM" in
   iphoneos) TARGET=aarch64-apple-ios ;;
   *) echo "error: unsupported platform $PLATFORM" >&2; exit 1 ;;
 esac
+# `mobile` (no LTO, incremental) for every build, Release included: the
+# ad-hoc OTA archives install on this user's own devices. mobile-dist (thin
+# LTO, one codegen unit: single-threaded codegen for the whole core) is for
+# App Store / TestFlight archives only: ZERON_IOS_DIST=1.
 PROFILE=mobile
-if [[ "${CONFIGURATION:-Debug}" == "Release" ]]; then PROFILE=mobile-dist; fi
+if [[ "${ZERON_IOS_DIST:-}" == "1" ]]; then PROFILE=mobile-dist; fi
+# An explicit CARGO_TARGET_DIR is kept; the clean env below would drop it.
+# (Agent worktrees build in their own target/, seeded by the engine from the
+# repository's shared build cache.)
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 # A published core (mobile-dist: TestFlight, the App Store) runs Luau
 # (zeron-visual's) without its asserts, a fifth of script time; a development
 # one keeps them. The library's build alone: the bindings tool is the host's.
@@ -54,7 +62,7 @@ run_cargo() {
     ${KEEP[@]+"${KEEP[@]}"} \
     PATH="$CARGO_DIRS:/usr/local/bin:/opt/homebrew/bin:/usr/bin:/bin:/usr/sbin:/sbin" \
     IPHONEOS_DEPLOYMENT_TARGET=26.0 \
-    CARGO_TARGET_DIR="$ROOT/target" \
+    CARGO_TARGET_DIR="$TARGET_DIR" \
     ${CORE_ENV:-} \
     cargo "$@"
 }
@@ -63,7 +71,7 @@ cd "$ROOT"
 CORE_ENV="$LUAU_ENV" run_cargo build --locked -p zeron-mobile --lib --profile "$PROFILE" --target "$TARGET"
 run_cargo build --locked -p zeron-mobile --bin uniffi-bindgen --features bindgen --profile mobile
 
-LIB="$ROOT/target/$TARGET/$PROFILE/libzeron_mobile.a"
+LIB="$TARGET_DIR/$TARGET/$PROFILE/libzeron_mobile.a"
 # With its asserts, each LUAU_ASSERT keeps its Luau source file's path
 # (Luau/Common.h's __FILE__), VM/src/l*.cpp; with NDEBUG, none.
 if [[ "$PROFILE" == "mobile-dist" ]] && LC_ALL=C grep -aqE 'VM[\\/]src[\\/]l[a-z]+\.cpp' "$LIB"; then
@@ -73,7 +81,7 @@ fi
 cp -p "$LIB" "$OUT/libzeron_mobile.a"
 
 GEN="$OUT/gen"
-"$ROOT/target/mobile/uniffi-bindgen" generate --library "$LIB" --language swift --out-dir "$GEN" >/dev/null
+"$TARGET_DIR/mobile/uniffi-bindgen" generate --library "$LIB" --language swift --out-dir "$GEN" >/dev/null
 cp "$GEN/zeron_coreFFI.h" "$OUT/include/zeron_coreFFI.h"
 cp "$GEN/zeron_coreFFI.modulemap" "$OUT/include/module.modulemap"
 # Only touch the committed files when they changed so Xcode doesn't recompile them.

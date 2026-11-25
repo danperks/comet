@@ -18,20 +18,28 @@ export type Category = "done" | "input" | "failed";
 const num = (v: FieldValue | undefined): number | undefined => (typeof v === "number" ? v : undefined);
 const str = (v: FieldValue | undefined): string | undefined => (typeof v === "string" ? v : undefined);
 
-/** Staleness-checked indicator of a `sessions` row. */
-export const indicatorOf = (fields: Row["fields"], now: number): Indicator => {
+/** The indicator a `sessions` row's status alone names (no staleness). */
+export const statusIndicatorOf = (fields: Row["fields"]): Indicator => {
   switch (fields.status) {
     case "errored":
       return "errored";
     case "working":
-    case "awaitingInput": {
-      const updatedAt = num(fields.updatedAt) ?? 0;
-      if (now - updatedAt > SESSION_STALE_MS) return "none";
-      return fields.status === "working" ? "working" : "awaiting";
-    }
+      return "working";
+    case "awaitingInput":
+      return "awaiting";
     default:
       return "none";
   }
+};
+
+/** Staleness-checked indicator of a `sessions` row. */
+export const indicatorOf = (fields: Row["fields"], now: number): Indicator => {
+  const indicator = statusIndicatorOf(fields);
+  if (indicator === "working" || indicator === "awaiting") {
+    const updatedAt = num(fields.updatedAt) ?? 0;
+    if (now - updatedAt > SESSION_STALE_MS) return "none";
+  }
+  return indicator;
 };
 
 /**
@@ -42,10 +50,16 @@ export const indicatorOf = (fields: Row["fields"], now: number): Indicator => {
  * A row appearing for the first time (or revived) only sets the baseline, so
  * re-seeds and first syncs never replay old events. Working → Idle without a
  * completion (interrupt, expiry) is silent.
+ *
+ * `prev` is the stored row's status as written, not staleness-gated: a host
+ * keeps a long-running row fresh with liveness beats that never touch the
+ * stored `updatedAt`, so an old stored stamp means "no field changed for a
+ * while", not "the run died". Gating it would re-notify "input" on every
+ * unrelated field change to a row that has been awaiting all along.
  */
 export const notificationFor = (before: Row | undefined, after: Row, now: number): Category | null => {
   if (before === undefined || before.deleted || after.deleted) return null;
-  const prev = indicatorOf(before.fields, now);
+  const prev = statusIndicatorOf(before.fields);
   const next = indicatorOf(after.fields, now);
   if (next === "errored" && prev !== "errored") return "failed";
   if (next === "awaiting" && prev !== "awaiting") return "input";

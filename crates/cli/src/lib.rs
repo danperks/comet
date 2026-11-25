@@ -115,6 +115,28 @@ enum Command {
         /// The agent (`antigravity`, `grok`, …).
         harness: String,
     },
+    /// Import spaces and chats from a Forge workspace into the running engine.
+    ImportForge(ForgeImportArgs),
+}
+
+/// `zeron import-forge`'s arguments.
+#[derive(clap::Args)]
+pub struct ForgeImportArgs {
+    /// Forge's data dir.
+    #[arg(long, value_name = "DIR", default_value = "~/.comet-native")]
+    pub source: String,
+    /// Count what would come across; write nothing.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Leave archived chats behind.
+    #[arg(long)]
+    pub skip_archived: bool,
+    /// At most this many chats, most recently active first.
+    #[arg(long, value_name = "N")]
+    pub limit: Option<usize>,
+    /// Only chats hosted by this device id (repeatable); every chat when absent.
+    #[arg(long, value_name = "DEVICE")]
+    pub hosted_by: Vec<String>,
 }
 
 #[derive(Subcommand)]
@@ -212,6 +234,7 @@ pub enum EngineCommand {
     Plugin(PluginCommand),
     Template(TemplateCommand),
     DiscoverModels(String),
+    ImportForge(ForgeImportArgs),
 }
 
 /// Where this binary runs [`EngineCommand`]s.
@@ -307,6 +330,10 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
     if long_running {
         long_running_setup();
     }
+    #[cfg(unix)]
+    if matches!(&cli.command, Some(Command::Headless)) {
+        logging::trim_daemon_log();
+    }
 
     let engine = |command| match engines {
         Engines::InProcess => Launch::Engine(command),
@@ -325,6 +352,7 @@ pub fn run(version: &'static str, engines: Engines) -> Launch {
         Some(Command::DiscoverModels { harness }) => engine(EngineCommand::DiscoverModels(harness)),
         Some(Command::Plugin { command }) => engine(EngineCommand::Plugin(command)),
         Some(Command::Template { command }) => engine(EngineCommand::Template(command)),
+        Some(Command::ImportForge(args)) => engine(EngineCommand::ImportForge(args)),
         #[cfg(target_os = "linux")]
         Some(Command::Appshot) => Launch::Appshot,
         Some(Command::Update { check }) => Launch::Done(
@@ -362,7 +390,8 @@ impl Command {
             | Self::Mcp
             | Self::Plugin { .. }
             | Self::Template { .. }
-            | Self::DiscoverModels { .. } => true,
+            | Self::DiscoverModels { .. }
+            | Self::ImportForge(_) => true,
             #[cfg(target_os = "linux")]
             Self::Appshot => false,
             Self::Update { .. } | Self::UpdateWatchdog | Self::Daemon { .. } => false,

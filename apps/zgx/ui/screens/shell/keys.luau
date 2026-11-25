@@ -35,7 +35,10 @@ local M = {}
 M.LIST = {
 	{ id = "shell.new_chat", title = "New chat", key = "cmd+n", group = "Sessions", menu = "File", reserved = true },
 	{ id = "shell.new_project", title = "New project", key = "cmd+shift+n", group = "Sessions", menu = "File", reserved = true },
-	{ id = "shell.archive", title = "Archive session", key = "cmd+shift+a", group = "Sessions", menu = "File", reserved = true },
+	-- (⌘W, as in Forge: the shipping fork's settings/archive_shortcut.rs.
+	-- Close is ⇧⌘W below. Rebinds are kept as differences from these, so
+	-- one who never moved them moves with them, and one who did keeps theirs.)
+	{ id = "shell.archive", title = "Archive session", key = "cmd+w", group = "Sessions", menu = "File", reserved = true },
 	{ id = "shell.pin", title = "Pin or unpin this session", key = "cmd+shift+p", group = "Sessions", menu = "File", reserved = true },
 	{ id = "shell.model_picker", title = "Choose model", key = "cmd+/", group = "Sessions", menu = "View", reserved = true },
 	{ id = "shell.toggle_sidebar", title = "Toggle sidebar", key = "cmd+b", group = "Panels", menu = "View", reserved = true },
@@ -66,7 +69,7 @@ for _, k in
 		{ id = "shell.find", title = "Find", key = "cmd+f", group = "App", menu = "Edit" },
 		-- (Held: screens/chat/dictation makes its command.)
 		{ id = "shell.dictate", title = "Hold to dictate", key = "cmd+d", group = "App", menu = "Edit", elsewhere = true },
-		{ id = "shell.close", title = "Close", key = "cmd+w", group = "App", menu = "File", reserved = true },
+		{ id = "shell.close", title = "Close", key = "cmd+shift+w", group = "App", menu = "File", reserved = true },
 		-- (No key of their own: Settings → Shortcuts can give them one.)
 		{ id = "shell.reload", title = "Reload Zeron", key = "", group = "App", menu = "View" },
 		{ id = "shell.reload_interface", title = "Reload interface", key = "", group = "App", menu = "View" },
@@ -97,7 +100,20 @@ function M.combo(id: string): string
 		return own
 	end
 	local k = by_id[id]
-	return if k then k.key else ""
+	if not k or k.key == "" then
+		return ""
+	end
+	-- A default that a rebind of another command already holds (a default
+	-- moved since it was made: ⌘W, ⇧⌘W) gives way to it: two commands on
+	-- one key would leave the menu bar with none.
+	if M.bound then
+		for other, combo in M.bound:get() do
+			if other ~= id and string.lower(combo) == k.key then
+				return ""
+			end
+		end
+	end
+	return k.key
 end
 -- A command's `key`: its combination, following a rebind.
 function M.key(id: string): () -> string

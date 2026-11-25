@@ -24,6 +24,8 @@ local registry = require("@account/registry")
 local add_agent = require("@app/screens/settings/add_agent")
 local sign_in_terminal = require("@app/screens/settings/sign_in_terminal")
 local cloud = require("@account/cloud")
+-- Forge: Cursor's source and its CLI's sign-in, in its settings dialog.
+local forge_cursor = require("@app/screens/settings/forge_cursor")
 
 local M = {}
 
@@ -63,6 +65,7 @@ search.index(M.ID, ui.t("settings.providers.title"), ui.t("settings.providers.te
 		terms = ui.t("settings.providers.skills_separate.terms"),
 	},
 	{ key = "more", title = ui.t("settings.providers.more.label"), terms = ui.t("settings.providers.more.terms") },
+	table.unpack(forge_cursor.search_rows(ui.t("settings.providers.agent_settings"))),
 })
 
 local function now(): agents.Now
@@ -871,6 +874,19 @@ local function settings_dialog(): Node
 					on_click = remove,
 				},
 			}),
+		},
+		-- Forge: Cursor's own, on the device shown.
+		forge_cursor.section {
+			agent = function(): string?
+				return open_settings:get()
+			end,
+			device = function(): string?
+				return now().target
+			end,
+			device_name = device_name,
+			open = function(): boolean
+				return dialog_open:get()
+			end,
 		},
 	}
 end

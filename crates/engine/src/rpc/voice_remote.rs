@@ -37,9 +37,7 @@ impl EngineRpc {
             }),
             methods::PREPARE_VOICE_V2 => {
                 let request: wire::Prepare = parse_params(p)?;
-                if request.config.harness != HarnessId::Codex {
-                    return Err(failure(VoiceRejection::WrongHarness));
-                }
+                crate::voice::providers::resolve(&request).map_err(failure)?;
                 if request.voice.as_ref().is_some_and(|v| v.len() > 128) {
                     return Err(failure(VoiceRejection::Protocol));
                 }
@@ -146,10 +144,16 @@ impl EngineRpc {
         if cancel.is_cancelled() {
             return Err(VoiceRejection::InvalidLease);
         }
+        let (_, backend) = crate::voice::providers::resolve(&p)?;
         let chat = self.voice_chat(p.config).await?;
         *resolved = Some(chat.clone());
-        let (bridge, events, active) = self.prepare_voice_bridge(&chat).await?;
-        let eligibility = bridge.probe_external().await?;
+        let host = crate::voice::providers::VoiceHost {
+            registry: &self.registry,
+            doc_host: &self.doc_host,
+            sessions: &self.sessions,
+        };
+        let attached = backend.attach(&host, &chat).await?;
+        let eligibility = attached.driver.probe_external().await?;
         if p.voice
             .as_ref()
             .is_some_and(|v| !eligibility.voices.contains(v))
@@ -174,9 +178,7 @@ impl EngineRpc {
                 chat,
                 p.voice,
                 eligibility.voices,
-                bridge,
-                events,
-                active,
+                attached,
                 doc,
                 self.sessions.clone(),
                 self.workspace.clone(),

@@ -34,9 +34,11 @@ pub fn spawn_malloc_trimmer() {
 /// Logging for a process: stdout (stderr for `zeron mcp`, whose stdout is
 /// the protocol), mirrored to `{data_dir}/logs/zeron-{mode}.log` for
 /// long-running modes — a process launched from Finder or by the app has no
-/// visible output. Long-running modes log at info, one-shot commands at warn
-/// (`RUST_LOG` overrides either).
+/// visible output. A long-running mode whose stdout is not a terminal logs
+/// to that file only (see [`logs_to_stdout`]). Long-running modes log at
+/// info, one-shot commands at warn (`RUST_LOG` overrides either).
 pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
+    use std::io::IsTerminal;
     use tracing_subscriber::layer::SubscriberExt;
     use tracing_subscriber::util::SubscriberInitExt;
     // loro's internal block-encode diagnostics log at info and flood
@@ -51,8 +53,7 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
         .unwrap_or_else(|_| default_filter.into());
     if stderr_only {
-        tracing_subscriber::registry()
-            .with(filter)
+        filtered(filter)
             .with(
                 tracing_subscriber::fmt::layer()
                     .with_ansi(false)
@@ -65,9 +66,9 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
         .then(|| open_log_file(mode))
         .flatten()
         .map(|(file, path)| RotatingLog::new(file, path, LOG_LIMIT));
-    let registry = tracing_subscriber::registry()
-        .with(filter)
-        .with(tracing_subscriber::fmt::layer());
+    let stdout = logs_to_stdout(log_file.is_some(), std::io::stdout().is_terminal())
+        .then(tracing_subscriber::fmt::layer);
+    let registry = filtered(filter).with(stdout);
     match log_file {
         Some(file) => registry
             .with(
@@ -78,6 +79,75 @@ pub fn init_logging(long_running: bool, mode: &str, stderr_only: bool) {
             .init(),
         None => registry.init(),
     }
+}
+
+/// Libraries that log what crosses a WebSocket. At trace, tungstenite prints
+/// each message it receives and each frame it sends, whole, and the handshake
+/// request with its headers: transcripts, bearer tokens, and the value of a
+/// `secure_input` request in its one `SubmitSecureInput` call.
+const WIRE_LOGGERS: [&str; 2] = ["tungstenite", "tokio_tungstenite"];
+
+/// Whether an event may be logged at all. Checked apart from `RUST_LOG`, so
+/// that no setting of it (a level, a target, a span) reaches a wire logger's
+/// trace output.
+fn loggable(metadata: &tracing::Metadata<'_>) -> bool {
+    *metadata.level() <= tracing::Level::DEBUG
+        || !WIRE_LOGGERS.iter().any(|logger| {
+            metadata
+                .target()
+                .strip_prefix(logger)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"))
+        })
+}
+
+/// The registry every process logs through: `filter`, then [`loggable`].
+fn filtered(
+    filter: tracing_subscriber::EnvFilter,
+) -> impl tracing::Subscriber + for<'a> tracing_subscriber::registry::LookupSpan<'a> + Send + Sync {
+    use tracing_subscriber::layer::SubscriberExt;
+    tracing_subscriber::registry()
+        .with(filter)
+        .with(tracing_subscriber::filter::filter_fn(loggable))
+}
+
+/// Whether events also go to stdout. With a log file they do only on a
+/// terminal: launchd (`daemon.log`), `nohup` and `>>` send stdout to a file
+/// nothing rotates, where every event would be written a second time.
+fn logs_to_stdout(has_log_file: bool, stdout_is_terminal: bool) -> bool {
+    !has_log_file || stdout_is_terminal
+}
+
+/// `zeron daemon install` on macOS points launchd's stdout and stderr at
+/// `{data_dir}/daemon.log`, which nothing rotates. At `zeron headless` start,
+/// empty it once it is past [`LOG_LIMIT`]: it holds raw stderr (panics, a
+/// child's inherited output), and from older builds a copy of every event.
+#[cfg(unix)]
+pub fn trim_daemon_log() {
+    let path = paths::data_dir().join("daemon.log");
+    if let Some(bytes) = trim_appended_log(std::io::stderr(), &path, LOG_LIMIT) {
+        tracing::info!(path = %path.display(), bytes, "emptied the oversized daemon.log");
+    }
+}
+
+/// Empty `path` when it is the file `stream` writes to, is over `limit`
+/// bytes and is open `O_APPEND` (launchd opens it so: `lsof +fg` shows
+/// `R,W,AP` on fds 1 and 2). Without `O_APPEND` the next write would land
+/// at the old offset and leave a sparse file of the old size, so such a
+/// file is left alone. Returns the size emptied.
+#[cfg(unix)]
+fn trim_appended_log(
+    stream: impl std::os::fd::AsFd,
+    path: &std::path::Path,
+    limit: u64,
+) -> Option<u64> {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::io::AsRawFd;
+    let file = std::fs::File::from(stream.as_fd().try_clone_to_owned().ok()?);
+    let (open, named) = (file.metadata().ok()?, std::fs::metadata(path).ok()?);
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    let appends = flags != -1 && flags & libc::O_APPEND != 0;
+    let same_file = (open.dev(), open.ino()) == (named.dev(), named.ino());
+    (same_file && appends && open.len() > limit && file.set_len(0).is_ok()).then(|| open.len())
 }
 
 /// Long-running modes: mirror panics (location and backtrace) into the log,
@@ -405,6 +475,139 @@ mod log_history_tests {
         launch(&path, "f", 10, 100);
         assert_eq!(read(&previous_log(&path, 1)), Some("e".repeat(500)));
         assert!(!previous_log(&path, 2).exists());
+    }
+}
+
+#[cfg(test)]
+mod stdout_tests {
+    use super::logs_to_stdout;
+
+    #[test]
+    fn a_long_running_process_without_a_terminal_logs_to_its_file_only() {
+        // launchd, nohup, `>> file`: the rotating file is the one copy.
+        assert!(!logs_to_stdout(true, false));
+        // In a terminal the events are still shown.
+        assert!(logs_to_stdout(true, true));
+        // One-shot commands, or a log file that would not open: stdout is
+        // the only sink, piped or not.
+        assert!(logs_to_stdout(false, false));
+        assert!(logs_to_stdout(false, true));
+    }
+}
+
+#[cfg(test)]
+mod wire_logger_tests {
+    use std::sync::{Arc, Mutex};
+    use tracing_subscriber::layer::SubscriberExt;
+
+    const PAYLOAD: &str = "zs-secure-input-value";
+
+    struct Capture(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Capture {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// What a process configured with `rust_log` writes for the events
+    /// tungstenite emits around a message, and one of Zeron's own.
+    fn logged(rust_log: &str) -> String {
+        let sink = Arc::new(Mutex::new(Vec::new()));
+        let writer = sink.clone();
+        let subscriber = super::filtered(tracing_subscriber::EnvFilter::new(rust_log)).with(
+            tracing_subscriber::fmt::layer()
+                .with_ansi(false)
+                .with_writer(move || Capture(writer.clone())),
+        );
+        tracing::subscriber::with_default(subscriber, || {
+            let _relay = tracing::info_span!("relay").entered();
+            tracing::trace!(target: "tungstenite::protocol", "Received message {PAYLOAD}");
+            tracing::trace!(target: "tungstenite::protocol::frame", "received frame {PAYLOAD}");
+            tracing::trace!(target: "tokio_tungstenite::compat", "Read.read {PAYLOAD}");
+            tracing::debug!(target: "tungstenite::protocol", "Received close frame");
+            tracing::trace!(target: "tungstenite_adjacent", "another crate");
+            tracing::trace!("zeron's own trace");
+        });
+        let bytes = sink.lock().unwrap().clone();
+        String::from_utf8(bytes).unwrap()
+    }
+
+    #[test]
+    fn no_rust_log_setting_prints_what_crosses_a_websocket() {
+        for rust_log in [
+            "trace",
+            "tungstenite=trace,tokio_tungstenite=trace",
+            "tungstenite::protocol=trace,tungstenite::protocol::frame=trace,\
+             tokio_tungstenite::compat=trace",
+            "[relay]=trace",
+        ] {
+            let logged = logged(rust_log);
+            assert!(!logged.contains(PAYLOAD), "{rust_log}: {logged}");
+            // The cap is on trace alone.
+            assert!(
+                logged.contains("Received close frame"),
+                "{rust_log}: {logged}"
+            );
+        }
+        // Everything else still logs at the level asked for.
+        let logged = logged("trace");
+        assert!(logged.contains("zeron's own trace"), "{logged}");
+        assert!(logged.contains("another crate"), "{logged}");
+    }
+}
+
+#[cfg(all(test, unix))]
+mod daemon_log_tests {
+    use super::trim_appended_log;
+    use std::io::Write as _;
+
+    fn appending(path: &std::path::Path) -> std::fs::File {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+            .unwrap()
+    }
+
+    #[test]
+    fn an_oversized_appended_log_is_emptied_and_writes_continue_from_the_start() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.log");
+        // launchd's fd: opened O_APPEND before the process starts.
+        let mut stderr = appending(&path);
+        stderr.write_all(&[b'a'; 120]).unwrap();
+        assert_eq!(trim_appended_log(&stderr, &path, 100), Some(120));
+        stderr.write_all(b"panic\n").unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "panic\n");
+    }
+
+    #[test]
+    fn a_log_that_is_small_not_appended_or_not_this_stream_is_left_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("daemon.log");
+        let mut stderr = appending(&path);
+        stderr.write_all(&[b'a'; 120]).unwrap();
+        // Under the limit.
+        assert_eq!(trim_appended_log(&stderr, &path, 120), None);
+        // Opened without O_APPEND: a write after truncating would land at
+        // offset 120 and leave a hole.
+        let mut plain = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+        plain.write_all(&[b'b'; 120]).unwrap();
+        assert_eq!(trim_appended_log(&plain, &path, 100), None);
+        // stderr is some other file (a terminal, another redirect).
+        let other = appending(&dir.path().join("other.log"));
+        assert_eq!(trim_appended_log(&other, &path, 100), None);
+        // No daemon.log at all.
+        assert_eq!(
+            trim_appended_log(&stderr, &dir.path().join("none"), 100),
+            None
+        );
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), 120);
     }
 }
 

@@ -75,6 +75,8 @@ function instance(store) {
         await store.agents.update({agent:{...doc,status:'idle',activeRunId:null}});
         resolve({status});
       };
+      // The model is done; the run stays open on a background subagent.
+      if (prompt === 'background-wait') onDelta({update:{type:'turn-ended'}});
       let toolFinished = prompt !== 'native-tool';
       if (!toolFinished) {
         onDelta({update:{type:'tool-call-started',callId:'active-shell',toolCall:{type:'shell'}}});
@@ -102,7 +104,7 @@ function instance(store) {
           }
           if(prompt === 'native-revert') {await finish('finished'); return 'revert_to_followup';}
           if (!toolFinished) throw new Error('steering killed the active shell');
-          if(!['native-steer','native-tool'].includes(prompt)) return 'revert_to_followup';
+          if(!['native-steer','native-tool','background-wait'].includes(prompt)) return 'revert_to_followup';
           store.logPrompt(text);
           onDelta({update:{type:'text-delta',text:'NATIVE:'+text}});
           clearTimeout(steerTimer);
@@ -131,7 +133,7 @@ function instance(store) {
             await new Promise(r=>setTimeout(r,50));
           }
           if(prompt==='result-only'){await finish('finished');return {status:'finished',result:'settled reply'};}
-          if(['hang','silent','hung-cancel','native-steer','native-revert','native-tool','native-concurrent','native-mixed'].includes(prompt))return pending;
+          if(['hang','silent','hung-cancel','native-steer','native-revert','native-tool','native-concurrent','native-mixed','background-wait'].includes(prompt))return pending;
           await finish('finished');return {status:'finished'};
         },
       };

@@ -13,8 +13,18 @@
  * Sidecars (`/tail`, `/diff`) are host-PUBLISHED and served verbatim: the DO
  * never materializes anything.
  *
- * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
- * auto-response pair; alarms retry accepted rows' host wakes and back up to R2.
+ * Live relay (docs/ios-energy-profile-2026-11.md F5): a streaming host
+ * commits every ~120 ms, and each commit used to be one frame to every
+ * socket. Now a socket that declared `caps: ["rows2"]` gets its relays
+ * batched — one `rows` frame per RELAY_WINDOW_MS (or sooner when the batch
+ * is large), seq order preserved — and a socket that sent `attach
+ * {attached: false}` gets none at all until it attaches again and asks for
+ * a backfill. Older clients keep the one-`row`-per-commit shape.
+ *
+ * Hibernation discipline: no wall-clock timers except the relay window (a
+ * push has already woken the DO; the timer only holds it a moment longer);
+ * ping/pong rides the auto-response pair; alarms retry accepted rows' host
+ * wakes and back up to R2.
  */
 import { createBlobStore, type BlobStore } from "./blobs";
 import { readCapped } from "./read-capped";
@@ -35,7 +45,9 @@ import {
   setMeta,
   STAGED_CHECKPOINT_BLOB
 } from "./chat-log";
-import { decodeFrame, encodeFrame, FRAME, RELAY_FRAME_TYPES } from "./chat-frames";
+import {
+  CAP_ROWS, decodeFrame, encodeFrame, encodeRowsFrame, FRAME, MAX_ROWS_PER_FRAME, RELAY_FRAME_TYPES, type RelayedRow
+} from "./chat-frames";
 import {
   decodeVersion, drainQueueIntoRows, enqueueRow, ensureRelayQueue, hasRelayQueue, markDelivered,
   markDeliveredByOthers, queueHolds, queueLength, queueRows, versionIncludes
@@ -72,6 +84,12 @@ const PRESENCE_TTL_MS = 30_000;
 const QUOTA_WINDOW_MS = 60_000;
 const QUOTA_MAX_PUSHES = 300;
 const QUOTA_MAX_BYTES = 8 * 1024 * 1024;
+/** Relays to a `rows`-capable socket are held this long and sent as one
+ * frame. A streaming host commits every ~120 ms, so this is 2–4 commits
+ * per frame while keeping the viewer within a glance of live. */
+export const RELAY_WINDOW_MS = 300;
+/** A pending batch this large goes out at once (a big paste, a burst). */
+export const RELAY_FLUSH_BYTES = 64 * 1024;
 /** How long per-push bookkeeping (the stored head copy, the per-device push
  * counts) may lag. Writing them per push made up 2 of a push's 5 billed rows;
  * an active room now pays a few rows every five minutes instead. */
@@ -98,6 +116,11 @@ interface SocketState {
   ready?: boolean;
   chatId?: string;
   hostDevice?: string;
+  /** Capabilities from the hello (`rows`: accepts batched relays). Absent =
+   * pre-capability client, one `row` frame per commit. */
+  caps?: string[];
+  /** The socket asked for no live relays (`attach {attached: false}`). */
+  detached?: boolean;
   /** This socket's hello asked for the relay layer, and the layer is on. */
   relay?: boolean;
   /** The caller's org, to find the chat's registry. Only with the layer on. */
@@ -127,6 +150,9 @@ export class ChatRoom implements DurableObject {
   private readonly presence = new Map<string, number>();
   /** device → rolling push quota window. Memory-only. */
   private readonly quotas = new Map<string, QuotaWindow>();
+  /** Relays waiting for each `rows`-capable socket's next frame. */
+  private readonly pendingRelays = new Map<WebSocket, { rows: RelayedRow[]; bytes: number }>();
+  private relayTimer: ReturnType<typeof setTimeout> | undefined;
   /** device → push counts not yet in `meta.pushOutcomes`. /stats merges them.
    * Eviction can lose the counts since the last flush; they're diagnostics. */
   private readonly unflushedOutcomes = new Map<string, PushOutcome>();
@@ -416,11 +442,7 @@ export class ChatRoom implements DurableObject {
       if (!outcome.dup) {
         // Live relay to every ready socket — a same-device socket would
         // re-import its own bytes as a Loro no-op, so no exclusion needed.
-        for (const socket of this.ctx.getWebSockets()) {
-          const socketState = socket.deserializeAttachment() as SocketState | null;
-          if (!socketState?.ready) continue;
-          send(socket, FRAME.row, { seq: outcome.seq, device, batchId }, payload);
-        }
+        this.relay({ seq: outcome.seq, device, batchId, payload }, undefined);
       }
       return json({ batchId, seq: outcome.seq, dup: outcome.dup });
     }
@@ -507,6 +529,12 @@ export class ChatRoom implements DurableObject {
       ws.close(1012, "relay layer off");
       return;
     }
+    if (frame?.type === FRAME.announce && !state.relay && typeof frame.header.attached === "boolean") {
+      // A Forge client from before the relay layer: its `attach` was 0x0d,
+      // which is `announce` now. Without this it could never attach again.
+      this.handleAttach(ws, state, frame.header);
+      return;
+    }
     if (!frame || (RELAY_FRAME_TYPES.has(frame.type) && !this.relayEnabled())) {
       send(ws, FRAME.error, { code: "bad_frame", message: "malformed frame" });
       return;
@@ -523,6 +551,9 @@ export class ChatRoom implements DurableObject {
         return;
       case FRAME.presence:
         this.handlePresence(ws, state, frame.header, frame.payload);
+        return;
+      case FRAME.attach:
+        this.handleAttach(ws, state, frame.header);
         return;
       case FRAME.probe:
         send(ws, FRAME.probeOk, { headSeq: headSeq(this.ctx.storage.sql) });
@@ -547,12 +578,13 @@ export class ChatRoom implements DurableObject {
     }
   }
 
-  async webSocketClose(): Promise<void> {
-    /* nothing to save: rows are written synchronously on push */
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    // Rows are written synchronously on push; only queued relays to drop.
+    this.pendingRelays.delete(ws);
   }
 
-  async webSocketError(): Promise<void> {
-    /* ditto */
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.pendingRelays.delete(ws);
   }
 
   private handleHello(ws: WebSocket, state: SocketState, header: Record<string, unknown>): void {
@@ -560,6 +592,13 @@ export class ChatRoom implements DurableObject {
       state.device = header.device;
     }
     state.ready = true;
+    if (Array.isArray(header.caps)) {
+      state.caps = header.caps.filter((c): c is string => typeof c === "string").slice(0, 16);
+    } else {
+      delete state.caps;
+    }
+    if (header.attached === false) state.detached = true;
+    else delete state.detached;
     const layer = this.relayEnabled();
     state.relay = layer && header.relay === 1;
     if (!state.relay) delete state.relay;
@@ -995,10 +1034,80 @@ export class ChatRoom implements DurableObject {
     const after = typeof header.after === "number" && header.after >= 0 ? header.after : 0;
     const exclude = header.excludeOwn === true ? state.device : undefined;
     const sql = this.ctx.storage.sql;
+    // The backfill reads every stored row, queued relays included: flush
+    // them first so this socket never sees a seq go backwards.
+    this.flushRelays(ws);
     for (const row of rowsAfter(sql, after, exclude)) {
       send(ws, FRAME.row, { seq: row.seq, device: row.device, batchId: row.batchId }, row.bytes);
     }
     send(ws, FRAME.rowsDone, { headSeq: headSeq(sql) });
+  }
+
+  /** `attach {attached}` — toggle live relays for this socket. Detaching
+   * drops anything queued for it; attaching replays nothing (the client
+   * asks for a backfill from its cursor). */
+  private handleAttach(ws: WebSocket, state: SocketState, header: Record<string, unknown>): void {
+    if (!state.ready) {
+      send(ws, FRAME.error, { code: "hello_first", message: "attach before hello" });
+      return;
+    }
+    if (header.attached === false) {
+      state.detached = true;
+      this.pendingRelays.delete(ws);
+    } else {
+      delete state.detached;
+    }
+    ws.serializeAttachment(state);
+  }
+
+  // ── live relay ───────────────────────────────────────────────────────────
+
+  /** Relay one accepted row to every ready socket but `from`: queued for a
+   * `rows`-capable socket, sent at once to an older one, skipped for a
+   * detached one. */
+  private relay(row: RelayedRow, from: WebSocket | undefined): void {
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === from) continue;
+      const socketState = socket.deserializeAttachment() as SocketState | null;
+      if (!socketState?.ready || socketState.detached) continue;
+      if (!socketState.caps?.includes(CAP_ROWS)) {
+        send(socket, FRAME.row, { seq: row.seq, device: row.device, batchId: row.batchId }, row.payload);
+        continue;
+      }
+      let pending = this.pendingRelays.get(socket);
+      if (!pending) {
+        pending = { rows: [], bytes: 0 };
+        this.pendingRelays.set(socket, pending);
+      }
+      pending.rows.push(row);
+      pending.bytes += row.payload.length;
+      if (pending.rows.length >= MAX_ROWS_PER_FRAME || pending.bytes >= RELAY_FLUSH_BYTES) {
+        this.flushRelays(socket);
+      } else {
+        this.relayTimer ??= setTimeout(() => this.flushRelays(), RELAY_WINDOW_MS);
+      }
+    }
+  }
+
+  /** Send queued relays — for one socket, or for all when the window closes.
+   * Seq order is the arrival order (pushes apply serially in this DO); the
+   * sort is belt and braces. */
+  private flushRelays(only?: WebSocket): void {
+    if (only === undefined) this.relayTimer = undefined;
+    const targets = only === undefined ? [...this.pendingRelays.keys()] : [only];
+    for (const socket of targets) {
+      const pending = this.pendingRelays.get(socket);
+      if (!pending) continue;
+      this.pendingRelays.delete(socket);
+      const state = socket.deserializeAttachment() as SocketState | null;
+      if (!state?.ready || state.detached) continue;
+      pending.rows.sort((a, b) => a.seq - b.seq);
+      sendBytes(socket, encodeRowsFrame(pending.rows));
+    }
+    if (only !== undefined && this.pendingRelays.size === 0 && this.relayTimer !== undefined) {
+      clearTimeout(this.relayTimer);
+      this.relayTimer = undefined;
+    }
   }
 
   private async handlePush(
@@ -1037,18 +1146,11 @@ export class ChatRoom implements DurableObject {
       // bytes; it gets the ack (contrast RegistryRoom, whose LWW merge means
       // the sender must see the merged truth — here bytes are opaque and
       // Loro convergence is the client's business).
-      for (const socket of this.ctx.getWebSockets()) {
-        if (socket === ws) continue;
-        const socketState = socket.deserializeAttachment() as SocketState | null;
-        if (!socketState?.ready) continue;
-        send(
-          socket,
-          FRAME.row,
-          { seq: outcome.seq, device: state.device, batchId },
-          payload
-        );
-      }
+      this.relay({ seq: outcome.seq, device: state.device, batchId, payload }, ws);
     }
+    // The ack carries a seq: anything queued for the sender goes first, so
+    // its cursor never sees the ack's seq as a gap it must repair.
+    this.flushRelays(ws);
     send(ws, FRAME.ack, { batchId, seq: outcome.seq, dup: outcome.dup });
   }
 
@@ -1306,9 +1408,10 @@ const send = (
   type: (typeof FRAME)[keyof typeof FRAME],
   header: Record<string, unknown>,
   payload?: Uint8Array
-): void => {
+): void => sendBytes(ws, encodeFrame(type, header, payload));
+
+const sendBytes = (ws: WebSocket, frame: Uint8Array): void => {
   try {
-    const frame = encodeFrame(type, header, payload);
     ws.send(frame.buffer.slice(frame.byteOffset, frame.byteOffset + frame.byteLength) as ArrayBuffer);
   } catch {
     /* socket already gone; hibernation API cleans it up */

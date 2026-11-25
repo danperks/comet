@@ -38,6 +38,11 @@
 --   route.settings(page?)   to settings (a page's id; else the one shown
 --                           last, General at first)
 --   route.leave_settings()  back where the chats were
+--   route.machines(device?) Forge: to the Machines page (a machine's id;
+--                           else the one shown last, this one at first);
+--                           `leave_settings()` leaves it too
+--   route.over(name)        Forge: whether a route stands over the chats
+--                           (settings, the Machines page)
 --   route.plugin_page(plugin, page)  to a plugin's page (`plugin`, `page`:
 --                           ids); the chats stay as they were under it
 --   route.chat:get()        the chat route (as `current`), held while
@@ -54,10 +59,11 @@
 
 local sessions = require("@account/sessions")
 local look = require("@app/screens/shell/project_look")
+local cues = require("@ds/cues")
 
 local M = {}
 
-export type Current = { name: string, project: string?, session: string?, page: string?, plugin: string? }
+export type Current = { name: string, project: string?, session: string?, page: string?, plugin: string?, device: string? }
 export type Project = { id: string, device: string?, path: string?, name: string? }
 export type Session = { id: string, device: string?, cwd: string?, title: string?, project: string? }
 export type Choice = { value: string, label: string, hue: string?, src: string?, emoji: string?, project: string? }
@@ -67,7 +73,14 @@ local ROUTES = {
 	session = "/session/:id",
 	settings = "/settings/:page",
 	plugin = "/plugin/:plugin/:page",
+	-- Forge (machines): the Machines page, on one machine.
+	machines = "/machines/:device",
 }
+-- Forge (machines): what stands over the chats, their route held under it:
+-- settings, and the Machines page.
+local function over(name: string): boolean
+	return name == "settings" or name == "machines"
+end
 -- The router, made by the shell as it's built (`M.make`, from the app's
 -- script, which runs again on every reload) rather than as this module
 -- loads: a router declares commands and a deep-link handler, which a
@@ -88,6 +101,10 @@ local function parse(path: string): Route
 	if page then
 		return { name = "settings", params = { page = page }, path = path }
 	end
+	local device = string.match(path, "^/machines/([^/]+)$")
+	if device then
+		return { name = "machines", params = { device = device }, path = path }
+	end
 	local plugin, ppage = string.match(path, "^/plugin/([^/]+)/([^/]+)$")
 	if plugin then
 		return { name = "plugin", params = { plugin = plugin, page = ppage }, path = path }
@@ -107,7 +124,7 @@ local function saved(): string?
 		return nil
 	end
 	local r = parse(p)
-	return if r.name == "settings" then nil else r.path
+	return if over(r.name) then nil else r.path
 end
 local start = ui.state("shell_launch_start", saved() or "")
 -- Where it is, across a reload of the scripts; a launch starts where it
@@ -308,6 +325,8 @@ local where = steady(function(): Current
 		return { name = "settings", page = r.params.page }
 	elseif r.name == "plugin" then
 		return { name = "plugin", plugin = r.params.plugin, page = r.params.page }
+	elseif r.name == "machines" then
+		return { name = "machines", device = r.params.device }
 	end
 	local p = chosen:get()
 	-- A chosen project since deleted: none chosen.
@@ -327,13 +346,13 @@ M.current = where
 local held = ui.state("shell_chat_route", { name = "home" } :: Current)
 ui.effect(function()
 	local now = where:get()
-	if now.name ~= "settings" and not same(now, held:peek()) then
+	if not over(now.name) and not same(now, held:peek()) then
 		held:set(now)
 	end
 end)
 M.chat = steady(function(): Current
 	local now = where:get()
-	if now.name ~= "settings" then
+	if not over(now.name) then
 		return now
 	end
 	return held:get()
@@ -353,6 +372,10 @@ end)
 -- what someone chose, which a first launch with no projects asks them for.)
 -- On a new chat it's the composer's pick, the route's until it has made one.
 M.new_chat_project = ui.state("shell_new_chat_project", nil :: string?)
+-- (Forge, draft chats: and the device it has picked, a device's id or
+-- Cloud's "cloud", as the composer says it. Where a new chat typed and left
+-- opens again: screens/shell/forge_draft_chats.)
+M.forge_new_chat_device = ui.state("shell_forge_new_chat_device", nil :: string?)
 M.project = steady(function(): Project?
 	local c = M.chat:get()
 	local p = project_of(if c.name == "home" then (M.new_chat_project:get() or c.project) else c.project)
@@ -413,7 +436,15 @@ end)
 -- says: opened another way, back or by a link, the chat follows a step later.)
 M.opening = nil :: ((id: string) -> ())?
 
+-- Forge (draft chats): a row that is no session's (a new chat's draft,
+-- parked among them: screens/shell/forge_draft_chats, which sets this)
+-- opens its own way; true, it did.
+M.forge_row = nil :: ((id: string) -> boolean)?
+
 function M.open_session(id: string)
+	if M.forge_row and M.forge_row(id) then
+		return
+	end
 	local r = at()
 	if r.name == "session" and r.params.id == id then
 		return
@@ -515,7 +546,7 @@ end)
 -- somewhere it will settle from).
 ui.effect(function()
 	local r = here()
-	if not M.launched:get() or r.name == "settings" then
+	if not M.launched:get() or over(r.name) then
 		return
 	end
 	if last:peek() ~= r.path then
@@ -626,7 +657,17 @@ ui.effect(function()
 	end
 end)
 
-function M.new_chat(project: string?, device: string?)
+-- Forge (draft chats): told as a new chat is asked for, before anything
+-- moves: one asked for from the new-chat page starts blank, what the page
+-- held parked (screens/shell/forge_draft_chats, which sets this). `carry`:
+-- not a new chat asked for but the page as it stands, shown (an appshot
+-- landing on it, a project added for it): what it holds stays.
+M.forge_new_chat = nil :: (() -> ())?
+
+function M.new_chat(project: string?, device: string?, carry: boolean?)
+	if M.forge_new_chat and not carry then
+		M.forge_new_chat()
+	end
 	if project == nil and device == nil then
 		project = narrowed_to()
 		if project == nil then
@@ -639,6 +680,8 @@ function M.new_chat(project: string?, device: string?)
 		end
 	end
 	last_chat:set(nil)
+	-- Forge (sound-pack): a new session's arrival.
+	cues.play("arrival")
 	local on: string? = nil
 	-- (None of the project's there: none chosen, so the composer picks.)
 	local unchosen = false
@@ -692,7 +735,29 @@ function M.settings(page: string?)
 		end
 		return
 	end
-	go("settings", { page = to })
+	-- (Forge: from the Machines page, in its place: one step back to the chats.)
+	go("settings", { page = to }, r.name == "machines")
+end
+
+-- Forge (machines): to the Machines page, on a machine (a device's id; the
+-- one open, else the one shown last, else this one). Another machine, or
+-- the page from settings, takes the place of what stood there, as
+-- settings' pages do: one step back is the chats. Left as settings are
+-- (`leave_settings`).
+local machines_device = ui.persist("forge_machines_device", nil :: string?)
+ui.effect(function()
+	local r = here()
+	if r.name == "machines" and machines_device:peek() ~= r.params.device then
+		machines_device:set(r.params.device)
+	end
+end)
+M.over = over
+function M.machines(device: string?)
+	local r = at()
+	local to = device or (if r.name == "machines" then r.params.device else nil) or machines_device:peek() or sessions.here:peek() or "here"
+	if r.name ~= "machines" or r.params.device ~= to then
+		go("machines", { device = to }, over(r.name))
+	end
 end
 
 -- A `zeron://` link the system handed the app (a clicked banner, a chat's
@@ -730,7 +795,7 @@ end
 -- opens settings again), or, with none to take (it opened there), to the
 -- chat route it holds.
 function M.leave_settings()
-	if at().name ~= "settings" then
+	if not over(at().name) then
 		return
 	end
 	if router and router.can_back:peek() then

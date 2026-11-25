@@ -15,8 +15,17 @@
 --   settings_stub.refuse_next      the next change is refused ("refused")
 --   settings_stub.not_admin        you're a member, not an admin, from now on
 --   settings_stub.signed_in_again  the browser sign-in a delete waits on lands
+--   settings_stub.self_hosted      on a self-hosted server with no sign-in,
+--                                  one a phone can pair with
+--   settings_stub.pairing_loopback   that server, reached on this computer only
+--   settings_stub.pairing_unreachable  that server, not answering
+--   settings_stub.pairing_code     that server, pairing again
 
 local host = require("@app/screens/settings/host")
+-- (Forge: screen sharing's calls, answered the same way.)
+require("./screen_stub")
+-- (Forge: a machine's vitals, the Machines page's.)
+require("./forge_machines_stub")
 local api = require("@account/api")
 local auth = require("@account/auth")
 
@@ -38,6 +47,12 @@ local signing_keys = {
 	{ key = "k_old", fingerprint = "0b0b 1c1c 2d2d 3e3e 4f4f 5a5a 6b6b 7c7c", device_name = "old-laptop", device_id = "d_old", this_device = false, created_at = 1780000000, revoked_at = 1785000000 },
 	{ key = "k_mac", fingerprint = "a1b2 c3d4 e5f6 0718 2930 4a5b 6c7d 8e9f", device_name = "Ada's MacBook Pro", device_id = "d_mac", this_device = true, created_at = 1790000000 },
 }
+-- What `account.pairing` answers (src/pairing.rs): "none" (a server that
+-- doesn't pair by its address: Zeron's own), "code", "loopback" or
+-- "unreachable".
+local pairing_mode = ui.state("settings_stub_pairing", "none")
+-- A code's SVG, as the host draws one (a few modules of it).
+local PAIRING_QR = [[<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 8 8" width="176" height="176"><rect width="8" height="8" fill="#ffffff"/><path d="M1 1h3v3h-3zM5 1h2v2h-2zM1 5h2v2h-2zM5 5h1v1h-1z" fill="#000000"/></svg>]]
 -- That wait, while it's open.
 local signing_in: { ok: any, bad: any }? = nil
 local function waiting(): any
@@ -123,6 +138,7 @@ local engine: { [string]: any } = {
 		effectiveDirectory = "~/.zeron/worktrees",
 	},
 	GetTitleSettings = {},
+	GetTitleFrequency = { frequency = "newChat" },
 	GetNativeSubagents = { switchable = { "claude-code" }, off = {} },
 	GetCodeMode = { supported = { "codex", "muse" }, enabled = {} },
 	GetBackgroundSettings = { keepRunningAfterQuit = true },
@@ -230,6 +246,30 @@ local answers: { [string]: (arg: any) -> any } = {
 		end
 		return settled(true)
 	end,
+	["account.pairing"] = function()
+		local mode = pairing_mode:peek()
+		if mode == "none" then
+			return settled(nil, "unavailable")
+		elseif mode == "unreachable" then
+			return settled(nil, "offline")
+		elseif mode == "loopback" then
+			return settled({
+				url = "zeron://pair?v=1&origin=http%3A%2F%2F127.0.0.1%3A8787",
+				origin = "http://127.0.0.1:8787",
+				loopback = true,
+				user_id = "local",
+				org_id = "local",
+			})
+		end
+		return settled({
+			url = "zeron://pair?v=1&origin=https%3A%2F%2Fzeron.example.dev",
+			origin = "https://zeron.example.dev",
+			loopback = false,
+			user_id = "local",
+			org_id = "local",
+			qr = PAIRING_QR,
+		})
+	end,
 	["account.members"] = function()
 		local out = {}
 		for _, m in members do
@@ -297,7 +337,7 @@ local answers: { [string]: (arg: any) -> any } = {
 				local w = table.clone(engine[get])
 				w.settings = arg.params
 				engine[get] = w
-			elseif m == "SetTitleSettings" or m == "SetBackgroundSettings" then
+			elseif m == "SetTitleSettings" or m == "SetTitleFrequency" or m == "SetBackgroundSettings" then
 				engine[get] = arg.params
 			elseif m == "SetCodeMode" then
 				local cur = engine[get]
@@ -620,6 +660,33 @@ ui.command {
 		} :: any)
 	end,
 }
+-- A self-hosted server with no sign-in (src/auth.rs `open_edge`): the
+-- engine is its one user in its one organization, and a phone pairs by
+-- its address.
+ui.command {
+	id = "settings_stub.self_hosted",
+	title = "On a self-hosted server with no sign-in",
+	run = function()
+		pairing_mode:set("code")
+		auth.account:set({
+			state = "signed_in",
+			env = "self-hosted",
+			user = { id = "local", email = "local@local" },
+			organization_id = "local",
+			open_edge = true,
+			edge = "https://zeron.example.dev",
+		} :: any)
+	end,
+}
+for _, mode in { "code", "loopback", "unreachable" } do
+	ui.command {
+		id = `settings_stub.pairing_{mode}`,
+		title = `Pairing answers: {mode}`,
+		run = function()
+			pairing_mode:set(mode)
+		end,
+	}
+end
 ui.command {
 	id = "settings_stub.open_account",
 	title = "Open Settings' old Account page",
@@ -683,5 +750,7 @@ ui.command {
 require("./cloud_stub")
 -- The ACP registry's agents (Settings → Providers → Add an agent).
 require("./registry_stub")
+-- Forge: Cursor's source and CLI sign-in (its settings on Providers).
+require("./forge_cursor_stub")
 
 return M

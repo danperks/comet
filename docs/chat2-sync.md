@@ -124,6 +124,16 @@ loro-protocol, no base64 — 33% base64 overhead matters at 1.2 Mbps):
 - `POST /checkpoint {seqCovered, frontier}` + chunked blob: owner-only, guarded by
   `seqCovered >= seqFloor` (floor-monotonic — the dumb replacement for the VV-monotonic
   R2 guard). Rows `seq <= seqCovered` deleted after commit.
+- Live relay shape (`docs/ios-energy-profile-2026-11.md` F5): a socket whose hello
+  declared `caps: ["rows"]` gets other devices' commits batched — one
+  `rows{rows: [{seq, device, batchId, len}…]}` + concatenated payloads frame per
+  ~300 ms window (sooner past 40 rows / 64 KiB), seq-ascending, flushed ahead of any
+  seq-carrying frame to that socket (its own `ack`, a `rowsReq` backfill). A socket
+  without the cap keeps one `row` per commit. `attach{attached: false}` (or
+  `attached: false` in the hello) keeps the membership — push/ack/presence — but
+  stops relays to that socket; attaching again replays nothing, the client asks
+  for `rowsReq{after: cursor}`. Clients detach rooms nobody is looking at that
+  have nothing left to send.
 - Presence: relay opaque ephemeral frames to live sockets with a 30 s TTL sweep —
   broadcast only, no EphemeralStore on the server.
 - Validation kept (all wasm-free): auth/owner, frame shape, row size cap, per-device

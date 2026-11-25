@@ -114,12 +114,14 @@ function M.land(shot: any)
 	end
 	local now = route.current:peek()
 	local where = M.destination:peek()
+	-- (Forge, draft chats: onto the new chat's page as it stands, beside
+	-- what it holds, never a blank one.)
 	if where == "new" then
-		route.new_chat()
+		route.new_chat(nil, nil, true)
 	elseif where == "last" and now.name ~= "session" and last_session:peek() ~= "" then
 		route.open_session(last_session:peek())
 	elseif now.name ~= "session" and now.name ~= "new" then
-		route.new_chat()
+		route.new_chat(nil, nil, true)
 	end
 	local at = route.current:peek()
 	if at.name == "session" and at.session then

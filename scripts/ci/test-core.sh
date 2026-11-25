@@ -13,10 +13,12 @@
 #   zeron-sync, zeron-update   lib only (session-sync-regressions)
 #   zeron-cli, zeron-launch, zeron-notify   `zeron`'s command line, the engine
 #                  helper's start-up and the zeron:// links, shared by the apps
-#   zeron-engine   lib + the integration tests named below (plugin_services: the
-#                  plugin host's services, end to end; also on macOS in zgx-tests.yml). Engine has many other
-#                  integration binaries (live agents etc.) that no workflow ran, so
-#                  they are listed instead of globbed to avoid compiling them.
+#   zeron-engine   lib + `misc` + the integration-test modules named below
+#                  (plugin_services: the plugin host's services, end to end; also
+#                  on macOS in zgx-tests.yml). Engine's other integration tests
+#                  are one binary (`it`); its other modules (live agents etc.)
+#                  were never run by a workflow, so the filter keeps to the
+#                  listed ones.
 #   voice (moved from voice-tests.yml offline-linux, which ran them as 14 separate
 #   `cargo test` builds): zeron-voice-media, zeron-voice-session and zeron-orb
 #                  lib, zeron-proto lib `voice` tests, zeron-mcp lib, zeron-rpc
@@ -42,9 +44,10 @@ done
 # `misc` (harness, engine and preview): the small suites, one binary each.
 # The orb geometry tests live in zeron-orb's `geometry`. `restart_hook`
 # stays a binary of its own: the hook it checks is process-wide.
-for t in misc geometry session_publication restart_resume side_chats message_queue voice_runtime device_routing device_room plugin_services restart_hook; do
+for t in misc geometry it device_room plugin_services restart_hook; do
   tests+=(--test "$t")
 done
+engine='session_publication|restart_resume|side_chats|message_queue|voice_runtime|device_routing'
 
 exec cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-fast \
   -p zeron-harness -p zeron-engine -p zeron-sync -p zeron-update -p zeron-doc -p zeron-preview \
@@ -52,4 +55,4 @@ exec cargo nextest run --config-file scripts/ci/nextest.toml --locked --no-fail-
   -p zeron-cli -p zeron-launch -p zeron-notify \
   --features zeron-harness/native-fixture \
   --lib --bins "${tests[@]}" \
-  -E 'not ((package(zeron-proto) & not test(voice)) | (package(zeron-rpc) & kind(lib)))' "$@"
+  -E "not ((package(zeron-proto) & not test(voice)) | (package(zeron-rpc) & kind(lib)) | (binary_id(zeron-engine::it) & not test(/^($engine)::/)))" "$@"

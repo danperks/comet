@@ -5,7 +5,7 @@
 local api = require("@account/api")
 
 export type Step = "signin" | "appearance" | "username" | "card" | "org" | "invite" | "github" | "providers" | "done"
-export type Path = "signed_in" | "skipped"
+export type Path = "signed_in" | "skipped" | "self_hosted"
 export type Appearance = "system" | "dark" | "light"
 -- What sign-in was started for: a new account, or one already had.
 export type Account = "create" | "existing"
@@ -14,13 +14,17 @@ export type SignIn = "ready" | "waiting" | "failed"
 
 local M = {}
 
--- The two ways through, in order. Signed in: the look, then the account's
+-- The ways through, in order. Signed in: the look, then the account's
 -- name and card, naming its organization and inviting to it, GitHub, the
--- agents. Without an account: the look and the agents. Both open on sign-in
--- and end on done.
+-- agents. Without an account: the look and the agents. On a self-hosted
+-- server with no sign-in (`auth.open_edge`): the look and the agents too,
+-- its chats synced through that server (there is no username, card or
+-- organization to set up, and no GitHub app of Zeron's). All open on
+-- sign-in and end on done.
 M.PATHS = {
 	signed_in = { "signin", "appearance", "username", "card", "org", "invite", "github", "providers", "done" },
 	skipped = { "signin", "appearance", "providers", "done" },
+	self_hosted = { "signin", "appearance", "providers", "done" },
 } :: { [Path]: { Step } }
 
 -- Someone who already had Zeron, first in this interface: the intro, then only
@@ -61,8 +65,8 @@ M.replay = ui.shared("onboarding.replay", false):peek() == true
 
 local start = ui.shared("onboarding.start", "signin"):peek() :: Step
 M.step = ui.state("step", start)
--- Which way through: signed in (a sign-in, or a session that was kept), or
--- skipped at sign-in.
+-- Which way through: signed in (a sign-in, or a session that was kept),
+-- skipped at sign-in, or a self-hosted server's.
 M.path = ui.state("path", "skipped" :: Path)
 -- The account had its username when it signed in: claiming one isn't a
 -- step of this run (`username` leaves the path; its card still shows).

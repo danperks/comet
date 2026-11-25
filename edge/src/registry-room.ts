@@ -17,6 +17,17 @@
  * - `meta` — a lagging seq copy, gcFloor, per-device push attribution, backup
  *   marks. Per-push bookkeeping waits for the alarm's flush (≤ 5 min).
  * - presence — memory-only by construction (15s client beats, rebroadcast).
+ * - liveness — memory-only too: an engine's 15s "these runs are still alive"
+ *   beat (`live` frame: one timestamp + chat ids). It moves `updatedAt` on
+ *   the readers' replicas without a row write, a seq bump, or a clock —
+ *   the row itself is rewritten only when a field actually changes
+ *   (docs/ios-energy-profile-2026-11.md F4).
+ *
+ * Ephemera reach clients that declared the `live` capability in their hello
+ * as coalesced `beat` frames (presence + liveness, one frame per socket per
+ * short window). Older clients redial on an unknown frame tag, so they get
+ * the old shapes instead: 1:1 `presence` relays, and liveness folded into a
+ * synthesized `rows` frame at the current seq.
  *
  * Cloud runners (the Worker stamps RUNNER_DEVICE_HEADER for runner bearers)
  * act as their device, not the user: row deliveries to them are filtered and
@@ -25,9 +36,11 @@
  * the person's CloudAccount sets it (`/runner-reach`), and the Worker asks
  * here before a runner reaches another chat or device (`/runner-admit`).
  *
- * Hibernation discipline: ZERO wall-clock timers; ping/pong rides the
- * auto-response pair; the one alarm does the bookkeeping flush and, daily,
- * tombstone GC + the R2 backup.
+ * Hibernation discipline: no wall-clock timers except the sub-second beat
+ * coalescing window (an inbound beat has already woken the DO; the timer
+ * only holds it a moment longer); ping/pong rides the auto-response pair;
+ * the one alarm does the bookkeeping flush and, daily, tombstone GC + the
+ * R2 backup.
  */
 import { applyOp, validateOp, type Op, type Row } from "./registry-core";
 import {
@@ -78,6 +91,14 @@ const TOMBSTONE_RETAIN_MS = 30 * DAY_MS;
 const MAX_BATCH_OPS = 500;
 /** Serialized inbound frame budget. */
 const MAX_FRAME_BYTES = 1_000_000;
+/** Chats one liveness beat may name (an engine's running runs). */
+const MAX_LIVE_CHATS = 200;
+/** Ephemera (presence, liveness) addressed to a `live`-capable socket are
+ * held this long and sent as one `beat`, so beats from several devices that
+ * land close together cost one frame per reader, not one each. */
+export const BEAT_WINDOW_MS = 500;
+/** The capability this room offers (echoed in `state.caps`). */
+const CAP_LIVE = "live";
 /** How long per-push bookkeeping (the stored seq copy, per-device push
  * counts) may lag. Writing it on every push was 3 of a
  * one-row push's 5 billed rows; an active room now pays a few rows per
@@ -89,11 +110,26 @@ interface SocketState {
   device: string;
   /** Set once a valid hello established the session. */
   ready?: boolean;
+  /** Capabilities the client declared in its hello (`live`: accepts `beat`
+   * frames and applies `state.live` itself). Absent = pre-capability client. */
+  caps?: string[];
   /** Cloud runner socket: its verified device id. Rows are filtered and
    * pushes ownership-checked for it (registry-runner.ts). */
   runner?: string;
   /** The runner's account (logical Cloud device; JWT `cld`). */
   runnerAccount?: string;
+}
+
+/** One device's latest liveness beat. */
+interface LiveBeat {
+  at: number;
+  chats: string[];
+}
+
+/** Ephemera waiting for one socket's next `beat` frame. */
+interface PendingBeat {
+  presence: Record<string, number>;
+  live: Record<string, LiveBeat>;
 }
 
 /** An op a runner pushed that it does not own — skipped, not fatal. */
@@ -150,6 +186,12 @@ export class RegistryRoom implements DurableObject {
   private readonly env: Env;
   /** device → last presence beat (epoch ms). Memory-only. */
   private readonly presence = new Map<string, number>();
+  /** device → its latest liveness beat (validated: rows that exist, are
+   * live, and are hosted by that device). Memory-only. */
+  private readonly liveness = new Map<string, LiveBeat>();
+  /** Ephemera queued per `live`-capable socket until the window closes. */
+  private readonly pendingBeats = new Map<WebSocket, PendingBeat>();
+  private beatTimer: ReturnType<typeof setTimeout> | undefined;
   /** Every statement goes through here, so /stats can say what this object
    * has written since it started. */
   private readonly sql: WriteMeter;
@@ -585,23 +627,21 @@ export class RegistryRoom implements DurableObject {
       const cursor = Number.isInteger(sinceNum) && sinceNum >= 0 ? sinceNum : null;
       const device = runner ?? url.searchParams.get("device") ?? "";
       if (device !== "" && url.searchParams.get("beat") === "1") {
-        const at = Date.now();
-        this.presence.set(device, at);
-        for (const socket of this.ctx.getWebSockets()) {
-          const socketState = socket.deserializeAttachment() as SocketState | null;
-          if (!socketState?.ready) continue;
-          send(socket, { t: "presence", device, at });
-        }
+        this.recordPresence(device, Date.now(), undefined);
       }
+      // `?caps=live`: the puller applies `live` itself (the hello's twin).
+      const live = (url.searchParams.get("caps") ?? "").split(",").includes(CAP_LIVE);
       const seq = this.seq();
       const gcFloor = this.gcFloor();
       const full = this.runnerBehind(runner, cursor, cursor === null || cursor < gcFloor || cursor > seq);
+      const rows = this.visible(full || cursor === null ? this.rowsSince(0) : this.rowsSince(cursor), runner);
       return json({
         seq,
         full,
         gcFloor,
-        rows: this.visible(full || cursor === null ? this.rowsSince(0) : this.rowsSince(cursor), runner),
-        presence: Object.fromEntries(this.presence)
+        rows: live ? rows : this.withLiveness(rows),
+        presence: Object.fromEntries(this.presence),
+        ...(live ? { live: Object.fromEntries(this.liveness), caps: [CAP_LIVE] } : {})
       });
     }
 
@@ -725,6 +765,9 @@ export class RegistryRoom implements DurableObject {
       case "presence":
         this.handlePresence(ws, state, frame);
         return;
+      case "live":
+        this.handleLive(ws, state, frame);
+        return;
       case "probe":
         send(ws, { t: "probe-ok", seq: this.seq() });
         return;
@@ -733,12 +776,13 @@ export class RegistryRoom implements DurableObject {
     }
   }
 
-  async webSocketClose(): Promise<void> {
-    /* nothing buffered; rows are written synchronously on push */
+  async webSocketClose(ws: WebSocket): Promise<void> {
+    // Rows are written synchronously on push; only queued ephemera to drop.
+    this.pendingBeats.delete(ws);
   }
 
-  async webSocketError(): Promise<void> {
-    /* ditto */
+  async webSocketError(ws: WebSocket): Promise<void> {
+    this.pendingBeats.delete(ws);
   }
 
   private handleHello(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
@@ -747,6 +791,11 @@ export class RegistryRoom implements DurableObject {
       state.device = frame.device;
     }
     state.ready = true;
+    if (Array.isArray(frame.caps)) {
+      state.caps = frame.caps.filter((c): c is string => typeof c === "string").slice(0, 16);
+    } else {
+      delete state.caps;
+    }
     ws.serializeAttachment(state);
     const seq = this.seq();
     const gcFloor = this.gcFloor();
@@ -757,14 +806,114 @@ export class RegistryRoom implements DurableObject {
     // Cloud machine's cursor from before it saw every row (runnerBehind).
     const full = this.runnerBehind(state.runner, cursor, cursor === null || cursor < gcFloor || cursor > seq);
     const rows = this.visible(full || cursor === null ? this.rowsSince(0) : this.rowsSince(cursor), state.runner);
+    const live = hasCap(state, CAP_LIVE);
     send(ws, {
       t: "state",
       seq,
       full,
       gcFloor,
-      rows,
-      presence: Object.fromEntries(this.presence)
+      // A capable client applies `live` itself; an older one gets the
+      // liveness folded into the rows it is about to replace anyway.
+      rows: live ? rows : this.withLiveness(rows),
+      presence: Object.fromEntries(this.presence),
+      ...(live ? { live: Object.fromEntries(this.liveness), caps: [CAP_LIVE] } : {})
     });
+  }
+
+  // ── ephemera: presence + liveness ─────────────────────────────────────────
+
+  /** An engine's "these runs are still alive" beat: `{at, chats}`. Only
+   * session rows that exist, are live and are hosted by the sender count;
+   * anything else is dropped silently (a stale id, a row another device
+   * owns). Never persisted, never a seq bump. */
+  private handleLive(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
+    if (!state.ready || state.device === "") return;
+    const at = typeof frame.at === "number" && Number.isFinite(frame.at) ? frame.at : Date.now();
+    if (!Array.isArray(frame.chats) || frame.chats.length > MAX_LIVE_CHATS) {
+      send(ws, { t: "error", code: "bad_frame", message: "live: chats must be a short array" });
+      return;
+    }
+    const rows: Row[] = [];
+    for (const chat of frame.chats) {
+      if (typeof chat !== "string") continue;
+      const row = this.loadRow("sessions", chat);
+      if (!row || row.deleted || row.fields.deviceId !== state.device) continue;
+      rows.push(row);
+    }
+    if (rows.length === 0) return;
+    const beat: LiveBeat = { at, chats: rows.map((row) => row.id) };
+    this.liveness.set(state.device, beat);
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === ws) continue;
+      const socketState = socket.deserializeAttachment() as SocketState | null;
+      if (!socketState?.ready) continue;
+      const visible = this.visible(rows, socketState.runner);
+      if (visible.length === 0) continue;
+      if (hasCap(socketState, CAP_LIVE)) {
+        this.queueBeat(socket, (pending) => {
+          pending.live[state.device] = { at, chats: visible.map((row) => row.id) };
+        });
+      } else {
+        // Pre-capability reader: the only thing it understands is a row.
+        // `seq` is the current seq, which `apply_rows` accepts as a no-move.
+        send(socket, { t: "rows", seq: this.seq(), rows: this.withLiveness(visible) });
+      }
+    }
+  }
+
+  /** `rows` with each session's `updatedAt` raised to its host's liveness
+   * beat — what a pre-capability reader needs to see to keep "Working" lit.
+   * Copies; stored rows and their clocks are untouched. */
+  private withLiveness(rows: Row[]): Row[] {
+    if (this.liveness.size === 0) return rows;
+    return rows.map((row) => {
+      if (row.kind !== "sessions" || row.deleted) return row;
+      const beat = typeof row.fields.deviceId === "string" ? this.liveness.get(row.fields.deviceId) : undefined;
+      if (!beat || !beat.chats.includes(row.id)) return row;
+      const current = typeof row.fields.updatedAt === "number" ? row.fields.updatedAt : 0;
+      if (current >= beat.at) return row;
+      return { ...row, fields: { ...row.fields, updatedAt: beat.at } };
+    });
+  }
+
+  /** Record a presence beat and relay it: queued into the next `beat` for
+   * capable sockets, a 1:1 `presence` frame for older ones. `from` (the
+   * sender's socket, if any) is skipped — its own beat is not news. */
+  private recordPresence(device: string, at: number, from: WebSocket | undefined): void {
+    this.presence.set(device, at);
+    for (const socket of this.ctx.getWebSockets()) {
+      if (socket === from) continue;
+      const socketState = socket.deserializeAttachment() as SocketState | null;
+      if (!socketState?.ready) continue;
+      if (hasCap(socketState, CAP_LIVE)) {
+        this.queueBeat(socket, (pending) => {
+          pending.presence[device] = at;
+        });
+      } else {
+        send(socket, { t: "presence", device, at });
+      }
+    }
+  }
+
+  private queueBeat(socket: WebSocket, add: (pending: PendingBeat) => void): void {
+    let pending = this.pendingBeats.get(socket);
+    if (!pending) {
+      pending = { presence: {}, live: {} };
+      this.pendingBeats.set(socket, pending);
+    }
+    add(pending);
+    this.beatTimer ??= setTimeout(() => this.flushBeats(), BEAT_WINDOW_MS);
+  }
+
+  private flushBeats(): void {
+    this.beatTimer = undefined;
+    const pending = [...this.pendingBeats];
+    this.pendingBeats.clear();
+    for (const [socket, beat] of pending) {
+      const state = socket.deserializeAttachment() as SocketState | null;
+      if (!state?.ready) continue;
+      send(socket, { t: "beat", presence: beat.presence, live: beat.live });
+    }
   }
 
   private handlePush(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
@@ -974,13 +1123,7 @@ export class RegistryRoom implements DurableObject {
   private handlePresence(ws: WebSocket, state: SocketState, frame: Record<string, unknown>): void {
     if (!state.ready || state.device === "") return;
     const at = typeof frame.at === "number" ? frame.at : Date.now();
-    this.presence.set(state.device, at);
-    for (const socket of this.ctx.getWebSockets()) {
-      if (socket === ws) continue;
-      const socketState = socket.deserializeAttachment() as SocketState | null;
-      if (!socketState?.ready) continue;
-      send(socket, { t: "presence", device: state.device, at });
-    }
+    this.recordPresence(state.device, at, ws);
   }
 
   /** Per-device attribution on /stats. An accepted push is counted in
@@ -1103,6 +1246,8 @@ export class RegistryRoom implements DurableObject {
     this.sql.exec("DELETE FROM meta WHERE key = 'backupDue'");
   }
 }
+
+const hasCap = (state: SocketState, cap: string): boolean => state.caps?.includes(cap) ?? false;
 
 const send = (ws: WebSocket, frame: Record<string, unknown>): void => {
   try {

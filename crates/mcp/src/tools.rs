@@ -14,6 +14,7 @@ use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use zeron_doc::{SessionCommandPayload, TranscriptWindow};
+use zeron_proto::chat_wait::{ChatWait, ReplyMode, routing_header};
 use zeron_proto::{
     AccessMode, Chat, ChatConfig, HarnessId, ReasoningLevel, RunRequest, SandboxLevel, Session, SessionStatus,
     Space, UserInputAnswer,
@@ -59,15 +60,19 @@ pub struct ToolDef {
 }
 
 pub struct Tools {
-    zeron: Arc<Zeron>,
+    pub(crate) zeron: Arc<Zeron>,
     // Remember successful sends on this MCP connection so wait_for_turn after
     // wait:false also waits for a newly created chat with no session row yet.
     pending_turns: tokio::sync::Mutex<HashMap<String, Arc<PendingTurn>>>,
+    pub(crate) agent: crate::agent_tools::Gate,
     /// Which plugin tools the client was last shown ([`Self::list_all`],
     /// [`Self::watch_plugin_tools`]).
     plugins: plugins::PluginState,
     /// Each device's folder after this chat's last command there.
     command_state: commands::CommandState,
+    /// The client's per-call deadline, where the run's driver declared one
+    /// ([`Self::limit_calls`]).
+    call_limit: std::sync::OnceLock<Duration>,
 }
 
 fn chat_key_schema(extra: Value) -> Value {
@@ -132,7 +137,7 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "list_chats",
-            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first.",
+            description: "Chats with project, device, harness/model, sidebar status, and last activity. Status is working, awaitingInput (needs input), completed (unseen result), errored, or idle. statusStale marks expired live reports; terminalActivity explains OSC 7501 reports. sessionStatus is native execution state. Newest activity first. To give the user a clickable link to a chat, write `[title](zeron-chat:<id>)` in your reply. Zeron opens that chat when they click it. Do not invent a zeron:// URL.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -146,12 +151,12 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "get_chat",
-            description: "One chat's metadata, live status, and any question its agent is currently blocked on.",
+            description: "One chat's metadata, live status, and any question its agent is currently blocked on. To give the user a clickable link to a chat, write `[title](zeron-chat:<id>)` in your reply. Zeron opens that chat when they click it. Do not invent a zeron:// URL.",
             input_schema: chat_key_schema(json!({})),
         },
         ToolDef {
             name: "create_chat",
-            description: "Create a child of your chat to delegate work to (kind subagent, the default when you speak from a chat or pass parent: listed under that chat's Subagents and in its transcript's subagent block), a side chat (kind side: only when the person should treat it as a side conversation of their own), or a standalone session (kind chat, no parent). Any connected provider works (see list_harnesses), whichever provider you run on. Delegation is one level deep: a chat that has a parent cannot create chats. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Select a project and/or device; catalogs are validated on that host. Optionally send a first prompt and wait for the reply. For parallel delegation use create_chats, or launch with wait=false and wait only after all chats have started.",
+            description: "Create a child of your chat to delegate work to (kind subagent, the default when you speak from a chat or pass parent: listed under that chat's Subagents and in its transcript's subagent block), a side chat (kind side: only when the person should treat it as a side conversation of their own), or a standalone session (kind chat, no parent). Any connected provider works (see list_harnesses), whichever provider you run on. Delegation is one level deep: a chat that has a parent cannot create chats. With cloud, the chat runs on a Cloud machine of its own (any built-in agent), from a Cloud chat or a project with a GitHub repository. Select a project and/or device; catalogs are validated on that host. Optionally send a first prompt and wait for the reply. For parallel delegation use create_chats, or launch with wait=false and wait only after all chats have started. To give the user a clickable link to a chat, write `[title](zeron-chat:<id>)` in your reply. Zeron opens that chat when they click it. Do not invent a zeron:// URL.",
             input_schema: json!({
                 "type": "object",
                 "properties": {
@@ -168,16 +173,18 @@ fn catalog() -> Vec<ToolDef> {
                     "title": { "type": "string", "description": "Sidebar title. Otherwise the engine titles it from the first exchange." },
                     "branch": { "type": "string", "description": "Branch label to record on the chat." },
                     "cwd": { "type": "string", "description": "Working directory override (an existing worktree path). Defaults to the project folder." },
+                    "worktree": { "description": "Run in a fresh git worktree of the project (a new zeron/<name> branch), so parallel chats never share a checkout. true branches off the project's current checkout; { \"base\": \"main\" } off a branch or ref. Needs a project and a prompt: the host creates the worktree, and runs the project's worktree setup Action, when the first turn starts.", "oneOf": [{ "type": "boolean" }, { "type": "object", "properties": { "base": { "type": "string" } } }] },
                     "cloud": { "type": "boolean", "default": false, "description": "Run on a Cloud machine of its own (cloning the project's GitHub repository) instead of the project's device. From a Cloud chat, the child clones the same repository; without cloud it shares this machine, unless device or project names another of the person's devices." },
                     "prompt": { "type": "string", "description": "First message to send right away." },
-                    "wait": { "type": "boolean", "default": false, "description": "With prompt: block until the first turn finishes and return the reply." },
+                    "reply": { "type": "string", "enum": ["push", "wait", "none"], "description": "With prompt, how its first turn's reply reaches you. push (default from a chat): Zeron delivers the chat's last message to you as a new message when its turn ends, so carry on or end your turn; never poll. wait: block for it (quick questions only). none: no reply wanted." },
+                    "wait": { "type": "boolean", "default": false, "description": "Same as reply: wait." },
                     "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
                 }
             }),
         },
         ToolDef {
             name: "read_chat",
-            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line.",
+            description: "Read a chat's transcript as plain messages (newest window by default). Tool calls are summarized one per line. To give the user a clickable link to a chat, write `[title](zeron-chat:<id>)` in your reply. Zeron opens that chat when they click it. Do not invent a zeron:// URL.",
             input_schema: chat_key_schema(json!({
                 "limit": { "type": "integer", "minimum": 1, "maximum": 500, "default": 40, "description": "How many messages, counted from the newest." },
                 "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "Skip this many newest messages (paging backwards)." },
@@ -187,11 +194,12 @@ fn catalog() -> Vec<ToolDef> {
         },
         ToolDef {
             name: "send_message",
-            description: "Send a message to a chat. Messages are attributed to your chat. mode 'auto' starts a turn when the chat is idle, steers a running turn through its live mailbox (at the next supported input boundary without interrupting the agent). Use mode 'queue' only to explicitly hold a message for later. With wait=true, blocks until the turn finishes and returns the assistant's reply. For parallel work use send_messages, or send to all chats with wait=false before waiting.",
+            description: "Send a message to a chat. Messages are attributed to your chat. mode 'auto' starts a turn when the chat is idle and interrupts a running turn when it is busy: that turn stops and your message starts the next one at once (the agent keeps its conversation and its background work). Use mode 'steer' to add to a running turn without stopping it (the agent reads it at its next input boundary, which can be after the whole turn), and mode 'queue' only to explicitly hold a message until the turn ends. By default (reply: push) Zeron delivers the chat's last message to you as a new message when its turn ends: carry on with other work or end your turn, and do not poll or wait. reply: wait (or wait=true) blocks until the turn finishes and returns the reply, for quick questions. reply: none sends without wanting a reply. For parallel work use send_messages.",
             input_schema: chat_key_schema(json!({
                 "text": { "type": "string" },
-                "mode": { "type": "string", "enum": ["auto", "run", "steer", "queue"], "default": "auto" },
-                "wait": { "type": "boolean", "default": false },
+                "mode": { "type": "string", "enum": ["auto", "interrupt", "run", "steer", "queue"], "default": "auto" },
+                "reply": { "type": "string", "enum": ["push", "wait", "none"], "description": "How the reply reaches you: push (default from a chat), wait (block for it), or none." },
+                "wait": { "type": "boolean", "default": false, "description": "Same as reply: wait." },
                 "timeout_secs": { "type": "integer", "minimum": 1, "maximum": 3600, "default": 600 }
             })),
         },
@@ -237,12 +245,12 @@ fn catalog() -> Vec<ToolDef> {
         (
             "create_chats",
             "create_chat",
-            "Create multiple chats concurrently: subagents of your chat by default, or side/standalone chats (kind per request, as create_chat). Put each chat's prompt in its request to start all work together. Prefer this for parallel delegation, including harnesses that execute tool calls sequentially. Each request has create_chat arguments; wait defaults to false. Results preserve request order and include per-request errors; successful requests are not rolled back.",
+            "Create multiple chats concurrently: subagents of your chat by default, or side/standalone chats (kind per request, as create_chat). Put each chat's prompt in its request to start all work together. Prefer this for parallel delegation, including harnesses that execute tool calls sequentially. Each request has create_chat arguments; replies are pushed to you by default, so end your turn once all are started. Results preserve request order and include per-request errors; successful requests are not rolled back.",
         ),
         (
             "send_messages",
             "send_message",
-            "Send messages to multiple independent chats concurrently. Prefer this to delegate parallel work to existing chats. Each request has send_message arguments; wait defaults to false. If wait=true, requests still run concurrently. Results preserve request order and include per-request errors; successful sends are not rolled back. Do not include dependent messages to the same chat.",
+            "Send messages to multiple independent chats concurrently. Prefer this to delegate parallel work to existing chats. Each request has send_message arguments; replies are pushed to you by default. If wait=true, requests still run concurrently. Results preserve request order and include per-request errors; successful sends are not rolled back. Do not include dependent messages to the same chat.",
         ),
     ] {
         let item_schema = tools
@@ -698,9 +706,37 @@ struct CreateChatArgs {
     #[serde(default)]
     cloud: bool,
     prompt: Option<String>,
+    reply: Option<String>,
     #[serde(default)]
     wait: bool,
     timeout_secs: Option<u64>,
+    worktree: Option<WorktreeArg>,
+}
+
+/// `worktree: true` (off the project's current checkout) or
+/// `worktree: { base: "main" }`.
+#[derive(Deserialize, Debug, Clone)]
+#[serde(untagged)]
+enum WorktreeArg {
+    Flag(bool),
+    Base { base: Option<String> },
+}
+
+impl WorktreeArg {
+    /// The base ref, or `None` when no worktree was asked for.
+    fn base(&self) -> Option<String> {
+        match self {
+            Self::Flag(false) => None,
+            Self::Flag(true) => Some("HEAD".to_owned()),
+            Self::Base { base } => Some(
+                base.as_deref()
+                    .map(str::trim)
+                    .filter(|b| !b.is_empty())
+                    .unwrap_or("HEAD")
+                    .to_owned(),
+            ),
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -719,6 +755,7 @@ struct SendArgs {
     chat: String,
     text: String,
     mode: Option<String>,
+    reply: Option<String>,
     #[serde(default)]
     wait: bool,
     timeout_secs: Option<u64>,
@@ -754,10 +791,17 @@ fn parse<T: serde::de::DeserializeOwned>(args: Value) -> Result<T, String> {
     serde_json::from_value(args).map_err(|e| format!("invalid arguments: {e}"))
 }
 
-fn wait_duration(secs: Option<u64>) -> Duration {
-    secs.map(Duration::from_secs)
-        .unwrap_or(DEFAULT_WAIT)
-        .min(MAX_WAIT)
+/// The per-call deadline a stdio server's launcher declared
+/// (`MCP_CALL_LIMIT_ENV`), for [`Tools::limit_calls`].
+pub(crate) fn call_limit_from_env() -> Option<Duration> {
+    parse_call_limit(std::env::var(zeron_proto::MCP_CALL_LIMIT_ENV).ok())
+}
+
+fn parse_call_limit(value: Option<String>) -> Option<Duration> {
+    value
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|secs| *secs > 0)
+        .map(Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -835,9 +879,30 @@ impl Tools {
         Self {
             zeron,
             pending_turns: Default::default(),
+            agent: Default::default(),
             plugins: Default::default(),
             command_state: Default::default(),
+            call_limit: Default::default(),
         }
+    }
+
+    /// The agent's MCP client abandons a tool call after `limit`: blocking
+    /// waits end inside it. The engine serves every run from one process,
+    /// so this is each run's own, not the process's environment.
+    pub fn limit_calls(&self, limit: Duration) {
+        let _ = self.call_limit.set(limit);
+    }
+
+    fn call_limit(&self) -> Option<Duration> {
+        self.call_limit.get().copied()
+    }
+
+    fn wait_duration(&self, secs: Option<u64>) -> Duration {
+        let wait = secs
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_WAIT)
+            .min(MAX_WAIT);
+        self.call_limit().map_or(wait, |limit| wait.min(limit))
     }
 
     /// Whether the host launched this server's agent without its own
@@ -856,23 +921,34 @@ impl Tools {
     pub fn list(&self) -> Vec<ToolDef> {
         let in_chat = self.zeron.origin().chat_id.is_some();
         let waits = self.waits_on_background();
-        catalog()
+        let upstream = catalog()
             .into_iter()
             .filter(|tool| match tool.name {
                 SHOW_VISUAL | SHOW_IMAGE => in_chat,
                 WAIT_ON_BACKGROUND => waits,
                 _ => true,
             })
-            .collect()
+            .collect();
+        crate::agent_tools::list(self, upstream)
     }
 
     pub fn has(&self, name: &str) -> bool {
-        self.list().iter().any(|t| t.name == name)
+        let offered = match name {
+            SHOW_VISUAL | SHOW_IMAGE => self.zeron.origin().chat_id.is_some(),
+            WAIT_ON_BACKGROUND => self.waits_on_background(),
+            _ => true,
+        };
+        offered && (catalog().iter().any(|t| t.name == name) || crate::agent_tools::handles(name))
     }
 
     /// `Ok` is the tool's structured result; `Err` is a message the model
     /// should read (surfaced as `isError`, never as a protocol error).
     pub async fn call(&self, name: &str, args: Value) -> Result<Value, String> {
+        // Boxed: the fork's tools would otherwise sit inline in this future,
+        // and with upstream's it overflows a 2 MiB test or worker stack.
+        if let Some(result) = Box::pin(crate::agent_tools::intercept(self, name, &args)).await {
+            return result;
+        }
         let result = match name {
             "whoami" => self.whoami().await,
             "list_devices" => self.list_devices().await,
@@ -1158,6 +1234,14 @@ impl Tools {
         Ok(summary)
     }
 
+    /// [`Self::create_chat`] from tool-shaped JSON (the coordinator's
+    /// `start_worker` builds one).
+    pub(crate) async fn create_chat_json(&self, args: Value) -> anyhow::Result<Value> {
+        // Boxed: nested inside a tool call, the create future is large enough
+        // to overflow a test thread's stack in debug builds.
+        Box::pin(self.create_chat(serde_json::from_value(args)?)).await
+    }
+
     async fn create_chat(&self, args: CreateChatArgs) -> anyhow::Result<Value> {
         // Parent: the explicit `parent` argument, else the chat this server
         // speaks for. Resolved so a prefix/title works and a typo fails loud.
@@ -1311,6 +1395,25 @@ impl Tools {
             plan: args.plan,
         };
 
+        let worktree_base = args.worktree.as_ref().and_then(WorktreeArg::base);
+        if worktree_base.is_some() {
+            anyhow::ensure!(
+                !args.cloud,
+                "worktree and cloud can't be combined: a Cloud chat gets a checkout of its own"
+            );
+            anyhow::ensure!(
+                args.cwd.as_deref().is_none_or(|c| c.trim().is_empty()),
+                "worktree and cwd can't be combined: the worktree becomes the chat's folder"
+            );
+            anyhow::ensure!(
+                space.is_some(),
+                "worktree needs a project (a git repository on the host); pass project"
+            );
+            anyhow::ensure!(
+                args.prompt.as_deref().is_some_and(|p| !p.trim().is_empty()),
+                "worktree needs a prompt: the host creates the worktree when the first turn starts"
+            );
+        }
         let chat_id = uuid::Uuid::new_v4().to_string();
         let mut mutate = json!({
             "op": "createChat",
@@ -1426,7 +1529,9 @@ impl Tools {
                 checkout_id: None,
                 source_context: None,
                 config: Some(config),
+                next_config: None,
                 last_message_preview: None,
+                last_message_author: None,
                 last_message_at: None,
                 created_at: chrono::Utc::now(),
                 harness_session_id: None,
@@ -1443,10 +1548,39 @@ impl Tools {
                 room_gen: None,
                 sleep: None,
             };
+            let reply = self.reply_mode(args.reply.as_deref(), args.wait)?;
+            let worktree = match (&worktree_base, &space) {
+                (Some(base), Some(space)) => Some(zeron_proto::WorktreeSpec {
+                    repo_path: space.path.clone(),
+                    base: base.clone(),
+                    space_id: Some(space.id.clone()),
+                }),
+                _ => None,
+            };
+            if let Some(spec) = &worktree {
+                result["worktree"] = json!({
+                    "base": spec.base,
+                    "note": format!(
+                        "The host creates a fresh zeron/<name> worktree of {} off {} when this turn starts (and runs the project's worktree setup Action); the chat works there. get_chat shows the folder and branch once it exists.",
+                        spec.repo_path, spec.base
+                    ),
+                });
+            }
             let delivered = self
-                .deliver(&chat, space.as_ref(), &harnesses, None, prompt, "run")
+                .deliver_with(
+                    &chat,
+                    space.as_ref(),
+                    &harnesses,
+                    None,
+                    prompt,
+                    "run",
+                    worktree,
+                )
                 .await?;
             result["sent"] = delivered.receipt;
+            if reply == ReplyMode::Push {
+                result["reply"] = self.expect_reply(&chat, None, true).await;
+            }
             let pending = Arc::new(PendingTurn {
                 baseline: None,
                 start: TurnStart {
@@ -1457,9 +1591,9 @@ impl Tools {
                 .lock()
                 .await
                 .insert(chat.id.clone(), pending.clone());
-            if args.wait {
+            if reply == ReplyMode::Wait {
                 result["turn"] = self
-                    .await_pending_turn(&chat, pending, wait_duration(args.timeout_secs))
+                    .await_pending_turn(&chat, pending, self.wait_duration(args.timeout_secs))
                     .await?;
             }
         }
@@ -1527,7 +1661,8 @@ impl Tools {
             .and_then(|id| spaces.iter().find(|s| s.id == id));
         let baseline = session_for(&sessions, &chat);
         let mode = args.mode.as_deref().unwrap_or("auto");
-        let body = self.attribute(&chat, text).await;
+        let reply = self.reply_mode(args.reply.as_deref(), args.wait)?;
+        let body = self.attribute(&chat, text, reply).await;
         let mut result = json!({
             "chatId": chat.id,
             "title": chat.title,
@@ -1536,6 +1671,10 @@ impl Tools {
             .deliver(&chat, space, &harnesses, baseline.as_ref(), body, mode)
             .await?;
         result["sent"] = delivered.receipt;
+        if reply == ReplyMode::Push {
+            let never_ran = baseline.is_none();
+            result["reply"] = self.expect_reply(&chat, baseline.clone(), never_ran).await;
+        }
         let pending = Arc::new(PendingTurn {
             baseline,
             start: TurnStart {
@@ -1546,11 +1685,11 @@ impl Tools {
             .lock()
             .await
             .insert(chat.id.clone(), pending.clone());
-        if args.wait {
+        if reply == ReplyMode::Wait {
             // The message is on its way: not being able to watch the turn
             // must not read as not having sent it.
             result["turn"] = self
-                .await_pending_turn(&chat, pending, wait_duration(args.timeout_secs))
+                .await_pending_turn(&chat, pending, self.wait_duration(args.timeout_secs))
                 .await
                 .unwrap_or_else(|error| {
                     json!({
@@ -1568,7 +1707,7 @@ impl Tools {
         let pending = self.pending_turns.lock().await.get(&chat.id).cloned();
         let turn = match pending {
             Some(pending) => {
-                self.await_pending_turn(&chat, pending, wait_duration(args.timeout_secs))
+                self.await_pending_turn(&chat, pending, self.wait_duration(args.timeout_secs))
                     .await?
             }
             None => {
@@ -1576,7 +1715,7 @@ impl Tools {
                     &chat,
                     None,
                     false,
-                    wait_duration(args.timeout_secs),
+                    self.wait_duration(args.timeout_secs),
                     TurnStart::default(),
                 )
                 .await?
@@ -1734,7 +1873,7 @@ impl Tools {
     /// the receiving agent (and the human reading that transcript) can tell
     /// an agent-to-agent message from a typed one. Reply instructions always
     /// use the full id: display prefixes need not uniquely identify a chat.
-    async fn attribute(&self, target: &Chat, text: &str) -> String {
+    async fn attribute(&self, target: &Chat, text: &str, reply: ReplyMode) -> String {
         let Some(origin_id) = self.zeron.origin().chat_id.as_deref() else {
             return text.to_owned();
         };
@@ -1751,7 +1890,88 @@ impl Tools {
             }
             _ => short(origin_id).to_owned(),
         };
-        zeron_proto::agent_messages::agent_message(&label, origin_id, text)
+        routing_header(&label, origin_id, reply, text)
+    }
+
+    /// The reply mode a send asked for. `wait: true` is the older spelling of
+    /// `reply: wait`. Push needs a chat to deliver into, so a server not
+    /// speaking for one (a user's own MCP client) defaults to none.
+    fn reply_mode(&self, reply: Option<&str>, wait: bool) -> anyhow::Result<ReplyMode> {
+        let has_origin = self.zeron.origin().chat_id.is_some();
+        match reply.map(str::trim).filter(|r| !r.is_empty()) {
+            Some(raw) => {
+                let mode = ReplyMode::parse(raw)
+                    .ok_or_else(|| anyhow::anyhow!("reply must be push, wait, or none"))?;
+                anyhow::ensure!(
+                    mode != ReplyMode::Push || has_origin,
+                    "reply: push needs a chat to deliver into; this server does not speak for one (use wait)"
+                );
+                Ok(mode)
+            }
+            None if wait => Ok(ReplyMode::Wait),
+            None if has_origin => Ok(ReplyMode::Push),
+            None => Ok(ReplyMode::None),
+        }
+    }
+
+    /// Ask the engine to deliver `chat`'s next finished turn into the chat
+    /// this server speaks for. `baseline` is the row from before the send, so
+    /// a turn that ends before the watch lands still counts. The message is
+    /// already sent by now, so a failure here is reported in the result, not
+    /// as a failed send the agent might retry.
+    async fn expect_reply(&self, chat: &Chat, baseline: Option<Session>, never_ran: bool) -> Value {
+        match self.try_expect_reply(chat, baseline, never_ran).await {
+            Ok(reply) => reply,
+            Err(err) => json!({
+                "mode": "none",
+                "warning": format!("The message was sent, but Zeron could not arrange to deliver the reply ({err}). Use wait_for_turn or read_chat to get it."),
+            }),
+        }
+    }
+
+    async fn try_expect_reply(
+        &self,
+        chat: &Chat,
+        baseline: Option<Session>,
+        never_ran: bool,
+    ) -> anyhow::Result<Value> {
+        let origin = self.zeron.origin().chat_id.clone().ok_or_else(|| {
+            anyhow::anyhow!("a pushed reply needs the chat this server speaks for")
+        })?;
+        let from = ChatWait {
+            chat_id: chat.id.clone(),
+            title: chat.title.clone(),
+            baseline,
+            never_ran,
+        };
+        self.zeron
+            .call(
+                zeron_rpc::methods::EXPECT_REPLY,
+                json!({ "chatId": origin, "from": from }),
+            )
+            .await?;
+        Ok(json!({
+            "mode": "push",
+            "note": "Zeron delivers this chat's last message to you as a new message when its turn ends. Do not poll, sleep, or wait for it: carry on with other work, or end your turn.",
+        }))
+    }
+
+    /// A [`ChatWait`] on `chat_ref` for `sleep`'s `untilChats`: the row from
+    /// before this connection's last send to it when there was one, else left
+    /// for the engine to fill with the current row.
+    pub(crate) async fn chat_wait(&self, chat_ref: &str) -> anyhow::Result<ChatWait> {
+        let chat = self.zeron.resolve_chat(chat_ref).await?;
+        let pending = self.pending_turns.lock().await.get(&chat.id).cloned();
+        let (baseline, never_ran) = match pending {
+            Some(pending) => (pending.baseline.clone(), pending.baseline.is_none()),
+            None => (None, false),
+        };
+        Ok(ChatWait {
+            chat_id: chat.id,
+            title: chat.title,
+            baseline,
+            never_ran,
+        })
     }
 
     /// Pick and perform the delivery the composer would.
@@ -1764,26 +1984,51 @@ impl Tools {
         text: String,
         mode: &str,
     ) -> anyhow::Result<Delivered> {
+        self.deliver_with(chat, space, harnesses, session, text, mode, None)
+            .await
+    }
+
+    /// [`Self::deliver`], with a worktree for a run to create on its host.
+    #[allow(clippy::too_many_arguments)]
+    async fn deliver_with(
+        &self,
+        chat: &Chat,
+        space: Option<&Space>,
+        harnesses: &[HarnessInfo],
+        session: Option<&Session>,
+        text: String,
+        mode: &str,
+        worktree: Option<zeron_proto::WorktreeSpec>,
+    ) -> anyhow::Result<Delivered> {
         let harness = chat
             .config
             .as_ref()
             .map(|c| c.harness)
             .map_or_else(|| default_harness(harnesses), Ok)?;
         let (status, _) = status_of(session);
-        // A quiet tool call can outlive the UI's stale-status window. Route
-        // through steering and let the host decide whether a live run exists.
+        // A quiet tool call can outlive the UI's stale-status window. Send
+        // the host a command for a busy chat and let it decide whether a
+        // live run exists.
         let live = session.map(|s| s.status).unwrap_or(SessionStatus::Idle);
         let chosen = match mode {
             "auto" => match live {
                 SessionStatus::Idle | SessionStatus::Errored => "run",
-                SessionStatus::Working => "steer",
+                // An agent's message to a busy chat is urgent ("stop that"):
+                // a steer waits for the agent to read it, which can be the
+                // whole turn.
+                SessionStatus::Working => "interrupt",
                 SessionStatus::AwaitingInput => anyhow::bail!(
-                    "chat {} is waiting for an answer; use respond_to_input (or mode 'queue' to hold this message for after the turn)",
+                    "chat {} is waiting for an answer; use respond_to_input (or mode 'interrupt' to stop its turn and send this message instead, or mode 'queue' to hold it for after the turn)",
                     short(&chat.id)
                 ),
             },
-            "run" | "steer" | "queue" => mode,
-            other => anyhow::bail!("unknown mode {other:?}; expected auto, run, steer, or queue"),
+            // A chat that has never run has no run config on its host yet:
+            // only a run carries one (folder, harness, model, worktree).
+            "interrupt" if session.is_none() => "run",
+            "interrupt" | "run" | "steer" | "queue" => mode,
+            other => anyhow::bail!(
+                "unknown mode {other:?}; expected auto, interrupt, run, steer, or queue"
+            ),
         };
         let new_message_id = uuid::Uuid::new_v4().to_string();
         let (id, message_id) = match chosen {
@@ -1815,7 +2060,7 @@ impl Tools {
                     code_mode: false,
                     resume: None,
                     attachments: Vec::new(),
-                    worktree: None,
+                    worktree,
                     env: Default::default(),
                     extra_mcp: Vec::new(),
                 };
@@ -1831,7 +2076,7 @@ impl Tools {
                     .await?;
                 (id, new_message_id)
             }
-            "steer" => {
+            "interrupt" | "steer" => {
                 let id = self
                     .zeron
                     .queue_command(
@@ -1839,6 +2084,7 @@ impl Tools {
                         &SessionCommandPayload::Steer {
                             prompt: text,
                             message_id: Some(new_message_id.clone()),
+                            interrupt: chosen == "interrupt",
                         },
                     )
                     .await?;
@@ -1866,7 +2112,7 @@ impl Tools {
         pending: Arc<PendingTurn>,
         timeout: Duration,
     ) -> anyhow::Result<Value> {
-        let turn = self
+        let mut turn = self
             .await_turn(
                 chat,
                 pending.baseline.as_ref(),
@@ -1875,6 +2121,14 @@ impl Tools {
                 pending.start.clone(),
             )
             .await?;
+        if turn["timedOut"] == true
+            && let Some(limit) = self.call_limit().filter(|limit| timeout >= *limit)
+        {
+            turn["note"] = json!(format!(
+                "This agent's MCP client ends tool calls after about {}s, so the wait stopped there. The turn is still tracked: call wait_for_turn again to keep waiting.",
+                limit.as_secs()
+            ));
+        }
         if turn["timedOut"] == false {
             let mut turns = self.pending_turns.lock().await;
             // A concurrent send may already have installed a newer baseline.
@@ -2036,6 +2290,11 @@ mod tests {
     #[derive(Default)]
     struct World {
         writes: Mutex<Vec<(String, Value)>>,
+        /// `ExpectReply` registrations, kept apart from the queued writes.
+        expect_replies: Mutex<Vec<Value>>,
+        /// `AgentDetail` reply, and the ledger ops received.
+        agent_detail: Mutex<Option<Value>>,
+        ledger_ops: Mutex<Vec<Value>>,
         dispatch_barrier: Option<tokio::sync::Barrier>,
         beta_parent: Option<String>,
         /// Adds two more chats below Beta: Beta → Gamma → Delta.
@@ -2202,6 +2461,39 @@ mod tests {
                         barrier.wait().await;
                     }
                     RpcReply::Value(json!({ "commandId": "cmd-1", "id": "q-1" }))
+                }
+                methods::AGENT_DETAIL => RpcReply::Value(
+                    self.agent_detail
+                        .lock()
+                        .unwrap()
+                        .clone()
+                        .ok_or_else(|| RpcError::Failed("no agent".into()))?,
+                ),
+                methods::AGENT_LEDGER => {
+                    self.ledger_ops.lock().unwrap().push(params["op"].clone());
+                    RpcReply::Value(json!({ "task": { "id": params["op"]["id"] }, "summary": "" }))
+                }
+                methods::AGENT_ASK | methods::NOTIFY_USER => {
+                    self.writes
+                        .lock()
+                        .unwrap()
+                        .push((method.to_owned(), params.clone()));
+                    RpcReply::Value(json!({
+                        "id": "0f6f2c1e-7b1d-4c58-9a59-1f0c5f0e2a11",
+                        "question": params["question"],
+                        "options": params["options"],
+                        "createdAt": "2026-10-26T00:00:00Z",
+                    }))
+                }
+                methods::EXPECT_REPLY => {
+                    self.expect_replies.lock().unwrap().push(params.clone());
+                    RpcReply::Value(json!({
+                        "id": "watch-1",
+                        "chatId": params["chatId"],
+                        "from": params["from"],
+                        "createdAtMs": 1,
+                        "expiresAtMs": 2,
+                    }))
                 }
                 methods::DEVICE_STATS if self.stats.is_some() => {
                     self.reads
@@ -2434,6 +2726,564 @@ mod tests {
         assert_eq!(read["messages"][0]["id"], "a1");
     }
 
+    /// Each run's own limit: the engine serves a Cursor run (60 s client
+    /// deadline) and a Claude run (none) from the same process.
+    #[tokio::test]
+    async fn a_wait_ends_inside_its_own_runs_call_limit() {
+        let limited = tools(Arc::new(World::default()), Origin::default());
+        limited.limit_calls(Duration::from_secs(55));
+        let free = tools(Arc::new(World::default()), Origin::default());
+        assert_eq!(limited.wait_duration(Some(600)), Duration::from_secs(55));
+        assert_eq!(limited.wait_duration(Some(20)), Duration::from_secs(20));
+        assert_eq!(free.wait_duration(Some(600)), Duration::from_secs(600).min(MAX_WAIT));
+    }
+
+    #[test]
+    fn call_limit_comes_from_a_positive_whole_number_of_seconds() {
+        assert_eq!(
+            parse_call_limit(Some(" 55 ".into())),
+            Some(Duration::from_secs(55))
+        );
+        for bad in [None, Some("0".into()), Some("soon".into()), Some("".into())] {
+            assert_eq!(parse_call_limit(bad), None);
+        }
+    }
+
+    /// A worker in its own worktree: the run carries the spec for the host to
+    /// materialize, and the misuse cases fail before anything is created.
+    #[tokio::test]
+    async fn create_chat_can_run_in_a_fresh_worktree() {
+        let world = Arc::new(World::default());
+        let tools = tools(
+            world.clone(),
+            Origin {
+                chat_id: Some("chat-alpha-1".into()),
+                device_id: Some("dev-local".into()),
+                side_chats_only: false,
+                waits_on_background: false,
+            },
+        );
+        let created = tools
+            .call(
+                "create_chat",
+                json!({
+                    "project": "space-1",
+                    "prompt": "fix the bug",
+                    "worktree": { "base": "main" },
+                    "reply": "none",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(created["worktree"]["base"], "main", "{created}");
+        let writes = world.writes.lock().unwrap().clone();
+        let (method, params) = writes.last().expect("the first run");
+        assert_eq!(method, methods::QUEUE_COMMAND);
+        let spec = &params["command"]["request"]["worktree"];
+        assert_eq!(spec["repoPath"], "/repo/comet", "{params}");
+        assert_eq!(spec["base"], "main");
+        assert_eq!(spec["spaceId"], "space-1");
+
+        tools
+            .call(
+                "create_chat",
+                json!({ "project": "space-1", "prompt": "go", "worktree": true, "reply": "none" }),
+            )
+            .await
+            .unwrap();
+        let writes = world.writes.lock().unwrap().clone();
+        assert_eq!(
+            writes.last().unwrap().1["command"]["request"]["worktree"]["base"],
+            "HEAD"
+        );
+
+        let creates_before = writes.len();
+        for (args, why) in [
+            (
+                json!({ "prompt": "go", "worktree": true }),
+                "needs a project",
+            ),
+            (
+                json!({ "project": "space-1", "worktree": true }),
+                "needs a prompt",
+            ),
+            (
+                json!({ "project": "space-1", "prompt": "go", "worktree": true, "cwd": "/tmp/x" }),
+                "can't be combined",
+            ),
+        ] {
+            let err = tools.call("create_chat", args).await.unwrap_err();
+            assert!(err.contains(why), "{err}");
+        }
+        assert_eq!(
+            world.writes.lock().unwrap().len(),
+            creates_before,
+            "nothing is created for a refused worktree"
+        );
+    }
+
+    fn coordinator_agent(width: u32) -> zeron_proto::agents::AgentRow {
+        serde_json::from_value(json!({
+            "id": "agent-1",
+            "name": "Release Train",
+            "deviceId": "dev-local",
+            "spaceIds": ["space-1"],
+            "chatId": "chat-alpha-1",
+            "coordinator": { "harness": "claude-code", "model": "opus", "sandbox": "workspace-write" },
+            "limits": { "width": width, "attemptsPerTask": 3 },
+            "home": "/store/agents/agent-1",
+            "createdAt": "2026-10-26T00:00:00Z",
+        }))
+        .unwrap()
+    }
+
+    fn ledger_detail(running: bool) -> Value {
+        let mut tasks = vec![json!({
+            "id": "t-1", "title": "Fix the parser", "brief": "Quoted commas split fields.",
+            "check": "cargo test -p parser", "spaceId": "space-1", "status": "pending",
+            "createdAt": "2026-10-26T00:00:00Z", "updatedAt": "2026-10-26T00:00:00Z",
+        })];
+        if running {
+            tasks.push(json!({
+                "id": "t-2", "title": "Other", "status": "running",
+                "attempts": [{ "chatId": "w-2", "startedAt": "2026-10-26T00:00:00Z" }],
+                "createdAt": "2026-10-26T00:00:00Z", "updatedAt": "2026-10-26T00:00:00Z",
+            }));
+        }
+        json!({ "ledger": { "tasks": tasks, "nextId": 2 }, "inbox": [], "memoryFiles": [] })
+    }
+
+    fn worktree_worker_tools(running: bool) -> (Arc<World>, Tools) {
+        let world = Arc::new(World::default());
+        let tools = tools(
+            world.clone(),
+            Origin {
+                chat_id: Some("chat-alpha-1".into()),
+                device_id: Some("dev-local".into()),
+                side_chats_only: false,
+                waits_on_background: false,
+            },
+        );
+        tools.agent.set_coordinator(Some(coordinator_agent(1)));
+        *world.agent_detail.lock().unwrap() = Some(ledger_detail(running));
+        (world, tools)
+    }
+
+    /// `ask_human` is a decision prompt: a question and 2–4 options, nothing
+    /// tied to a task. Anything else is refused before the host hears of it,
+    /// with the way to ask it instead.
+    #[tokio::test]
+    async fn an_agent_asks_the_user_only_to_choose_between_options() {
+        let def = crate::agent_tools::catalog()
+            .into_iter()
+            .find(|def| def.name == "ask_human")
+            .unwrap();
+        let schema = &def.input_schema;
+        assert_eq!(schema["required"], json!(["question", "options"]));
+        assert_eq!(schema["properties"]["options"]["minItems"], 2);
+        assert_eq!(schema["properties"]["options"]["maxItems"], 4);
+        assert!(schema["properties"].get("taskId").is_none(), "{schema}");
+        assert!(def.description.contains("normal message"), "{}", def.description);
+        assert!(!def.description.contains("list"), "{}", def.description);
+
+        let (world, tools) = worktree_worker_tools(false);
+        for args in [
+            json!({ "question": "What should the release be called?" }),
+            json!({ "question": "Ship it?", "options": ["Yes"] }),
+            json!({ "question": "Ship it?", "options": ["Yes", "Yes"] }),
+            json!({ "question": "Pick", "options": ["a", "b", "c", "d", "e"] }),
+        ] {
+            let refused = tools.call("ask_human", args.clone()).await.unwrap_err();
+            assert!(refused.contains("normal message"), "{args}: {refused}");
+        }
+        assert!(world.writes.lock().unwrap().is_empty(), "nothing asked, nobody notified");
+
+        let asked = tools
+            .call(
+                "ask_human",
+                json!({ "question": "Merge t-1 into main?", "options": ["Merge", " Wait "], "taskId": "t-1" }),
+            )
+            .await
+            .unwrap();
+        let writes = world.writes.lock().unwrap().clone();
+        assert_eq!(writes[0].0, methods::AGENT_ASK);
+        assert_eq!(
+            writes[0].1,
+            json!({ "agentId": "agent-1", "question": "Merge t-1 into main?", "options": ["Merge", "Wait"] })
+        );
+        assert_eq!(writes[1].0, methods::NOTIFY_USER, "the user is still told");
+        assert_eq!(writes[1].1["title"], "Release Train needs you");
+        assert_eq!(writes[1].1["sessionId"], "chat-alpha-1", "it opens the chat with the prompt");
+        // The reply names the prompt where a transcript's short copy of the
+        // output keeps it, so the chat can show the card's state.
+        let reply = asked.as_str().unwrap();
+        let call = zeron_proto::ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "ask_human".into(),
+            input: Some(json!({ "question": "Merge t-1 into main?", "options": ["Merge", "Wait"] })),
+        };
+        let kept: String = reply.chars().take(zeron_doc::TOOL_OUTPUT_SUMMARY_MAX).collect();
+        let shown = zeron_proto::agent_messages::asked_human(&call, Some(&kept)).unwrap();
+        assert_eq!(shown.item_id.as_deref(), Some("0f6f2c1e-7b1d-4c58-9a59-1f0c5f0e2a11"));
+    }
+
+    /// Hidden until this chat is a coordinator, and refused at the width
+    /// limit before any worker chat is written.
+    #[tokio::test]
+    async fn start_worker_refuses_a_hidden_coordinator_and_a_full_width() {
+        let (world, tools) = worktree_worker_tools(true);
+        tools.agent.set_coordinator(None);
+        assert!(!tools.agent.listed("start_worker"));
+        let refused = tools.call("task_list", json!({})).await.unwrap_err();
+        assert!(refused.contains("coordinator"), "{refused}");
+
+        tools.agent.set_coordinator(Some(coordinator_agent(1)));
+        assert!(tools.agent.listed("start_worker"));
+        let full = tools
+            .call("start_worker", json!({ "taskId": "t-1" }))
+            .await
+            .unwrap_err();
+        assert!(full.contains("1 of 1 workers"), "{full}");
+        assert!(
+            world.writes.lock().unwrap().is_empty(),
+            "no chat for a refused start"
+        );
+    }
+
+    /// The coordinator's start_worker: a side chat in a fresh worktree with a
+    /// pushed reply, then the attempt recorded. One create per test; a second
+    /// `create_chat` in the same debug frame overflows the test thread.
+    #[tokio::test]
+    async fn start_worker_briefs_a_worktree_side_chat_and_records_the_attempt() {
+        let (world, tools) = worktree_worker_tools(false);
+        let started = tools
+            .call(
+                "start_worker",
+                json!({ "taskId": "t-1", "note": "Mind the CRLF case." }),
+            )
+            .await
+            .unwrap();
+        assert_worktree_worker_brief(&world, &started);
+    }
+
+    fn assert_worktree_worker_brief(world: &World, started: &Value) {
+        let worker = started["worker"].as_str().unwrap();
+        let (create, queued) = create_and_run(world);
+        assert_eq!(create["parentChatId"], "chat-alpha-1");
+        assert_eq!(create["spaceId"], "space-1");
+        let request = &queued["command"]["request"];
+        assert_eq!(request["worktree"]["base"], "HEAD");
+        assert_eq!(
+            request["model"], "opus",
+            "worker defaults to the coordinator's model"
+        );
+        let prompt = request["prompt"].as_str().unwrap();
+        assert!(prompt.contains("Task t-1: Fix the parser"), "{prompt}");
+        assert!(prompt.contains("Mind the CRLF case."), "{prompt}");
+        assert!(prompt.contains("/store/agents/agent-1/topics/"), "{prompt}");
+        assert_eq!(
+            world.expect_replies.lock().unwrap().len(),
+            1,
+            "reply pushed back"
+        );
+        let ops = world.ledger_ops.lock().unwrap().clone();
+        assert_eq!(ops.last().unwrap()["op"], "startAttempt");
+        assert_eq!(ops.last().unwrap()["chatId"], worker);
+    }
+
+    /// One running task shares paths with t-1, so a local start warns and a
+    /// device start must not. Width 2 leaves room for the start under test.
+    fn device_worker_fixture() -> (Arc<World>, Tools) {
+        let world = Arc::new(World::default());
+        let tools = tools(
+            world.clone(),
+            Origin {
+                chat_id: Some("chat-alpha-1".into()),
+                device_id: Some("dev-local".into()),
+                side_chats_only: false,
+                waits_on_background: false,
+            },
+        );
+        tools.agent.set_coordinator(Some(coordinator_agent(2)));
+        *world.agent_detail.lock().unwrap() = Some(json!({
+            "ledger": {
+                "tasks": [
+                    {
+                        "id": "t-1", "title": "Fix the parser", "brief": "Quoted commas split fields.",
+                        "check": "cargo test -p parser", "spaceId": "space-1", "status": "pending",
+                        "ownedPaths": ["crates/engine"],
+                        "createdAt": "2026-10-26T00:00:00Z", "updatedAt": "2026-10-26T00:00:00Z",
+                    },
+                    {
+                        "id": "t-2", "title": "Other", "status": "running",
+                        "ownedPaths": ["crates/engine/src/agents.rs"],
+                        "attempts": [{ "chatId": "w-2", "startedAt": "2026-10-26T00:00:00Z" }],
+                        "createdAt": "2026-10-26T00:00:00Z", "updatedAt": "2026-10-26T00:00:00Z",
+                    },
+                ],
+                "nextId": 3,
+            },
+            "inbox": [],
+            "memoryFiles": [],
+        }));
+        (world, tools)
+    }
+
+    fn create_and_run(world: &World) -> (Value, Value) {
+        let writes = world.writes.lock().unwrap().clone();
+        let create = writes
+            .iter()
+            .find(|(method, params)| method == methods::MUTATE && params["op"] == "createChat")
+            .expect("a worker chat")
+            .1
+            .clone();
+        let run = writes
+            .iter()
+            .find(|(method, _)| method == methods::QUEUE_COMMAND)
+            .expect("the worker's first turn")
+            .1
+            .clone();
+        (create, run)
+    }
+
+    /// `device` with `base`, and `cwd` without `device`, are refused before
+    /// any chat is written.
+    #[tokio::test]
+    async fn device_targeted_worker_rejects_base_and_a_bare_cwd() {
+        let (world, tools) = device_worker_fixture();
+        let combined = tools
+            .call(
+                "start_worker",
+                json!({ "taskId": "t-1", "device": "Worker", "base": "main" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            combined.contains("device") && combined.contains("base"),
+            "{combined}"
+        );
+        let cwd_alone = tools
+            .call("start_worker", json!({ "taskId": "t-1", "cwd": "/opt/svc" }))
+            .await
+            .unwrap_err();
+        assert!(cwd_alone.contains("cwd"), "{cwd_alone}");
+        assert!(
+            world.writes.lock().unwrap().is_empty(),
+            "a refused start leaves no chat"
+        );
+    }
+
+    /// The harness is checked on the device `create_chat` resolves. Its own
+    /// test: that check enters `create_chat`, and a debug frame only fits one.
+    #[tokio::test]
+    async fn device_targeted_worker_rejects_an_unavailable_harness() {
+        let (world, tools) = device_worker_fixture();
+        let harness = tools
+            .call(
+                "start_worker",
+                json!({ "taskId": "t-1", "device": "Worker", "harness": "claude-code" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(
+            harness.contains("not available") && harness.contains("dev-remote"),
+            "{harness}"
+        );
+        assert!(
+            world.writes.lock().unwrap().is_empty(),
+            "a refused start leaves no chat"
+        );
+    }
+
+    /// A device-targeted worker is a projectless side chat. Each start is its
+    /// own test: one `create_chat` fills a debug test thread's stack.
+    #[tokio::test]
+    async fn device_targeted_worker() {
+        let (world, tools) = device_worker_fixture();
+        let started = tools
+            .call(
+                "start_worker",
+                json!({
+                    "taskId": "t-1",
+                    "device": "Worker",
+                    "harness": "codex",
+                    "model": "remote-model",
+                    "note": "Use the installed binary.",
+                }),
+            )
+            .await
+            .unwrap();
+        assert_device_targeted_start(&world, &started);
+    }
+
+    fn assert_device_targeted_start(world: &World, started: &Value) {
+        assert_eq!(started["kind"], "side", "{started}");
+        assert_eq!(started["device"], "dev-remote", "{started}");
+        assert!(started.get("worktree").is_none(), "{started}");
+        assert!(started.get("project").is_none(), "{started}");
+        assert!(started.get("warning").is_none(), "no checkout to overlap");
+
+        let (create, queued) = create_and_run(world);
+        assert_eq!(create["deviceId"], "dev-remote", "device");
+        assert_eq!(create["parentChatId"], "chat-alpha-1", "kind side");
+        assert!(create.get("spaceId").is_none(), "no project: {create}");
+        assert!(create.get("cwd").is_none(), "cwd omitted: {create}");
+        let run = &queued["command"]["request"];
+        assert!(run.get("worktree").is_none(), "no worktree: {run}");
+        let prompt = run["prompt"].as_str().unwrap();
+        assert!(prompt.contains("on Worker"), "{prompt}");
+        assert!(prompt.contains("not on that machine"), "{prompt}");
+        assert!(prompt.contains("Do not clone or copy the repo"), "{prompt}");
+        assert!(prompt.contains("already installed there"), "{prompt}");
+        assert!(prompt.contains("scratch folder"), "{prompt}");
+        assert!(prompt.contains("in that folder on Worker"), "{prompt}");
+        assert!(prompt.contains("Use the installed binary."), "{prompt}");
+        assert!(!prompt.contains("fresh git worktree"), "{prompt}");
+
+        let ops = world.ledger_ops.lock().unwrap().clone();
+        assert_eq!(ops.len(), 1);
+        assert_eq!(ops[0]["op"], "startAttempt");
+        assert_eq!(ops[0]["chatId"], started["worker"]);
+    }
+
+    /// `cwd` is forwarded as given. The Agent's machine does not have to
+    /// contain that folder.
+    #[tokio::test]
+    async fn device_targeted_worker_forwards_cwd_without_statting_it() {
+        let (world, tools) = device_worker_fixture();
+        let cwd = "/no/such/zeron-device-worker-cwd";
+        assert!(!std::path::Path::new(cwd).exists());
+        let started = tools
+            .call(
+                "start_worker",
+                json!({
+                    "taskId": "t-1",
+                    "device": "dev-remote",
+                    "harness": "codex",
+                    "cwd": cwd,
+                }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(started["kind"], "side");
+        assert_eq!(started["device"], "dev-remote");
+        assert!(!std::path::Path::new(cwd).exists());
+        let (create, queued) = create_and_run(&world);
+        assert_eq!(create["deviceId"], "dev-remote");
+        assert_eq!(create["cwd"], cwd);
+        assert!(create.get("spaceId").is_none(), "{create}");
+        assert!(
+            queued["command"]["request"].get("worktree").is_none(),
+            "{queued}"
+        );
+    }
+
+    /// Omitting `device` still sends the project and a worktree, and still
+    /// warns when a running task owns an overlapping path.
+    #[tokio::test]
+    async fn device_targeted_worker_without_device_keeps_the_worktree() {
+        let (world, tools) = device_worker_fixture();
+        let started = tools
+            .call("start_worker", json!({ "taskId": "t-1" }))
+            .await
+            .unwrap();
+        assert!(
+            started["warning"].as_str().unwrap().contains("t-2"),
+            "{started}"
+        );
+        let (create, queued) = create_and_run(&world);
+        assert_eq!(create["spaceId"], "space-1", "project");
+        assert_eq!(create["deviceId"], "dev-local");
+        assert!(create.get("cwd").is_none(), "{create}");
+        let run = &queued["command"]["request"];
+        assert_eq!(run["worktree"]["base"], "HEAD");
+        let prompt = run["prompt"].as_str().unwrap();
+        assert!(prompt.contains("fresh git worktree"), "{prompt}");
+        assert!(prompt.contains("in your worktree"), "{prompt}");
+    }
+
+    /// Each reply mode writes its own header and only push asks the engine
+    /// to deliver the reply; no mode asks the recipient for a send_message.
+    #[tokio::test]
+    async fn reply_modes_shape_the_header_and_the_engine_watch() {
+        let world = Arc::new(World::default());
+        let tools = tools(
+            world.clone(),
+            Origin {
+                chat_id: Some("chat-beta-2".into()),
+                device_id: Some("dev-local".into()),
+                side_chats_only: false,
+                waits_on_background: false,
+            },
+        );
+        let last_prompt = |world: &World| {
+            let writes = world.writes.lock().unwrap();
+            let (_, params) = writes.last().expect("a queued command");
+            params["command"]["request"]["prompt"]
+                .as_str()
+                .unwrap()
+                .to_owned()
+        };
+
+        let sent = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "review it" }),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sent["reply"]["mode"], "push", "{sent}");
+        let prompt = last_prompt(&world);
+        assert!(
+            prompt.contains("It receives your reply when this turn ends"),
+            "{prompt}"
+        );
+        assert!(!prompt.contains("Reply to it with"), "{prompt}");
+        let watches = world.expect_replies.lock().unwrap().clone();
+        assert_eq!(watches.len(), 1);
+        assert_eq!(watches[0]["chatId"], "chat-beta-2");
+        assert_eq!(watches[0]["from"]["chatId"], "chat-alpha-1");
+
+        tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "fyi", "reply": "none" }),
+            )
+            .await
+            .unwrap();
+        assert!(last_prompt(&world).contains("It does not need a reply"));
+        assert_eq!(
+            world.expect_replies.lock().unwrap().len(),
+            1,
+            "no watch for none"
+        );
+
+        let bad = tools
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "x", "reply": "later" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(bad.contains("push, wait, or none"), "{bad}");
+
+        // A user's own MCP client has no chat to push into.
+        let hand_run = self::tools(world.clone(), Origin::default());
+        let sent = hand_run
+            .call("send_message", json!({ "chat": "alpha", "text": "hi" }))
+            .await
+            .unwrap();
+        assert!(sent.get("reply").is_none(), "{sent}");
+        let refused = hand_run
+            .call(
+                "send_message",
+                json!({ "chat": "alpha", "text": "hi", "reply": "push" }),
+            )
+            .await
+            .unwrap_err();
+        assert!(refused.contains("needs a chat"), "{refused}");
+    }
+
     #[tokio::test]
     async fn send_attributes_and_refuses_self() {
         let world = Arc::new(World::default());
@@ -2470,7 +3320,10 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("please review"));
-        assert!(prompt.contains("tool, chat chat-beta-2.]"), "{prompt}");
+        assert!(
+            prompt.contains("`send_message`, chat chat-beta-2.]"),
+            "{prompt}"
+        );
         assert_eq!(params["command"]["request"]["cwd"], "/repo/comet");
         assert_eq!(params["command"]["request"]["harness"], "claude-code");
         assert_eq!(params["command"]["request"]["model"], "opus");
@@ -2520,13 +3373,9 @@ mod tests {
             let prompt = writes.last().unwrap().1["command"]["request"]["prompt"]
                 .as_str()
                 .unwrap();
-            prompt
-                .split_once("tool, chat ")
-                .unwrap()
-                .1
-                .split_once(".]\n\n")
-                .unwrap()
-                .0
+            zeron_proto::chat_wait::parse_routed(prompt)
+                .expect("a routed message")
+                .chat_id
                 .to_owned()
         };
         assert_eq!(reply_id, second);
@@ -2551,16 +3400,13 @@ mod tests {
         assert_eq!(writes.last().unwrap().1["chatId"], second);
     }
 
-    #[tokio::test]
-    async fn auto_steers_busy_chats_even_at_turn_boundaries_or_after_long_quiet_tools() {
-        let world = Arc::new(World::default());
-        let tools = tools(world.clone(), Origin::default());
-        let chats = tools.zeron.chats().await.unwrap();
-        let session = Session {
-            chat_id: chats[0].id.clone(),
+    fn session_row(chat_id: &str, status: SessionStatus) -> Session {
+        Session {
+            chat_id: chat_id.into(),
             device_id: "dev-local".into(),
-            status: SessionStatus::Working,
+            status,
             started_at: None,
+            // Quiet for longer than the UI's stale-status window.
             updated_at: chrono::Utc::now() - chrono::Duration::minutes(10),
             last_completed_turn: None,
             last_turn_outcome: None,
@@ -2568,24 +3414,138 @@ mod tests {
             running_subagents: 0,
             background_tasks: Vec::new(),
             waiting: None,
-        };
-        // No mid-turn capability is required for a live mailbox delivery.
+        }
+    }
+
+    /// One delivery to Alpha in `status` (`None`: it has never run), and the
+    /// one write it made.
+    async fn delivered(status: Option<SessionStatus>, mode: &str) -> (Value, String, Value) {
+        let world = Arc::new(World::default());
+        let tools = tools(world.clone(), Origin::default());
+        let chats = tools.zeron.chats().await.unwrap();
+        let session = status.map(|status| session_row(&chats[0].id, status));
         let sent = tools
             .deliver(
                 &chats[0],
                 None,
                 &[],
-                Some(&session),
+                session.as_ref(),
                 "follow up".into(),
-                "auto",
+                mode,
             )
             .await
             .unwrap();
-        assert_eq!(sent.receipt["delivery"], "steer");
         let writes = world.writes.lock().unwrap();
-        assert_eq!(writes.len(), 1);
-        assert_eq!(writes[0].0, methods::QUEUE_COMMAND);
-        assert_eq!(writes[0].1["command"]["kind"], "steer");
+        assert_eq!(writes.len(), 1, "{writes:?}");
+        (sent.receipt, writes[0].0.clone(), writes[0].1.clone())
+    }
+
+    /// A message to a busy chat stops its turn and starts the next one: a
+    /// steer waits for the agent to read it, which a turn-boundary agent
+    /// does only after the turn, and any agent only after a quiet tool.
+    #[tokio::test]
+    async fn auto_interrupts_busy_chats() {
+        let (receipt, method, write) = delivered(Some(SessionStatus::Working), "auto").await;
+        assert_eq!(receipt["delivery"], "interrupt");
+        assert_eq!(method, methods::QUEUE_COMMAND);
+        assert_eq!(write["command"]["kind"], "steer");
+        assert_eq!(write["command"]["interrupt"], true);
+        assert_eq!(write["command"]["prompt"], "follow up");
+        assert!(write["command"]["messageId"].is_string(), "{write}");
+    }
+
+    #[tokio::test]
+    async fn auto_starts_a_turn_in_idle_and_failed_chats() {
+        for status in [Some(SessionStatus::Idle), Some(SessionStatus::Errored), None] {
+            let (receipt, method, write) = delivered(status, "auto").await;
+            assert_eq!(receipt["delivery"], "run", "{status:?}");
+            assert_eq!(method, methods::QUEUE_COMMAND);
+            assert_eq!(write["command"]["kind"], "run", "{status:?}");
+        }
+    }
+
+    /// Steering is still there to ask for, and its wire shape is the one
+    /// hosts have always read: no `interrupt` on it.
+    #[tokio::test]
+    async fn explicit_steer_still_steers_without_interrupting() {
+        let (receipt, method, write) = delivered(Some(SessionStatus::Working), "steer").await;
+        assert_eq!(receipt["delivery"], "steer");
+        assert_eq!(method, methods::QUEUE_COMMAND);
+        assert_eq!(write["command"]["kind"], "steer");
+        assert!(write["command"].get("interrupt").is_none(), "{write}");
+    }
+
+    #[tokio::test]
+    async fn explicit_interrupt_interrupts_any_chat_that_has_run() {
+        for status in [
+            SessionStatus::Working,
+            SessionStatus::AwaitingInput,
+            SessionStatus::Idle,
+        ] {
+            let (receipt, _, write) = delivered(Some(status), "interrupt").await;
+            assert_eq!(receipt["delivery"], "interrupt", "{status:?}");
+            assert_eq!(write["command"]["kind"], "steer", "{status:?}");
+            assert_eq!(write["command"]["interrupt"], true, "{status:?}");
+        }
+        // A chat that has never run has no run config on its host: only a
+        // run carries its folder, harness and model.
+        let (receipt, _, write) = delivered(None, "interrupt").await;
+        assert_eq!(receipt["delivery"], "run");
+        assert_eq!(write["command"]["kind"], "run");
+        assert_eq!(write["command"]["request"]["harness"], "claude-code");
+    }
+
+    #[tokio::test]
+    async fn explicit_queue_holds_the_message_and_a_question_is_not_overridden() {
+        let (receipt, method, _) = delivered(Some(SessionStatus::Working), "queue").await;
+        assert_eq!(receipt["delivery"], "queue");
+        assert_eq!(method, methods::QUEUE_MESSAGE);
+
+        // A chat waiting on a question: auto leaves the choice to the sender.
+        let world = Arc::new(World::default());
+        let tools = tools(world.clone(), Origin::default());
+        let chats = tools.zeron.chats().await.unwrap();
+        let asking = session_row(&chats[0].id, SessionStatus::AwaitingInput);
+        let refused = tools
+            .deliver(&chats[0], None, &[], Some(&asking), "x".into(), "auto")
+            .await
+            .err()
+            .expect("auto refuses a chat waiting for an answer")
+            .to_string();
+        for needle in ["respond_to_input", "'interrupt'", "'queue'"] {
+            assert!(refused.contains(needle), "{refused}");
+        }
+        assert!(world.writes.lock().unwrap().is_empty());
+        let unknown = tools
+            .deliver(&chats[0], None, &[], None, "x".into(), "nudge")
+            .await
+            .err()
+            .expect("an unknown mode")
+            .to_string();
+        assert!(unknown.contains("interrupt"), "{unknown}");
+    }
+
+    #[tokio::test]
+    async fn send_message_offers_interrupt_and_says_what_auto_does() {
+        let defs = catalog();
+        let send = defs.iter().find(|d| d.name == "send_message").unwrap();
+        assert_eq!(
+            send.input_schema["properties"]["mode"]["enum"],
+            json!(["auto", "interrupt", "run", "steer", "queue"])
+        );
+        assert_eq!(send.input_schema["properties"]["mode"]["default"], "auto");
+        assert!(
+            send.description.contains("interrupts a running turn"),
+            "{}",
+            send.description
+        );
+        // send_messages takes the same arguments per request.
+        let batch = defs.iter().find(|d| d.name == "send_messages").unwrap();
+        assert!(
+            batch.input_schema.to_string().contains("\"interrupt\""),
+            "{}",
+            batch.input_schema
+        );
     }
 
     #[tokio::test]

@@ -11,12 +11,15 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private lazy var list = TranscriptListView(engine: engine)
     private let composer = ComposerBar()
     private let questions = QuestionPanel()
+    private lazy var promptAnswers = AgentPromptAnswers(chatId: chatId, app: app)
     private let queue = QueuePanel()
     private let pill = StatusPill()
-    /// What's working alongside: subagents, side chats, terminals.
-    private let strip = CompanionStrip()
-    private var companionsItem: UIBarButtonItem!
-    private var companionTokens: [AnyObject] = []
+    private let titleButton = SessionTitleButton()
+    /// New chat. Taken off the bar on an Agent coordinator; put back on any
+    /// other chat. Rightmost-first, it sits just after ⋯.
+    private var newChatItem: UIBarButtonItem!
+    private var voiceItem: UIBarButtonItem!
+    private var terminalItem: UIBarButtonItem!
     /// Shown beside another session (the inspector holds a side chat): it
     /// isn't the split's current session.
     var isCompanion = false
@@ -25,7 +28,19 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private let bottom = UIStackView()
     private var bottomRest: NSLayoutConstraint?
     private let jump = Glass.circleButton(symbol: "arrow.down", size: 40, pointSize: 15)
+    /// One-shot "↑ N unread" for a chat reopened with messages from others
+    /// (agent replies, subagent deliveries) since the last visit.
+    private let unreadJump = UnreadJumpButton()
+    /// The first unread message's row, while the button is offered.
+    private var unreadRowKey: UInt64?
+    private var unreadResolved = false
     private var shown = SessionChrome()
+    /// Header last drawn. A chrome refresh compares this, so a snapshot that
+    /// arrives after viewDidLoad can still hide New chat and swap the icon.
+    private var shownAgentChrome: AgentSessionChrome?
+    /// Workspace snapshots (the Agent list landing) re-read the header even
+    /// when the chrome strings themselves don't change.
+    private var workspaceToken: AnyObject?
     private let openedAt = CACurrentMediaTime()
     private var reportedOpen = false
 
@@ -47,38 +62,52 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         backgroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.saveDraft()
         }
-        navigationItem.largeTitleDisplayMode = .never
-        // The title and "project @ device" head the ⋯ menu instead of
-        // crowding the bar.
-        navigationItem.titleView = UIView()
-        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: sessionMenu(title: "", subtitle: ""))
-        navigationItem.rightBarButtonItem?.accessibilityIdentifier = "session-menu"
-        companionsItem = UIBarButtonItem(image: UIImage(systemName: "square.stack.3d.up"), primaryAction: UIAction { [weak self] _ in
-            self?.showCompanions(section: nil)
-        })
-        companionsItem.accessibilityLabel = "Agents, side chats and terminals"
-        companionsItem.accessibilityIdentifier = "session-companions"
-        // The session has its own composer, so the tab bar's voice control
-        // steps aside with the accessory; the call stays a tap away up here.
-        let voiceBar = VoiceBarItem(app: app, host: self)
-        self.voiceBar = voiceBar
-        // A custom view reads as horizontal-only; on iPhone Duo it joins ⋯ in
-        // the vertical bar.
-        #if compiler(>=6.4)
-        if #available(iOS 27.1, *) { voiceBar.item.axisBehavior = .verticalPreferred }
-        #endif
-        let menu = navigationItem.rightBarButtonItem!
-        let companions = companionsItem!
-        let syncVoice = { [weak self, weak voiceBar] in
-            guard let self, let voiceBar else { return }
-            let items = voiceBar.visible ? [menu, companions, voiceBar.item] : [menu, companions]
-            if self.navigationItem.rightBarButtonItems?.count != items.count {
-                self.navigationItem.setRightBarButtonItems(items, animated: self.view.window != nil)
-            }
+        SpaceIconStore.shared.app = app
+        iconObserver = NotificationCenter.default.addObserver(forName: SpaceIconStore.didChange, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            self.applyChromeTitle(self.source.chrome)
         }
-        voiceToken = app.voice.observe(syncVoice)
-        hostsToken = app.observe(syncVoice)
-        syncVoice()
+        registerForTraitChanges([UITraitUserInterfaceStyle.self]) { (self: SessionViewController, _) in
+            self.applyChromeTitle(self.source.chrome)
+        }
+        navigationItem.largeTitleDisplayMode = .never
+        // The title opens the overview (files, agents, side chats, terminals).
+        titleButton.addAction(UIAction { [weak self] _ in self?.showCompanions(section: nil) }, for: .touchUpInside)
+        navigationItem.titleView = titleButton
+        // System overflow carries the old deck's actions. iPhone Duo relocates
+        // navigationItem groups into the vertical bar; a custom toolbar would stay put.
+        let plus = UIBarButtonItem(title: "New chat", image: UIImage(systemName: "plus"), primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            SiblingChat.present(from: self, chatId: self.chatId, app: self.app)
+        })
+        plus.accessibilityLabel = "New chat"
+        plus.accessibilityIdentifier = "session-new-chat"
+        if #available(iOS 27.0, *) {
+            plus.visibilityPriority = .high
+        }
+        newChatItem = plus
+        let voice = UIBarButtonItem(title: "Voice", image: UIImage(systemName: "waveform"), primaryAction: UIAction { [weak self] _ in
+            guard let self else { return }
+            self.presentVoiceStage(app: self.app, source: nil)
+        })
+        voice.accessibilityIdentifier = "session-voice"
+        let terminal = UIBarButtonItem(title: "Terminal", image: UIImage(systemName: "apple.terminal"), primaryAction: UIAction { [weak self] _ in
+            self?.openTerminal()
+        })
+        terminal.accessibilityIdentifier = "session-terminal"
+        if #available(iOS 27.0, *) {
+            voice.visibilityPriority = .standard
+            terminal.visibilityPriority = .standard
+        }
+        voiceItem = voice
+        terminalItem = terminal
+        navigationItem.leftItemsSupplementBackButton = false
+        navigationItem.additionalOverflowItems = sessionOverflow(title: "", subtitle: "")
+        installSessionNavItems(showsNewChat: true)
+        ZeronSessionHooks.attach(self, chatId: chatId, app: app, composer: composer)
+        RunningSubagentsPresenter.attach(self, list: list, app: app, onOpen: { [weak self] id in
+            self?.list.onOpenChat?(id)
+        })
 
         list.frame = view.bounds
         list.autoresizingMask = [.flexibleWidth, .flexibleHeight]
@@ -88,7 +117,15 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         // Hidden while following (the runway glide and tail spring travel).
         // An error card's "Log in": that provider's sign-in, started at once.
         list.onAction = { [weak self] action in
-            guard let self, action == "sign-in", let target = self.source.signInTarget() else { return }
+            guard let self else { return }
+            if action.hasPrefix("resend:") {
+                let text = String(action.dropFirst("resend:".count))
+                _ = self.source.send(text: text, images: [], mode: .queue)
+                return
+            }
+            // A coordinator's ask card: the pick goes to the Agent's host.
+            if self.promptAnswers.handle(action, from: self) { return }
+            guard action == "sign-in", let target = self.source.signInTarget() else { return }
             let accounts = AgentAccountsViewController(app: self.app, target: target, signIn: true)
             let nav = UINavigationController(rootViewController: accounts)
             if let sheet = nav.sheetPresentationController {
@@ -112,9 +149,17 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 self.router?.openSession(id)
             }
         }
+        list.onOpenFile = { [weak self] link in
+            guard let self else { return }
+            TranscriptFileOpener.open(link, chatId: self.chatId, app: self.app, from: self)
+        }
         list.onDistanceFromBottom = { [weak self] d in
             guard let self else { return }
             self.setJumpVisible(d > 140 && !self.list.following)
+            // Scrolled up to the first unread message by hand: the offer is spent.
+            if let key = self.unreadRowKey, self.list.rowTopIsInView(key: key) {
+                self.dismissUnreadJump()
+            }
         }
         view.addSubview(list)
         // Tapping the transcript puts the composer (and keyboard) away.
@@ -160,6 +205,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         composer.onStop = { [weak self] in self?.source.stop() }
         composer.text = Drafts.load(chatId)
         composer.mentionSearch = { [weak self] q in await self?.source.searchFiles(q) ?? [] }
+        composer.chatMentionSearch = { [weak self] q in
+            self.map { ChatMentions.candidates(app: $0.app, query: q, excluding: $0.chatId) } ?? []
+        }
         composer.onHeightChange = { [weak self] in self?.view.setNeedsLayout() }
         questions.onSubmit = { [weak self] answers in
             guard let self, let id = self.shown.questions?.requestId else { return }
@@ -188,10 +236,10 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         bottom.spacing = 8
         bottom.alignment = .fill
         bottom.translatesAutoresizingMaskIntoConstraints = false
-        strip.onTap = { [weak self] section in self?.showCompanions(section: section) }
-        let pillRow = UIStackView(arrangedSubviews: [pill, UIView(), strip])
+        // The working banner, only as wide as its words. Companions live in
+        // the pill bar (ComposerPills), pinned at its trailing edge.
+        let pillRow = UIStackView(arrangedSubviews: [pill, UIView()])
         pillRow.axis = .horizontal
-        pillRow.spacing = 6
         pillRow.alignment = .center
         creditsNotice.onAddCredits = { [weak self] in
             guard let self else { return }
@@ -225,7 +273,15 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         jump.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
         view.addSubview(jump)
 
+        unreadJump.addAction(UIAction { [weak self] _ in self?.jumpToFirstUnread() }, for: .touchUpInside)
+        unreadJump.alpha = 0
+        unreadJump.isHidden = true
+        unreadJump.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
+        view.addSubview(unreadJump)
+
         NSLayoutConstraint.activate([
+            unreadJump.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
+            unreadJump.topAnchor.constraint(equalTo: view.safeAreaLayoutGuide.topAnchor, constant: 12),
             // Full width on phones; a centered reading column on iPad/landscape.
             bottom.centerXAnchor.constraint(equalTo: view.safeAreaLayoutGuide.centerXAnchor),
             bottom.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
@@ -241,19 +297,12 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         bottomRest = pinAboveKeyboard(bottom)
 
         source.onChange = { [weak self] in self?.render(animated: true) }
+        // Agents can land in a later snapshot without the title string moving.
+        workspaceToken = app.observe { [weak self] in self?.refreshHeaderIfNeeded() }
         source.attach(engine)
         render(animated: false)
         app.markSeen(chatId)
         Self.liveSessions[chatId] = WeakSession(self)
-        companionTokens = [
-            app.observeSession(chatId) { [weak self] in self?.scheduleCompanionSync() },
-            app.observe { [weak self] in self?.scheduleCompanionSync() },
-            app.terminals.observe { [weak self] chat in
-                guard let self, chat == self.chatId else { return }
-                self.scheduleCompanionSync()
-            },
-        ]
-        syncCompanions(animated: false)
     }
 
     // MARK: Companions (subagents, side chats, terminals)
@@ -279,49 +328,107 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     private var parentId: String? { app.row(chatId)?.parentChatId }
 
-    private var companionSyncScheduled = false
+    /// Title in the bar. The same words head the ⋯ menu and the deck.
+    private func applyChromeTitle(_ c: SessionChrome) {
+        let heading = sessionHeading(c)
+        let decision = agentHeaderDecision(heading.subtitle)
+        shownAgentChrome = decision
+        navigationItem.title = heading.title
+        titleButton.set(title: heading.title, subtitle: decision.subtitle, icon: headerIcon(decision, side: 22))
+        navigationItem.additionalOverflowItems = sessionOverflow(title: heading.title, subtitle: decision.subtitle)
+        setNewChatVisible(decision.showsNewChat)
+    }
 
-    /// Streaming fires a session change per frame; the chips settle at most
-    /// a few times a second (a subagent count doesn't need 120 Hz).
-    private func scheduleCompanionSync() {
-        guard !companionSyncScheduled else { return }
-        companionSyncScheduled = true
-        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) { [weak self] in
-            guard let self else { return }
-            self.companionSyncScheduled = false
-            self.syncCompanions()
+    /// Redraw the title when the chat's heading or its Agent decision moved.
+    private func refreshHeaderIfNeeded() {
+        let c = source.chrome
+        let heading = sessionHeading(c)
+        if navigationItem.title != heading.title || agentHeaderDecision(heading.subtitle) != shownAgentChrome {
+            applyChromeTitle(c)
         }
     }
 
-    private func syncCompanions(animated: Bool = true) {
-        let agents = app.sessionSubagents(chatId)
-        let tabs = app.terminals.tabs(for: chatId)
-        // A side chat's own siblings live with its parent.
-        let sides = parentId == nil ? app.sideChats(of: chatId).count : 0
-        var state = CompanionStrip.State()
-        state.agents = agents.count
-        state.runningAgents = agents.filter { $0.state == .running }.count
-        state.sideChats = sides
-        state.terminals = tabs.count
-        state.liveTerminals = tabs.filter(\.isLive).count
-        let wasEmpty = strip.state.isEmpty
-        if state != strip.state {
-            strip.apply(state)
-            if wasEmpty != state.isEmpty { render(animated: animated) }
+    /// "Side chat" over its parent, or the chat's own title over where it runs.
+    private func sessionHeading(_ c: SessionChrome) -> (title: String, subtitle: String) {
+        if let parentId {
+            return ("Side chat", app.row(parentId)?.title ?? "")
         }
-        // Violet like the working glyphs: a running agent isn't an alert.
-        companionsItem.badge = state.runningAgents > 0 ? {
-            var badge = UIBarButtonItem.Badge.count(state.runningAgents)
-            badge.backgroundColor = Palette.accent
-            badge.foregroundColor = .white
-            return badge
-        }() : nil
-        if parentId != nil, navigationItem.subtitle == nil {
-            let parent = parentId.flatMap { app.row($0)?.title } ?? ""
-            navigationItem.titleView = nil
-            navigationItem.title = "Side chat"
-            navigationItem.subtitle = parent
+        return (c.title, c.subtitle)
+    }
+
+    /// The open chat, when it is an Agent's coordinator.
+    private func agentHeaderDecision(_ subtitle: String) -> AgentSessionChrome {
+        agentSessionChrome(isSideChat: parentId != nil, subtitle: subtitle, coordinator: coordinatorChrome())
+    }
+
+    private func coordinatorChrome() -> AgentCoordinatorChrome? {
+        // The client is how the Agent button finds a coordinator; the row
+        // list carries the same look once the snapshot has been copied.
+        if let row = app.client?.agentForChat(chatId: chatId) {
+            return AgentCoordinatorChrome(deviceName: row.deviceName, look: AgentLook(row))
         }
+        if let vm = app.agents.first(where: { $0.chatId == chatId }) {
+            return AgentCoordinatorChrome(deviceName: vm.deviceName, look: vm.look)
+        }
+        return nil
+    }
+
+    /// The Agent's tile, or the project mark. Same sides as before: 22 in
+    /// the bar, 40 in the deck.
+    private func headerIcon(_ decision: AgentSessionChrome, side: CGFloat) -> UIImage? {
+        if let look = decision.agentLook {
+            return AgentTileView.image(look, side: side)
+        }
+        return projectMark(side: side)
+    }
+
+    /// New chat stays on ordinary chats and side chats, alone in `pinnedTrailingGroup`.
+    private func setNewChatVisible(_ visible: Bool) {
+        let showing = navigationItem.pinnedTrailingGroup?.barButtonItems.contains(where: { $0 === newChatItem }) ?? false
+        guard showing != visible else { return }
+        installSessionNavItems(showsNewChat: visible)
+    }
+
+    /// Remote Desktop, Voice, Terminal, and a coordinator's Agent are each a single-item
+    /// `trailingItemGroups` entry (round buttons in the Duo vertical bar). New chat is
+    /// the only pinned item.
+    /// Pin stays in the system overflow menu.
+    private var showsNewChatInBar = true
+
+    /// Screen share became available (or went away), or the Agent button
+    /// arrived; rebuild the trailing groups.
+    func installSessionNavItemsFromChrome() {
+        installSessionNavItems(showsNewChat: showsNewChatInBar)
+    }
+
+    private func installSessionNavItems(showsNewChat: Bool) {
+        showsNewChatInBar = showsNewChat
+        guard let newChatItem, let voiceItem, let terminalItem else { return }
+        var actions = [voiceItem, terminalItem]
+        if let screen = ZeronSessionHooks.screenBarItem(self) {
+            actions.insert(screen, at: 0)
+        }
+        if let agent = ZeronSessionHooks.agentBarItem(self) {
+            actions.append(agent)
+        }
+        SessionNavInstall.apply(
+            to: navigationItem,
+            actions: actions,
+            newChat: newChatItem,
+            showsNewChat: showsNewChat,
+            overflow: navigationItem.additionalOverflowItems ?? UIDeferredMenuElement { _ in }
+        )
+    }
+
+    /// The project's logo, or its letter tile. No mark when the chat has no project.
+    private func projectMark(side: CGFloat = 22) -> UIImage? {
+        let own = app.session(chatId)
+        let vm = own?.hasProject == true ? own : parentId.flatMap { app.session($0) }
+        guard let vm, vm.hasProject else { return nil }
+        if let id = vm.projectId, let icon = SpaceIconStore.shared.image(spaceId: id) {
+            return ProjectTile.image(icon: icon, side: side)
+        }
+        return ProjectTile.image(name: vm.projectName, colorIndex: vm.colorIndex, side: side)
     }
 
     /// A companion screen (subagent, terminal, side chat): beside the
@@ -351,6 +458,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
         let hub = CompanionsViewController(app: app, chatId: chatId, inSheet: true)
         hub.initialSection = section
+        hub.onOpenFiles = FileBrowserEntry.opener(for: self)
         let nav = UINavigationController(rootViewController: hub)
         nav.navigationBar.titleTextAttributes = [.font: Fonts.ui(.sansSemibold, 17), .foregroundColor: Palette.text]
         nav.navigationBar.tintColor = Palette.text
@@ -397,12 +505,11 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     /// shells, so the move doesn't read as closing the session.
     var relocating = false
     private var backgroundObserver: NSObjectProtocol?
-    private var voiceBar: VoiceBarItem?
-    private var voiceToken: AnyObject?
-    private var hostsToken: AnyObject?
+    private var iconObserver: NSObjectProtocol?
 
     deinit {
         if let backgroundObserver { NotificationCenter.default.removeObserver(backgroundObserver) }
+        if let iconObserver { NotificationCenter.default.removeObserver(iconObserver) }
     }
 
     // MARK: Opening (loader, then the transcript)
@@ -731,7 +838,14 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             composer.text = text
             composer.placeholder = "Edit queued message"
             pill.banner = .editing
-            pill.superview?.isHidden = false
+            pill.isHidden = false
+            if let row = pill.superview?.superview as? PillRow {
+                row.syncChrome()
+                row.isHidden = row.isEmpty
+                row.alpha = row.isEmpty ? 0 : 1
+            } else {
+                pill.superview?.isHidden = false
+            }
             composer.becomeFirstResponder()
         }
     }
@@ -758,6 +872,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         if !reportedOpen, frame.rowCount() > 0 {
             reportedOpen = true
             showTranscriptIfReady()
+            offerUnreadJump()
             // Open latency: push → first measured frame on screen.
             let ms = (CACurrentMediaTime() - openedAt) * 1000
             let json = String(format: "{\"openMs\":%.1f,\"rows\":%d,\"layoutPassMs\":%.2f}", ms, frame.rowCount(), Double(frame.buildMicros()) / 1000)
@@ -774,6 +889,45 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
             self.jump.alpha = visible ? 1 : 0
             self.jump.transform = visible ? .identity : CGAffineTransform(scaleX: 0.6, y: 0.6)
+        }
+    }
+
+    // MARK: Jump to first unread (one shot per visit)
+
+    /// With the first rows in: if messages from others arrived since the
+    /// last visit and the first of them opened off screen, offer the jump.
+    /// Decided once; messages arriving while the chat is open never count.
+    private func offerUnreadJump() {
+        guard !unreadResolved else { return }
+        unreadResolved = true
+        guard let unread = source.firstUnread(), unread.count > 0,
+              let key = list.rowKey(forEntry: unread.entryId),
+              !list.rowTopIsInView(key: key)
+        else { return }
+        unreadRowKey = key
+        unreadJump.count = Int(unread.count)
+        unreadJump.isHidden = false
+        UIView.animate(withDuration: 0.35, delay: 0, usingSpringWithDamping: 0.8, initialSpringVelocity: 0, options: [.allowUserInteraction, .beginFromCurrentState]) {
+            self.unreadJump.alpha = 1
+            self.unreadJump.transform = .identity
+        }
+    }
+
+    private func jumpToFirstUnread() {
+        guard let key = unreadRowKey else { return }
+        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        list.scrollToRow(key: key, animated: true)
+        dismissUnreadJump()
+    }
+
+    private func dismissUnreadJump() {
+        guard unreadRowKey != nil else { return }
+        unreadRowKey = nil
+        UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .curveEaseOut]) {
+            self.unreadJump.alpha = 0
+            self.unreadJump.transform = CGAffineTransform(scaleX: 0.6, y: 0.6)
+        } completion: { _ in
+            self.unreadJump.isHidden = true
         }
     }
 
@@ -804,10 +958,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         let c = source.chrome
         let old = shown
         shown = c
-        if c.title != old.title || c.subtitle != old.subtitle || navigationItem.title == nil {
-            navigationItem.title = c.title
-            navigationItem.rightBarButtonItem?.menu = sessionMenu(title: c.title, subtitle: c.subtitle)
-        }
+        refreshHeaderIfNeeded()
         list.uploadProgress = c.uploadProgress
         renderEmptyNotice(c.emptyNotice)
         composer.running = c.running
@@ -825,18 +976,22 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             self.questions.isHidden = !asking
             self.composer.isHidden = asking
             if let q = c.questions { self.questions.configure(q.items) }
-            self.queue.isHidden = c.queue.isEmpty || asking
+            self.queue.isHidden = c.queue.isEmpty || asking || (self.editingQueueId == nil && ZeronSessionHooks.queueFolded(self.chatId))
             self.queue.configure(c.queue)
             self.pill.isHidden = banner == .none
-            self.pill.superview?.isHidden = banner == .none && self.strip.state.isEmpty
+            if let row = self.pill.superview?.superview as? PillRow {
+                row.syncChrome()
+                row.isHidden = row.isEmpty
+                row.alpha = row.isEmpty ? 0 : 1
+            } else {
+                self.pill.superview?.isHidden = banner == .none
+            }
             self.pill.banner = banner
             self.creditsNotice.isHidden = !self.cloudOutOfCredits
             self.bottom.layoutIfNeeded()
             self.view.layoutIfNeeded()
         }
-        let stripShown = !(pill.superview?.isHidden ?? true)
-        let stripWanted = banner != .none || !strip.state.isEmpty
-        let structural = (old.questions == nil) != (c.questions == nil) || old.queue.count != c.queue.count || (old.banner == .none) != (c.banner == .none) || stripShown != stripWanted
+        let structural = (old.questions == nil) != (c.questions == nil) || old.queue.count != c.queue.count || (old.banner == .none) != (c.banner == .none)
         // Panels materialize when their content appears; a first render (the
         // session reopened with a queue or an open question) shows them at
         // once — they used to stay dematerialized, so the queue "vanished"
@@ -855,23 +1010,41 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     }
 
     /// Headed by the session's title over "project @ device".
-    private func sessionMenu(title: String, subtitle: String) -> UIMenu {
+    private func sessionOverflow(title: String, subtitle: String) -> UIDeferredMenuElement {
         // The header wraps: title, then where it runs, on its own line (a
         // menu's subtitle isn't drawn in the header).
         let header = subtitle.isEmpty ? title : "\(title)\n\(subtitle)"
-        return UIMenu(title: header, children: [UIDeferredMenuElement.uncached { [weak self] done in
+        let menu = UIMenu(title: header, options: .displayInline, children: [UIDeferredMenuElement.uncached { [weak self] done in
             guard let self else { return done([]) }
             let vm = self.app.session(self.chatId)
             let pinned = vm?.pinned ?? false
             let isSide = self.parentId != nil
-            let companions = UIMenu(options: .displayInline, children: [
+            var companionActions: [UIMenuElement] = [
                 UIAction(title: "New Side Chat", image: UIImage(systemName: "bubble.left.and.text.bubble.right")) { _ in
                     guard let root = isSide ? self.parentId : self.chatId, let id = self.app.createSideChat(parentId: root) else { return }
                     self.openSideChat(id)
                 },
-                UIAction(title: "Fork Into Side Chat", image: UIImage(systemName: "arrow.triangle.branch")) { _ in self.fork() },
-                UIAction(title: "Terminal", image: UIImage(systemName: "apple.terminal")) { _ in self.openTerminal() },
-            ])
+            ]
+            if let agent = self.app.client?.agentForChat(chatId: self.chatId) {
+                let agentId = agent.id
+                let deviceId = agent.deviceId
+                companionActions.append(UIAction(
+                    title: "Refresh",
+                    subtitle: "Keeps memory and tasks, and reads the previous chat",
+                    image: UIImage(systemName: "arrow.clockwise")
+                ) { _ in
+                    AgentRefresh.start(agentId: agentId, deviceId: deviceId, from: self, app: self.app)
+                })
+                // The coordinator is in no session list to rename it from.
+                let name = agent.name
+                companionActions.append(UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { _ in
+                    AgentRename.prompt(chatId: self.chatId, name: name, from: self, app: self.app)
+                })
+            } else {
+                companionActions.append(UIAction(title: "Fork Into Side Chat", image: UIImage(systemName: "arrow.triangle.branch")) { _ in self.fork() })
+            }
+            companionActions.append(UIAction(title: "Terminal", image: UIImage(systemName: "apple.terminal")) { _ in self.openTerminal() })
+            let companions = UIMenu(options: .displayInline, children: companionActions)
             done([
                 companions,
                 UIAction(title: pinned ? "Unpin" : "Pin", image: UIImage(systemName: pinned ? "pin.slash" : "pin")) { _ in self.app.setPinned(self.chatId, !pinned) },
@@ -885,8 +1058,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 UIAction(title: "Delete", image: UIImage(systemName: "trash"), attributes: .destructive) { _ in
                     self.confirmDelete(app: self.app, self.chatId) { self.leave() }
                 },
-            ])
+            ] + ZeronSessionHooks.menuItems(self, chatId: self.chatId, app: self.app))
         }])
+        return UIDeferredMenuElement.uncached { done in done([menu]) }
     }
 
     private func fork() {
@@ -971,6 +1145,74 @@ extension UIViewController {
     }
 }
 
+/// The session's title. A tap opens the overview.
+final class SessionTitleButton: UIButton {
+    /// The size the navigation bar last heard about.
+    private var announcedSize: CGSize?
+    /// Set once `init` has given the button its configuration. Until then
+    /// its size can't be asked for: UIKit throws.
+    private var isConfigured = false
+
+    override init(frame: CGRect) {
+        super.init(frame: frame)
+        var c = UIButton.Configuration.plain()
+        c.titleAlignment = .center
+        c.titleLineBreakMode = .byTruncatingTail
+        c.subtitleLineBreakMode = .byTruncatingTail
+        c.baseForegroundColor = Palette.text
+        c.contentInsets = NSDirectionalEdgeInsets(top: 2, leading: 0, bottom: 2, trailing: 0)
+        c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var a = incoming
+            a.font = Fonts.ui(.sansSemibold, 17)
+            return a
+        }
+        c.subtitleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { incoming in
+            var a = incoming
+            a.font = Fonts.ui(.sans, 11)
+            a.foregroundColor = Palette.secondary
+            return a
+        }
+        configuration = c
+        isConfigured = true
+        accessibilityIdentifier = "session-title"
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    func set(title: String, subtitle: String, icon: UIImage?) {
+        var c = configuration ?? .plain()
+        let shown = title.isEmpty ? "Session" : title
+        c.title = shown
+        c.subtitle = subtitle.isEmpty ? nil : subtitle
+        c.image = icon
+        c.imagePlacement = .leading
+        c.imagePadding = icon == nil ? 0 : 6
+        configuration = c
+        accessibilityLabel = subtitle.isEmpty ? shown : "\(shown), \(subtitle)"
+    }
+
+    override var intrinsicContentSize: CGSize {
+        let size = super.intrinsicContentSize
+        return CGSize(width: min(max(size.width, 80), 280), height: max(size.height, 44))
+    }
+
+    /// Only a size that changed leaves the button. UIKit applies the
+    /// configuration again whenever the button moves window or changes state,
+    /// and with a subtitle every apply invalidates the size, changed or not.
+    /// On iOS 27 the navigation bar answers by rebuilding itself, which moves
+    /// the title and applies it again: a layout pass that never ends.
+    ///
+    /// `UIButton.init(frame:)` invalidates too, while it sets the frame and
+    /// before the button has a configuration. That one goes straight through.
+    override func invalidateIntrinsicContentSize() {
+        guard isConfigured else { return super.invalidateIntrinsicContentSize() }
+        let size = intrinsicContentSize
+        guard size != announcedSize else { return }
+        announcedSize = size
+        super.invalidateIntrinsicContentSize()
+    }
+}
+
 /// "Out of Cloud credits" with its one way forward, above a Cloud chat's
 /// composer while the balance is spent. A send nudges it.
 final class CloudCreditsNotice: UIView {
@@ -1035,12 +1277,48 @@ final class CloudCreditsNotice: UIView {
     }
 }
 
-/// Small glass capsule above the composer: working/elapsed, offline, retry.
+/// Glass capsule under the bar — "↑ 3 unread" — offered once when a chat
+/// reopens with messages from others since the last visit; a tap scrolls to
+/// the first of them.
+final class UnreadJumpButton: UIButton {
+    var count = 0 { didSet { if count != oldValue { update() } } }
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        accessibilityIdentifier = "jump-to-unread"
+        // Dynamic Type: the title tracks the body size (like the transcript).
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: Self, _) in self.update() }
+        update()
+    }
+
+    required init?(coder: NSCoder) { fatalError() }
+
+    private func update() {
+        var config = UIButton.Configuration.glass()
+        config.cornerStyle = .capsule
+        let size = UIFontMetrics(forTextStyle: .body).scaledValue(for: 13)
+        config.image = UIImage(systemName: "arrow.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: size - 1, weight: .semibold))
+        config.imagePadding = 6
+        config.baseForegroundColor = Palette.text
+        config.attributedTitle = AttributedString("\(count) unread", attributes: AttributeContainer([
+            .font: Fonts.ui(.sansMedium, size),
+            .foregroundColor: Palette.text,
+        ]))
+        config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 12, bottom: 8, trailing: 14)
+        configuration = config
+        accessibilityLabel = count == 1 ? "1 unread message, jump to it" : "\(count) unread messages, jump to the first"
+    }
+}
+
+/// Small glass capsule above the composer: working/elapsed, sending, retry.
 final class StatusPill: UIControl {
     var onTap: (() -> Void)?
     var banner: SessionChrome.Banner = .none { didSet { if banner != oldValue { update() } } }
     private let glass = Glass.surface()
-    private let grid = StatusGlyph(.trailer)
+    /// No glyph until a banner shows: the pill sits hidden above every
+    /// composer, and a spinner in it would keep asking for frames.
+    private let grid = StatusGlyph()
     private let label = UILabel()
     private var timer: Timer?
 
@@ -1079,7 +1357,7 @@ final class StatusPill: UIControl {
         timer = nil
         switch banner {
         case .none:
-            break
+            grid.kind = .none
         case let .working(since, word):
             grid.kind = .trailer
             let render = { [weak self] in
@@ -1088,15 +1366,10 @@ final class StatusPill: UIControl {
             }
             render()
             timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { _ in render() }
+            timer?.tolerance = 0.2
         case .sending:
             grid.kind = .trailer
             label.text = "Sending to host…"
-        case .offline:
-            grid.kind = .dot(StatusTone.idle)
-            label.text = "Offline — sends are saved"
-        case let .reconnecting(secs):
-            grid.kind = .dot(StatusTone.idle)
-            label.text = "Reconnecting in \(secs)s"
         case .notDelivered:
             grid.kind = .dot(Palette.danger)
             label.text = "Not delivered · Tap to retry"

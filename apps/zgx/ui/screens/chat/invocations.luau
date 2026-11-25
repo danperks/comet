@@ -16,6 +16,8 @@
 -- not picked, stays the words it is (Zeron's: only references made by
 -- completion are read).
 
+local Draft = require("@ds/draft_text")
+
 local M = {}
 
 export type Row = { kind: "command" | "skill", name: string, label: string, detail: string, link: string }
@@ -72,6 +74,22 @@ function M.load(harness: string, target: Target)
 	end, function(err: any)
 		put(key, { state = "failed", rows = if was then was.rows else {}, error = tostring(err) })
 	end)
+end
+
+-- Prose typed in `text` (words, no token at its end) reads the list for
+-- `harness` at `target` if it never has been, so the first `/` or `$` there
+-- opens on it at once rather than after the agent is asked (crates/ui
+-- composer.rs `prefetch_slash_catalog`). For an effect: once the list is
+-- read it no longer follows the draft.
+function M.warm(harness: string?, target: Target?, text: State<string>)
+	local key = M.key(harness, target)
+	if not key or not harness or not target or CATALOGS:peek()[key] ~= nil then
+		return
+	end
+	if not Draft.has_text(text) or Draft.end_token(text) ~= nil then
+		return
+	end
+	M.load(harness, target)
 end
 
 -- A link to one of the agent's skills: its SKILL.md, wherever the agent

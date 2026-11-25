@@ -35,6 +35,8 @@ local locale = require("@self/locale")
 local Tooltip = require("@self/tooltip")
 -- Side chats and subagents listed as the sidebar lists sessions.
 local SessionRow = require("@self/session_row")
+local ForgeBuckets = require("@self/forge_buckets")
+local ForgeView = require("@self/forge_view")
 local Tile = require("@self/tile")
 local ContextMenu = require("@self/context_menu")
 local IconButton = require("@self/icon_button").IconButton
@@ -333,7 +335,9 @@ function M.Lanes(props: LanesProps): Node
 	-- a tree; none, one list), as a key ("project>device"); a flat part's,
 	-- one list.
 	local function levels(): { string }
-		return if props.flat then {} else SessionRow.levels(view().organize)
+		local found = if props.flat then {} else SessionRow.levels(view().organize)
+		-- (Forge: buckets, ds/forge_buckets, are the sidebar's own: one list here.)
+		return if ForgeBuckets.is(found[1]) then {} else found
 	end
 	local function organize(): string
 		return SessionRow.organize_key(levels())
@@ -359,6 +363,15 @@ function M.Lanes(props: LanesProps): Node
 			kind = "device",
 			here = d ~= nil and d.here == true,
 		}
+	end
+	-- Forge (sidebar-project-icon): whether its project's icon stands by
+	-- the name on its second line, by the sidebar's rule (a line of its
+	-- own, `detail`, names no project).
+	local function forge_icon_by_name(l: Lane): boolean
+		return l.project ~= nil
+			and l.detail == nil
+			and on("project_icon")
+			and ForgeView.icon_by_name(compact(), on("location"), not SessionRow.groups_by(organize(), "project"))
 	end
 	-- Its second line, by the sidebar's rule (ds/session_row `detail`).
 	local function detail_of(l: Lane): string
@@ -861,7 +874,22 @@ function M.Lanes(props: LanesProps): Node
 				-- (Where its group isn't its project, and the view shows project
 				-- icons: as the sidebar's rows.)
 				title_lead_shown = function(): boolean
-					return on("project_icon") and lane().project ~= nil and not SessionRow.groups_by(organize(), "project")
+					return on("project_icon") and lane().project ~= nil and not SessionRow.groups_by(organize(), "project") and not forge_icon_by_name(lane())
+				end,
+				-- (Forge, sidebar-project-icon: by its name on the second line
+				-- instead, as the sidebar's rows.)
+				detail_lead = ui.presence(function(): string
+					local p = lane().project
+					return if p then `{p.name}\0{p.hue or ""}\0{p.src or ""}\0{p.emoji or ""}` else ""
+				end, function(_key: string): Node
+					local p = lane().project
+					if not p then
+						return ui.div {}
+					end
+					return Tile { label = p.name, hue = p.hue, src = p.src, emoji = p.emoji, size = ForgeView.ICON_BY_NAME, project = p.id }
+				end),
+				detail_lead_shown = function(): boolean
+					return forge_icon_by_name(lane())
 				end,
 				class = "panel-home-lane",
 				lead = if props.icon

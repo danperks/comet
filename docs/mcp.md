@@ -50,12 +50,58 @@ its command line (`--mcp-config <inline json>`), which other local users can
 read with `ps`. A client run against a different data dir (e.g. a viewport on
 a daemon's port) sets `ZERON_IPC_TOKEN_FILE` to the daemon's file.
 
+### MCP auth proxy (Settings → MCP servers)
+
+The same listener serves `/mcp-proxy/<server-id>/…` as plain HTTP
+(`crates/engine/src/mcp_servers/proxy.rs`, routed by
+`zeron_rpc::serve_ipc_listener`). A run handed the user's Settings → MCP
+servers gets, for every OAuth server and every network server whose only
+secret is `Authorization` (a bearer, or a stored header of that name), a
+descriptor pointing at `http://127.0.0.1:<ipc port>/mcp-proxy/<id><upstream
+path>` whose only header is `Authorization: Bearer <agent IPC token>`. The
+upstream bearer never reaches the agent. Each forwarded request gets the
+credential stored at that moment, so a background refresh (and an
+authorization server revoking the previous access token when it mints the
+next, as Plain does) does not break a running session. Details, including the
+401/refresh behaviour, are in [mcp-oauth-session-proxy.md](mcp-oauth-session-proxy.md).
+
 When `ZERON_CHAT_ID` is set, every `send_message` is prefixed with a
 `[Message from Zeron chat <title> (<id8>) …]` line so the receiving agent and the
 human reading that transcript can tell an agent-to-agent message from a typed
 one, and the server refuses to message its own chat. The transcript renders
 this routing header as “Message from **chat name**”, keeping the full routing
 instructions in the stored prompt for agents.
+
+`create_chat` with a project and a prompt takes `worktree: true` or
+`worktree: { base }`: the first run carries a `WorktreeSpec`, so the host
+creates a fresh `zeron/<name>` worktree off `base` (default `HEAD`, the
+project's current checkout) when the turn starts, runs the project's worktree
+setup Action, and points the chat at it. It cannot be combined with `cwd` or
+`cloud`.
+
+`send_message` and `create_chat(s)` (with a prompt) take
+`reply: push | wait | none`. `push` is the default when the server speaks for
+a chat: after delivering, the server calls `ExpectReply` and the engine puts
+the recipient's last message into the sender as a `[Reply from Zeron chat …]`
+prompt when the recipient's turn ends (see `docs/agent-mcp.md`, "Pushed
+replies"), so the sender never holds a tool call open. `wait` (or the older
+`wait: true`) blocks for the reply; `none` wants no reply and is the default
+for a hand-run server, which has no chat to push into. The header never asks
+the recipient to answer with `send_message`: with `push` or `wait` it says the
+reply returns when the turn ends, with `none` that no reply is needed.
+Headers written by older engines ("Reply to it with the Zeron `send_message`
+tool") still render as an attribution. A message is always sent as text, so a
+leading `/command` from another chat does not run in the recipient. If
+`ExpectReply` fails after the message went out, the result carries a warning
+rather than an error, so the agent does not resend.
+
+Some MCP clients abandon a tool call after a fixed time: the Cursor SDK after
+60 s, which it does not let callers raise. The Cursor driver sets
+`ZERON_MCP_CALL_LIMIT_SECS=55` on the injected server, which then ends each
+blocking wait (`wait_for_turn`, `wait: true`) within that limit and returns a
+timed-out turn with a note to call `wait_for_turn` again; the turn stays
+tracked. Codex's own 60 s default (`tool_timeout_sec`) is raised to 3660 s for
+the injected server.
 
 ### Parent links
 
@@ -166,7 +212,7 @@ name (default: the local engine's device).
 | `create_chats`     | Concurrent `create_chat` requests with per-request results |
 | `send_messages`    | Concurrent `send_message` requests with per-request results |
 | `read_chat`        | `WatchDocMessages` opening `reset` frame, rendered        |
-| `send_message`     | `QueueCommand` Run / Steer, or `QueueMessage`             |
+| `send_message`     | `QueueCommand` Run / Steer (`interrupt` for a busy chat), or `QueueMessage` |
 | `wait_for_turn`    | `WatchSessions` until the chat settles                    |
 | `interrupt_chat`   | `QueueCommand` Interrupt                                  |
 | `respond_to_input` | `QueueCommand` RespondInput                               |
@@ -178,12 +224,21 @@ Watch streams are the engine's only read surface (there is no one-shot "get
 transcript" RPC); a snapshot is "subscribe, take the first item, drop" — drop
 cancels server-side, exactly what the sidebar does on attach.
 
-`send_message` mode `auto` starts idle chats and steers working chats through
-their live mailbox without interrupting tools or child processes. Providers
-consume it at their next supported input boundary. Only explicit `queue` mode
-creates a held queue row. `awaitingInput` refuses and points at
-`respond_to_input`. Quiet, long-running turns still receive steering; the host
-falls back to starting a turn if the live runtime has already exited.
+`send_message` mode `auto` starts idle chats and interrupts working ones: the
+running turn stops and the message starts the next turn at once (`Steer` with
+`interrupt: true`). The turn is replaced, not the agent: a provider that stops a
+turn in place keeps its runtime and background work, and the chat's session row
+stays `working` across the two turns, so a pushed reply or `wait_for_turn`
+answers with the new turn. `interrupt` asks for the same on any chat with a
+turn in flight, one waiting on a question included. `awaitingInput` in `auto`
+refuses and points at `respond_to_input`.
+
+Explicit `steer` mode sends through the live mailbox without interrupting tools
+or child processes. Providers consume it at their next supported input
+boundary, which for a turn-boundary provider is the end of the turn. Only
+explicit `queue` mode creates a held queue row. Quiet, long-running turns still
+receive either; the host falls back to starting a turn if the live runtime has
+already exited.
 
 Claude uses `priority: "next"` and confirms consumption through replayed user
 messages. Cursor uses the SDK's native `Run.steer`, waits for active tools to

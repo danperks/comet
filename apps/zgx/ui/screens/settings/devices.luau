@@ -23,6 +23,10 @@ local status = require("@ds/status")
 local sessions = require("@account/sessions")
 local search = require("@app/screens/settings/search")
 local rename = require("@app/screens/settings/rename_row")
+local pairing = require("@app/screens/settings/pairing")
+-- (Forge: this computer's screen sharing switch.)
+local screen_share = require("@app/screens/settings/screen_share")
+local remote_rows = require("@app/screens/settings/forge_remote_rows")
 
 local M = {}
 
@@ -33,6 +37,7 @@ search.index(M.ID, ui.t("settings.devices.title"), ui.t("settings.devices.terms"
 	{ key = "devices", title = ui.t("settings.devices.yours.label"), terms = ui.t("settings.devices.yours.terms") },
 	{ key = "devices", title = ui.t("settings.devices.rename_one.label"), terms = ui.t("settings.devices.rename_one.terms") },
 	{ key = "devices", title = ui.t("settings.devices.remove_one.label"), terms = ui.t("settings.devices.remove_one.terms") },
+	{ key = screen_share.KEY, title = ui.t("screen.sharing.label"), section = ui.t("screen.sharing.this_device"), terms = ui.t("screen.sharing.terms") },
 })
 
 local PLATFORMS: { [string]: string } = {
@@ -292,6 +297,10 @@ local function device_row(_d: sessions.Device, _i: number, d: State<sessions.Dev
 				end,
 			},
 		},
+		-- (Forge: its desktop in a window, and the display remembered for it.)
+		remote_rows.group(d, function()
+			menu_open:set(false)
+		end),
 		-- (Never this device: its own Zeron writes it back as it starts.)
 		if d:peek().here
 			then nil
@@ -405,6 +414,9 @@ function M.view(): Node
 					end, { w_full = true, enter = { opacity = { 0, 1 }, duration = 120 }, exit = { opacity = 0, duration = 60 }, mode = "wait" }),
 				}
 			),
+			-- A phone's way onto a self-hosted server (nothing elsewhere).
+			pairing.card(),
+			screen_share.section(),
 		},
 		ds.Dialog {
 			open = removing_open,

@@ -13,7 +13,13 @@
 //! calls wait and screens stay loading (`keeps_waiting`, `says_unreachable`).
 //! An engine that answered and went is reconnected to in the same way, and
 //! only said as unreachable after [`CONNECT_WAIT`].
+//!
+//! Forge (device-daemon): where `zeron daemon` is installed for this app's
+//! data dir, the engine is that job's ([`device_daemon`]): an app-started
+//! one holding the dir is stopped, the job started if nothing listens, and
+//! a launch waits [`device_daemon::WAIT`] for it.
 
+pub mod device_daemon;
 pub mod lists;
 pub mod manager;
 pub mod rpc;
@@ -131,11 +137,36 @@ pub fn install(cx: &mut WindowContext) {
 /// supervisor finds none: the engine starts up beside the window's.
 pub fn start_ahead() {
     let engine = get();
-    if let Ok(config) = &engine.config
-        && !zeron_launch::data_dir_held(&config.data_dir)
-    {
+    let Ok(config) = &engine.config else {
+        return;
+    };
+    // Forge (device-daemon): the device's own engine, where one is installed
+    // for this data dir: looked for now, on a thread of its own (it may stop
+    // an engine and start the job), beside the window's start.
+    let daemon = engine.spawner.borrow_mut().device_daemon(config);
+    if let Some(handoff) = daemon {
+        let (data_dir, port) = (config.data_dir.clone(), config.port);
+        let looked = std::thread::Builder::new().name("engine-handoff".into()).spawn(move || {
+            handoff.look(&data_dir, port);
+        });
+        if let Err(error) = looked {
+            eprintln!("zeron-zgx: engine: couldn't start a thread to find the device engine: {error}");
+        }
+        return;
+    }
+    if !zeron_launch::data_dir_held(&config.data_dir) {
         engine.spawner.borrow_mut().start_if_due(config);
     }
+}
+
+/// `work` on a thread of its own, its answer awaited here (None only if it
+/// panicked), as images.rs's.
+async fn off_thread<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Option<T> {
+    let (tx, mut rx) = zgx::task::latest();
+    std::thread::spawn(move || {
+        tx.send(work());
+    });
+    rx.recv().await
 }
 
 /// Clears `supervising` however the supervisor ends (its window closing
@@ -242,7 +273,14 @@ impl Engine {
     /// Whether no connection is to be said as "can't reach the engine". (With
     /// a connection, it's not asked.)
     pub fn unreachable(&self) -> bool {
-        says_unreachable(self.config.is_err(), self.answered.get(), self.can_start(), self.down_since.get().elapsed())
+        let down_for = self.down_since.get().elapsed();
+        says_unreachable(self.config.is_err(), self.answered.get(), self.on_its_way(down_for), down_for)
+    }
+
+    /// Whether a launch's engine is on its way: one this app can start, or
+    /// (Forge, device-daemon) the device's own, for as long as it's given.
+    fn on_its_way(&self, down_for: Duration) -> bool {
+        on_its_way(self.can_start(), self.spawner.borrow().daemon_owned(), down_for)
     }
 
     /// Whether this app can start an engine, should none answer.
@@ -272,7 +310,7 @@ impl Engine {
             if let Some(rpc) = self.rpc.borrow().clone().filter(|rpc| !rpc.is_closed()) {
                 return Some(rpc);
             }
-            let waiting = keeps_waiting(self.answered.get(), self.can_start());
+            let waiting = keeps_waiting(self.answered.get(), self.on_its_way(self.down_since.get().elapsed()));
             if self.config.is_err() || (!waiting && Instant::now() >= until) {
                 return None;
             }
@@ -369,7 +407,21 @@ impl Engine {
             if !zeron_launch::data_dir_held(&config.data_dir) {
                 self.spawner.borrow_mut().start_if_due(config);
             }
-            match rpc::connect(config.port, token.clone()).await {
+            // Forge (device-daemon): the device's own engine, where one is
+            // installed for this data dir. Looked at before each dial, off
+            // this thread: an app-started engine holding the dir is stopped
+            // (not attached to and kept), the installed job started if
+            // nothing listens. One that holds on isn't dialled.
+            let daemon = self.spawner.borrow_mut().device_daemon(config);
+            let held_back = match daemon {
+                Some(handoff) => {
+                    let (data_dir, port) = (config.data_dir.clone(), config.port);
+                    off_thread(move || handoff.look(&data_dir, port)).await == Some(device_daemon::Look::Hold)
+                }
+                None => false,
+            };
+            let dialled = if held_back { Err(DialError::Refused) } else { rpc::connect(config.port, token.clone()).await };
+            match dialled {
                 Ok(rpc) => {
                     delay = Duration::from_millis(250);
                     said = None;
@@ -403,8 +455,11 @@ impl Engine {
                     // (Started one, one this app started is still coming up,
                     // or an engine is about to let go of the data dir: it's a
                     // moment away, not worth backing off.)
+                    // (Forge, device-daemon: or the device's own engine is
+                    // coming up, for as long as that's waited for.)
+                    let awaited = self.spawner.borrow().daemon_owned() && self.down_since.get().elapsed() < device_daemon::WAIT;
                     let mut spawner = self.spawner.borrow_mut();
-                    if spawner.start_if_due(config) || spawner.held() || spawner.starting() {
+                    if spawner.start_if_due(config) || spawner.held() || spawner.starting() || awaited {
                         delay = Duration::from_millis(100);
                     }
                 }
@@ -463,6 +518,14 @@ const STALE_TOKEN_WAIT: Duration = Duration::from_secs(60);
 /// has; to a minute while the engine keeps refusing the same token.
 fn next_delay(delay: Duration, stale_token: bool) -> Duration {
     (delay * 2).min(if stale_token { STALE_TOKEN_WAIT } else { Duration::from_secs(3) })
+}
+
+/// Forge (device-daemon): whether a launch's engine is on its way. One this
+/// app can start is, however long the one before it takes to leave; the
+/// device's own (`zeron daemon`'s job, which this app doesn't start) for
+/// [`device_daemon::WAIT`], whether or not the app could start one itself.
+fn on_its_way(startable: bool, daemon: bool, down_for: Duration) -> bool {
+    if daemon { down_for < device_daemon::WAIT } else { startable }
 }
 
 /// Whether a call keeps waiting for a connection past its time.
@@ -581,6 +644,29 @@ mod tests {
         assert!(!says_unreachable(false, false, false, Duration::ZERO));
         assert!(says_unreachable(false, false, false, CONNECT_WAIT));
         assert!(says_unreachable(true, false, true, Duration::ZERO));
+    }
+
+    /// Forge (device-daemon): the device's own engine is waited for as one
+    /// this app started would be, for ninety seconds (launchd throttles a
+    /// job to a start every thirty); past that it's said as unreachable,
+    /// though the app could have started one itself.
+    #[test]
+    fn a_launch_waits_ninety_seconds_for_the_device_daemon_s_engine() {
+        let wait = device_daemon::WAIT;
+        assert_eq!(wait, Duration::from_secs(90));
+        for startable in [false, true] {
+            let soon = on_its_way(startable, true, Duration::from_secs(60));
+            assert!(keeps_waiting(false, soon));
+            assert!(!says_unreachable(false, false, soon, Duration::from_secs(60)), "past CONNECT_WAIT, still waited for");
+            let late = on_its_way(startable, true, wait);
+            assert!(!keeps_waiting(false, late));
+            assert!(says_unreachable(false, false, late, wait));
+        }
+        // No daemon: as before, by whether this app can start one.
+        assert!(on_its_way(true, false, LONG));
+        assert!(!on_its_way(false, false, Duration::ZERO));
+        // One that answered and went is a reconnect, daemon or not.
+        assert!(says_unreachable(false, true, on_its_way(true, true, CONNECT_WAIT), CONNECT_WAIT));
     }
 
     /// Once it has answered, losing it is a moment's reconnect, and past that

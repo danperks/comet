@@ -68,6 +68,21 @@ fn transcript(turns: usize) -> TranscriptInput {
 }
 
 #[test]
+fn index_of_entry_finds_a_messages_first_row() {
+    let mut w = worker(393.0);
+    w.input = transcript(3);
+    let frame = w.pass();
+    // Rows of one message are contiguous; the lookup lands on the first.
+    let first = frame.index_of_entry("a1".into()).expect("a1 laid out");
+    assert!(first > 0);
+    let before = frame.placement(first - 1).unwrap();
+    assert_eq!(before.kind, RowKind::User, "u1 precedes a1");
+    assert_ne!(frame.placement(first).unwrap().kind, RowKind::User);
+    assert_eq!(frame.index_of_entry("u0".into()), Some(0));
+    assert_eq!(frame.index_of_entry("nope".into()), None);
+}
+
+#[test]
 fn paint_matches_measure_at_many_widths() {
     for width in [280.0, 320.0, 375.0, 393.0, 430.0, 744.0, 1024.0] {
         let mut w = worker(width);
@@ -127,6 +142,17 @@ fn agent_messages_show_their_sender_over_the_bubble() {
     let id = "cd27c5c2-0000-4000-8000-000000000000";
     let text = zeron_proto::agent_messages::agent_message("Windows lane (cd27c5c2)", id, "Windows lane: done.");
     w.input = debug_input(vec![DebugEntry { id: "u".into(), user: true, text, streaming: false }], false);
+    // Folded to one line: the sender, a chevron, no bubble.
+    let folded = w.pass();
+    let d = folded.display(0).unwrap();
+    assert!(d.text.starts_with("Message from \u{2060} Windows lane"), "{}", d.text);
+    assert!(!d.text.contains("Windows lane: done."), "{}", d.text);
+    assert!(d.boxes.iter().all(|b| b.color != display::ColorRole::UserBubble));
+    assert!(d.widgets.iter().any(|w| matches!(w.kind, display::WidgetKind::Disclosure { expanded: false })));
+    // A tap shows the body in the bubble under the line.
+    let key = folded.placement(0).unwrap().key;
+    w.builder.expanded.insert(key);
+    w.builder.invalidate(key);
     let frame = w.pass();
     let d = frame.display(0).unwrap();
     assert!(d.text.starts_with("Message from \u{2060} Windows lane"), "{}", d.text);
@@ -143,6 +169,27 @@ fn agent_messages_show_their_sender_over_the_bubble() {
     assert!(caption.baseline < bubble.y, "{caption:?} {bubble:?}");
     // No wider than the bubble: nothing of it starts left of the bubble.
     assert!(d.runs.iter().filter(|r| r.baseline < bubble.y).all(|r| r.x >= bubble.x - 0.5), "{:?} {bubble:?}", d.runs);
+}
+
+#[test]
+fn replies_zeron_delivered_read_as_replies() {
+    let mut w = worker(390.0);
+    let wait = zeron_proto::chat_wait::ChatWait {
+        chat_id: "cd27c5c2-0000-4000-8000-000000000000".into(),
+        title: Some("t-3: Fix the flake".into()),
+        baseline: None,
+        never_ran: false,
+    };
+    let text = zeron_proto::chat_wait::reply_prompt(&zeron_proto::chat_wait::FinishedChat {
+        wait,
+        end: zeron_proto::chat_wait::TurnEnd::Completed,
+        reply: Some("Done and committed.".into()),
+    });
+    w.input = debug_input(vec![DebugEntry { id: "u".into(), user: true, text, streaming: false }], false);
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(d.text.starts_with("Reply from \u{2060} t-3: Fix the flake"), "{}", d.text);
+    assert!(!d.text.contains("Done and committed."), "{}", d.text);
 }
 
 #[test]
@@ -196,6 +243,57 @@ fn messages_the_agent_sent_show_as_one_line_naming_the_recipient() {
     // Left-aligned at the column's edge.
     assert!(d.runs.first().unwrap().x < 40.0);
     assert!(frame.display(3).unwrap().text.ends_with(" b"));
+}
+
+#[test]
+fn a_started_worker_reads_as_one_line_naming_its_task() {
+    let tool = |id: &str, resolved: bool, output: Option<String>| MessagePart::Tool {
+        id: id.into(),
+        call: zeron_proto::ToolCall::Mcp {
+            server: "zeron".into(),
+            tool: "start_worker".into(),
+            input: Some(serde_json::json!({ "taskId": "t-27" })),
+        },
+        is_error: false,
+        resolved,
+        output,
+        diff: None,
+        output_ref: None,
+        output_bytes: None,
+        diff_ref: None,
+        diff_stats: None,
+        subagent_ref: None,
+        subagent_status: None,
+        subagent_tail: None,
+        exit_code: None,
+        output_lines: None,
+        output_truncated: false,
+        preview_paths: Vec::new(),
+        review: None,
+    };
+    let mut w = worker(390.0);
+    w.input = TranscriptInput {
+        entries: vec![Arc::new(SessionMessageEntry {
+            id: "a".into(),
+            role: MessageRole::Assistant,
+            parts: vec![
+                tool("k1", false, None),
+                tool("k2", true, Some(r#"{"chatId":"abcd1234-0000-4000-8000-000000000000"}"#.into())),
+            ],
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })],
+        ..Default::default()
+    };
+    let frame = w.pass();
+    // Each start is its own line, not a tool chip.
+    assert_eq!(frame.row_count(), 2);
+    assert_eq!(frame.display(0).unwrap().text, "Started worker \u{2060} task t-27");
+    assert_eq!(frame.display(1).unwrap().text, "Started worker \u{2060} task t-27");
+    assert!(frame.display(1).unwrap().text.contains("t-27"));
 }
 
 fn transcript_one(text: &str) -> TranscriptInput {
@@ -613,6 +711,60 @@ fn user_mentions_render_as_chips() {
 }
 
 #[test]
+fn pull_request_links_get_a_tinted_mark_once_their_state_is_known() {
+    let known = "https://cursor.com/codebase/layout-test/known/pull/4";
+    let unknown = "https://github.com/layout-test/unknown/pull/5";
+    pr_marks::insert_for_test(
+        &zeron_proto::pr::parse_pr_url(known).unwrap(),
+        zeron_proto::pr::PrState::Merged,
+    );
+    let mut w = worker(390.0);
+    let text = format!("Landed in [**#4**]({known}) and [#5]({unknown}).");
+    w.input = debug_input(
+        vec![DebugEntry {
+            id: "a".into(),
+            user: false,
+            text,
+            streaming: false,
+        }],
+        false,
+    );
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    let marks: Vec<display::ColorRole> = d
+        .widgets
+        .iter()
+        .filter_map(|w| match &w.kind {
+            display::WidgetKind::Icon { name, color } if name == pr_marks::ICON => Some(*color),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        marks,
+        [display::ColorRole::Accent],
+        "one mark, merged violet; none for the unknown PR"
+    );
+    assert!(
+        d.text.contains("#4") && d.text.contains("#5"),
+        "link text is untouched: {}",
+        d.text
+    );
+    let mark = d
+        .widgets
+        .iter()
+        .find(
+            |w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == pr_marks::ICON),
+        )
+        .unwrap();
+    assert!(
+        d.links
+            .iter()
+            .any(|l| l.url == known && l.x <= mark.x && mark.x < l.x + l.w),
+        "tapping the mark opens the PR"
+    );
+}
+
+#[test]
 fn user_attachments_render_as_images_not_trailer_text() {
     let mut w = worker(390.0);
     let text = "Fix the header spacing\n\nAttached images (local files — open them to view):\n- /tmp/uploads/a/shot.png".to_owned();
@@ -622,6 +774,56 @@ fn user_attachments_render_as_images_not_trailer_text() {
     assert!(!d.text.contains("Attached images"), "{}", d.text);
     assert!(d.text.contains("Fix the header spacing"));
     assert!(d.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Image { reference } if reference.ends_with("shot.png"))));
+}
+
+#[test]
+fn user_urls_render_as_tappable_links() {
+    // A pasted URL in a sent prompt opens like one in an agent reply, beside
+    // a chip and with its trailing punctuation left as text.
+    let mut w = worker(390.0);
+    let text = "Check https://github.com/x/y/pull/7, then [mod.rs](zeron-file:src/mod.rs) and http://localhost:3000/a".to_owned();
+    w.input = debug_input(
+        vec![DebugEntry {
+            id: "u".into(),
+            user: true,
+            text,
+            streaming: false,
+        }],
+        false,
+    );
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(
+        d.text.contains(
+            "Check https://github.com/x/y/pull/7, then mod.rs and http://localhost:3000/a"
+        ),
+        "{}",
+        d.text
+    );
+    // One hit per painted fragment; a wrapped URL has several.
+    let mut links: Vec<&str> = d.links.iter().map(|l| l.url.as_str()).collect();
+    links.dedup();
+    assert_eq!(
+        links,
+        ["https://github.com/x/y/pull/7", "http://localhost:3000/a"]
+    );
+    assert!(d.runs.iter().any(|r| r.color == display::ColorRole::Link));
+
+    // Plain prompts keep the single body-colored run.
+    let mut w = worker(390.0);
+    w.input = debug_input(
+        vec![DebugEntry {
+            id: "u".into(),
+            user: true,
+            text: "no links here".into(),
+            streaming: false,
+        }],
+        false,
+    );
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(d.links.is_empty());
+    assert!(d.runs.iter().all(|r| r.color != display::ColorRole::Link));
 }
 
 #[test]
@@ -1418,10 +1620,12 @@ fn errors_render_as_cards_with_a_log_in_button_when_signing_in_fixes_them() {
         error("signed-out", "Claude Code isn't signed in on Cloud. Sign in with Claude, then send again."),
         error("limited", "Claude usage limit reached — try again after the limit resets."),
         error("other", "Claude is overloaded right now — try again shortly."),
+        // A signed-out Grok, as its ACP server words it.
+        error("acp-auth", "harness protocol error: session/new: Authentication required (code -32000): no auth method id provided"),
     ];
     w.input = input;
     let frame = w.pass();
-    for (i, wants_button) in [(0, true), (1, true), (2, false)] {
+    for (i, wants_button) in [(0, true), (1, true), (2, false), (3, true)] {
         let d = frame.display(i).unwrap();
         // The card: a red wash under lighter red text.
         assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::DangerWash), "row {i}");
@@ -1443,4 +1647,195 @@ fn errors_render_as_cards_with_a_log_in_button_when_signing_in_fixes_them() {
             assert!(button.x > text_right, "row {i}: button at {} beside text ending {text_right}", button.x);
         }
     }
+}
+
+#[test]
+fn a_decision_the_agent_asked_is_a_card_answered_in_the_transcript() {
+    use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+    use zeron_proto::agents::{InboxItem, Superseded};
+    let question = "Merge t-1 into main?";
+    let asked = |resolved: bool| {
+        Arc::new(SessionMessageEntry {
+            id: "m-ask".into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Tool {
+                id: "k1".into(),
+                call: zeron_proto::ToolCall::Mcp {
+                    server: "zeron".into(),
+                    tool: "ask_human".into(),
+                    input: Some(serde_json::json!({ "question": question, "options": ["Merge", "Wait"] })),
+                },
+                is_error: false,
+                resolved,
+                output: resolved.then(|| zeron_proto::agent_messages::asked_reply("q-1")),
+                diff: None,
+                output_ref: None,
+                output_bytes: None,
+                diff_ref: None,
+                diff_stats: None,
+                subagent_ref: None,
+                subagent_status: None,
+                exit_code: None,
+                output_lines: None,
+                output_truncated: false,
+                subagent_tail: None,
+                preview_paths: Vec::new(),
+                review: None,
+            }],
+            created_at: 0,
+            device_id: String::new(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        })
+    };
+    let item = |answer: Option<&str>, why: Option<Superseded>| -> Arc<Vec<InboxItem>> {
+        let mut item: InboxItem = serde_json::from_value(serde_json::json!({
+            "id": "q-1", "question": question, "options": ["Merge", "Wait"], "createdAt": "2026-11-01T10:00:00Z",
+        }))
+        .unwrap();
+        if answer.is_some() || why.is_some() {
+            item.answered_at = Some(item.created_at);
+        }
+        item.answer = answer.map(str::to_owned);
+        item.superseded = why;
+        Arc::new(vec![item])
+    };
+    let buttons = |d: &display::RowDisplay| -> Vec<(String, String, Option<String>)> {
+        d.widgets
+            .iter()
+            .filter_map(|w| match &w.kind {
+                display::WidgetKind::Action { action, label } => Some((action.clone(), label.clone(), w.payload.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    let mut w = worker(390.0);
+    let mut input = debug_input(Vec::new(), false);
+    input.entries = vec![asked(true)];
+    w.input = input;
+
+    // Before the host's inbox arrives there is nothing to press.
+    let frame = w.pass();
+    assert_eq!(frame.rows.len(), 1, "the call is the card, not a tool row too");
+    let d = frame.display(0).unwrap();
+    assert!(d.text.contains(question), "{}", d.text);
+    assert!(buttons(&d).is_empty());
+
+    // Open: a button per option, each carrying the prompt and its answer,
+    // then "Other…" for a typed one.
+    w.builder.prompts = Some(item(None, None));
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert_eq!(
+        buttons(&d),
+        [
+            (rows::ANSWER_ACTION.to_owned(), "Merge".to_owned(), Some("q-1\nMerge".to_owned())),
+            (rows::ANSWER_ACTION.to_owned(), "Wait".to_owned(), Some("q-1\nWait".to_owned())),
+            (rows::ANSWER_OTHER_ACTION.to_owned(), "Other…".to_owned(), Some("q-1".to_owned())),
+        ]
+    );
+    let open_height = frame.placement(0).unwrap().height;
+
+    // Answered: no buttons, the pick marked.
+    w.builder.prompts = Some(item(Some("Wait"), None));
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(buttons(&d).is_empty());
+    assert!(d.text.contains("✓ Wait") && d.text.contains("• Merge"), "{}", d.text);
+    assert!(frame.placement(0).unwrap().height < open_height, "the card shrinks to its lines");
+
+    // A typed answer is on no option: it is spelled out.
+    w.builder.prompts = Some(item(Some("Ship it Friday"), None));
+    let d = w.pass().display(0).unwrap();
+    assert!(d.text.contains("You answered: Ship it Friday"), "{}", d.text);
+
+    // Superseded by a chat message: closed, and it says why.
+    w.builder.prompts = Some(item(None, Some(Superseded::Message)));
+    let d = w.pass().display(0).unwrap();
+    assert!(buttons(&d).is_empty());
+    assert!(d.text.contains("you replied in the chat"), "{}", d.text);
+
+    // Still running: the question shows, nothing to press yet.
+    w.builder.prompts = Some(item(None, None));
+    w.input.entries = vec![asked(false)];
+    let d = w.pass().display(0).unwrap();
+    assert!(d.text.contains(question) && buttons(&d).is_empty());
+}
+
+#[test]
+fn a_cancelled_user_message_says_not_sent_and_offers_send_again() {
+    use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+    let mut w = worker(390.0);
+    let mut input = debug_input(Vec::new(), false);
+    input.entries = vec![Arc::new(SessionMessageEntry {
+        id: "m-held".into(),
+        role: MessageRole::User,
+        parts: vec![MessagePart::Text { id: "t0".into(), text: "how's it look".into() }],
+        created_at: 0,
+        device_id: String::new(),
+        status: Some(MessageStatus::Aborted),
+        continuation_of: None,
+        duration_ms: None,
+    })];
+    w.input = input;
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(d.text.contains("Not sent: stopped before it ran"), "{}", d.text);
+    let button = d.widgets.iter().find(|w| matches!(w.kind, display::WidgetKind::Action { .. })).unwrap();
+    match &button.kind {
+        display::WidgetKind::Action { action, label } => {
+            assert_eq!(action, "resend");
+            assert_eq!(label, "Send again");
+        }
+        _ => unreachable!(),
+    }
+    assert_eq!(button.payload.as_deref(), Some("how's it look"));
+}
+
+#[test]
+fn a_delivered_wake_is_a_badge_not_a_user_bubble() {
+    let mut w = worker(390.0);
+    let wake = "Waking up. You asked Zeron to wake you at 12:00 and it is now 14:00 — you were asleep for 2 hours.\n\nYou said you were waiting for: the deploy".to_owned();
+    w.input = debug_input(vec![DebugEntry { id: "u".into(), user: true, text: wake, streaming: false }], false);
+    let frame = w.pass();
+    assert_eq!(frame.placement(0).unwrap().kind, RowKind::Chip);
+    let d = frame.display(0).unwrap();
+    assert_eq!(d.text, "Woke after 2 hours");
+    assert!(d.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == "moon")));
+}
+
+#[test]
+fn chat_mentions_render_as_chips_that_open_the_chat() {
+    let mut w = worker(390.0);
+    let text = format!("Carry on from {}", zeron_proto::chat_mentions::chat_mention_link("c-1", "Ship the beta").unwrap());
+    w.input = debug_input(vec![DebugEntry { id: "u".into(), user: true, text, streaming: false }], false);
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(d.text.contains("Carry on from Ship the beta"), "{}", d.text);
+    assert!(!d.text.contains("zeron-chat"), "{}", d.text);
+    assert!(d.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == "bubble.left")));
+    let links: Vec<&str> = d.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(links, ["zeron://open/chat/c-1"]);
+}
+
+#[test]
+fn agent_replies_link_a_chat_the_reader_can_open() {
+    let mut w = worker(390.0);
+    let text = "Continue in [Ship the beta](zeron-chat:c-1).".to_owned();
+    w.input = debug_input(
+        vec![DebugEntry {
+            id: "a".into(),
+            user: false,
+            text,
+            streaming: false,
+        }],
+        false,
+    );
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(d.text.contains("Continue in Ship the beta"), "{}", d.text);
+    assert!(!d.text.contains("zeron-chat"), "{}", d.text);
+    let links: Vec<&str> = d.links.iter().map(|l| l.url.as_str()).collect();
+    assert_eq!(links, ["zeron-chat:c-1"]);
 }

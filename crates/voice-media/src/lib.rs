@@ -499,7 +499,7 @@ mod tests {
     #[tokio::test]
     async fn desktop_media_opens_default_devices_with_old_and_new_helpers() {
         use std::os::unix::fs::PermissionsExt;
-        use zeron_voice_session::VoiceMediaEndpoint;
+        use zeron_voice_session::{VoiceMediaEndpoint, WebRtcMedia};
 
         for version in [None, Some("0.159.0"), Some("0.160.0"), Some("0.161.0")] {
             let dir = tempfile::tempdir().unwrap();
@@ -611,6 +611,30 @@ impl zeron_voice_session::VoiceMediaEndpoint for DesktopMedia {
         *self.host.lock().await = Some(host);
         Ok(())
     }
+    async fn set_muted(&self, muted: bool) -> Result<(), VoiceRejection> {
+        self.host
+            .lock()
+            .await
+            .as_mut()
+            .ok_or(VoiceRejection::InvalidLease)?
+            .controls(muted)
+            .await
+    }
+    async fn levels(&self) -> Result<(u16, u16), VoiceRejection> {
+        self.host
+            .lock()
+            .await
+            .as_mut()
+            .ok_or(VoiceRejection::InvalidLease)?
+            .levels()
+            .await
+    }
+    fn close(&self) {
+        self.stop.cancel();
+    }
+}
+#[async_trait::async_trait]
+impl zeron_voice_session::WebRtcMedia for DesktopMedia {
     async fn offer(&self) -> Result<zeron_proto::voice::remote::Sdp, VoiceRejection> {
         let mut state = self.host.lock().await;
         let host = state.as_mut().ok_or(VoiceRejection::InvalidLease)?;
@@ -639,27 +663,6 @@ impl zeron_voice_session::VoiceMediaEndpoint for DesktopMedia {
         .await?;
         host.open_devices().await?;
         host.expect(json!({"type":"setAudioControls","controls":{"microphoneMuted":true,"speakerSuppressed":true}}),"audioControlsApplied",5).await
-    }
-    async fn set_muted(&self, muted: bool) -> Result<(), VoiceRejection> {
-        self.host
-            .lock()
-            .await
-            .as_mut()
-            .ok_or(VoiceRejection::InvalidLease)?
-            .controls(muted)
-            .await
-    }
-    async fn levels(&self) -> Result<(u16, u16), VoiceRejection> {
-        self.host
-            .lock()
-            .await
-            .as_mut()
-            .ok_or(VoiceRejection::InvalidLease)?
-            .levels()
-            .await
-    }
-    fn close(&self) {
-        self.stop.cancel();
     }
 }
 impl Drop for DesktopMedia {

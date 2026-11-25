@@ -10,18 +10,24 @@
 
 pub mod commands;
 pub mod constants;
+pub mod model_lock;
 pub mod parts;
+pub mod plan;
+pub mod preview;
 pub mod queue;
 pub mod rebuild;
 pub mod registry;
 pub mod schema;
 pub mod transcript_delta;
+pub mod turn_outcome;
 pub mod voice;
 pub mod workspace;
 
 pub use commands::*;
 pub use constants::*;
+pub use model_lock::*;
 pub use parts::*;
+pub use preview::*;
 pub use queue::*;
 pub use rebuild::*;
 pub use registry::*;

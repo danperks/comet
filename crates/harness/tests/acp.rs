@@ -35,6 +35,11 @@ fn harness() -> AcpHarness {
     AcpHarness::grok().with_executable(fixture_path())
 }
 
+/// `cursor-agent acp`, the CLI source of Cursor chats.
+fn cursor_harness() -> AcpHarness {
+    AcpHarness::cursor_agent().with_executable(fixture_path())
+}
+
 fn request(prompt: &str) -> RunRequest {
     RunRequest {
         mcp: None,
@@ -523,7 +528,8 @@ async fn permission_requests_auto_accept_the_preferred_allow_option() {
         let mut req = request("scenario:permission");
         req.auto_approve = auto_approve;
         let events = run_to_end(&harness(), req, controls).await;
-        // The fixture answers refusal unless the harness selected "always".
+        // The fixture answers refusal unless the harness selected "once":
+        // an "always" may be kept past the run (cursor-agent's allowlist).
         assert!(
             events.contains(&AgentEvent::TextDelta {
                 text: "approved".into()
@@ -741,6 +747,23 @@ async fn wedged_agent_escalates_to_signals_and_still_ends_interrupted() {
 }
 
 #[tokio::test]
+async fn failed_prompt_surfaces_the_provider_message() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness(), request("scenario:turn-error"), controls).await;
+    let dones = dones(&events);
+    assert_eq!(dones.len(), 1, "{events:?}");
+    assert_eq!(dones[0].0, DoneStatus::Errored);
+    let message = dones[0].1.as_deref().unwrap_or("");
+    assert!(
+        message.contains("API error (status 404)"),
+        "{message}"
+    );
+    assert!(message.contains("claude-opus-5-5-fast"), "{message}");
+    assert!(message.starts_with("Grok: "), "{message}");
+    assert!(!message.contains("sk-SECRETVALUE"), "{message}");
+}
+
+#[tokio::test]
 async fn refusal_maps_to_an_errored_done() {
     let (controls, _steer, _token) = controls();
     let events = run_to_end(&harness(), request("scenario:refusal"), controls).await;
@@ -748,6 +771,104 @@ async fn refusal_maps_to_an_errored_done() {
     assert_eq!(dones.len(), 1);
     assert_eq!(dones[0].0, DoneStatus::Errored);
     assert!(dones[0].1.as_deref().unwrap_or("").contains("refused"));
+}
+
+/// `cursor-agent` settled the prompt `end_turn` after writing the provider
+/// error as the reply's last chunk (chats b1b440a9, 2e8aee9a, b3564a4f —
+/// the device runs Cursor over the CLI, so the SDK shim's check never saw
+/// them): the turn failed with that error, in the shape the engine's
+/// auto-resume reads, and the user still sees the text that streamed.
+#[tokio::test]
+async fn transient_provider_error_as_final_chunk_is_an_errored_done() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(
+        &cursor_harness(),
+        request("scenario:provider-error"),
+        controls,
+    )
+    .await;
+    match dones(&events).as_slice() {
+        [(DoneStatus::Errored, Some(message))] => {
+            assert_eq!(
+                message,
+                "RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"
+            );
+            assert_eq!(
+                zeron_harness::transient_provider_error(message),
+                Some("retriable"),
+                "auto-resume classifies it transient"
+            );
+        }
+        other => panic!("expected one errored done, got {other:?} in {events:?}"),
+    }
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done { session_id: Some(session), .. } if session == "s-1"
+        )),
+        "the session to resume into: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::TextDelta { text } if text.contains("RetriableError")
+        )),
+        "the error text still reaches the transcript: {events:?}"
+    );
+}
+
+#[tokio::test]
+async fn transient_error_quoted_mid_reply_is_a_completed_turn() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(
+        &cursor_harness(),
+        request("scenario:quoted-error"),
+        controls,
+    )
+    .await;
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None)],
+        "{events:?}"
+    );
+}
+
+#[tokio::test]
+async fn transient_classifier_leaves_a_permanent_final_error_unresumed() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(
+        &cursor_harness(),
+        request("scenario:permanent-error"),
+        controls,
+    )
+    .await;
+    match dones(&events).as_slice() {
+        [(DoneStatus::Errored, Some(message))] => {
+            assert_eq!(
+                message,
+                "NonRetriableError: [unauthenticated] Invalid User API Key"
+            );
+            assert_eq!(
+                zeron_harness::transient_provider_error(message),
+                None,
+                "a failed turn, but not one to resume"
+            );
+        }
+        other => panic!("expected one errored done, got {other:?}"),
+    }
+}
+
+/// The shape is Cursor's runtime's; other agents end a failed turn with
+/// `stopReason: error`, and their text is not read for one.
+#[tokio::test]
+async fn transient_final_chunk_check_is_cursors_alone() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(&harness(), request("scenario:provider-error"), controls).await;
+    assert_eq!(
+        dones(&events),
+        vec![(DoneStatus::Completed, None)],
+        "{events:?}"
+    );
 }
 
 #[tokio::test]
@@ -1510,7 +1631,7 @@ async fn antigravity_full_access_runs_in_yolo_and_allows_every_permission_unaske
         assert_eq!(
             texts,
             [
-                "sets:model=gemini-3.7-flash-medium;mode=yolo; perms:read=always;edit=always;execute=always;"
+                "sets:model=gemini-3.7-flash-medium;mode=yolo; perms:read=once;edit=once;execute=once;"
             ],
             "{access:?} auto_approve {auto_approve}"
         );

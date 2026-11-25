@@ -42,6 +42,12 @@ use crate::registry::{HarnessDescriptor, HarnessRegistry};
 use crate::run_journal::RunJournal;
 use crate::{EngineError, new_id, now_ms};
 
+mod auto_resume;
+mod mcp_health;
+mod mode_mirror;
+mod opus_safety;
+mod retarget;
+
 /// One journaled event: the durable seq plus the event, as broadcast to subscribers.
 #[derive(Debug, Clone)]
 pub struct JournaledEvent {
@@ -149,7 +155,7 @@ impl Drop for VoiceCall {
 }
 
 struct RunHandle {
-    voice: Option<zeron_harness::codex::realtime::RealtimeHandle>,
+    voice: Option<crate::voice::SharedDriver>,
     voice_active: Arc<VoiceActivity>,
     run_id: String,
     steerable: bool,
@@ -216,6 +222,8 @@ struct RunHandle {
     /// session whose setting has since flipped is replaced before its next
     /// turn.
     code_mode: bool,
+    /// Settings → MCP generation the session was established under.
+    mcp_generation: u64,
 }
 
 /// Which CLI binary a run of `harness` launches now: its real path, size and
@@ -259,6 +267,31 @@ struct Revival {
     continuation: Option<String>,
 }
 
+/// A turn stopped for the prompt that takes its place
+/// ([`SessionsEngine::replace_turn`]). While it lives, the chat's session row
+/// doesn't show that turn's end.
+#[must_use = "hold it until the replacement prompt is dispatched"]
+pub struct ReplacedTurn {
+    inner: Arc<Inner>,
+    chat_id: String,
+}
+
+impl Drop for ReplacedTurn {
+    fn drop(&mut self) {
+        // Still held back: no turn started in the stopped one's place, so
+        // the chat is idle after an interrupted turn, and its row says so.
+        if lock(&self.inner.replacing).remove(&self.chat_id) == Some(true) {
+            self.inner.set_status_with_completion(
+                &self.chat_id,
+                SessionStatus::Idle,
+                false,
+                None,
+                Some(DoneStatus::Interrupted),
+            );
+        }
+    }
+}
+
 struct Inner {
     voice: crate::voice::VoiceManager,
     device_id: String,
@@ -286,6 +319,11 @@ struct Inner {
     /// while no run was live (between the failed run and its retry) found
     /// nothing to stop, and still ends the turn.
     user_stops: Mutex<HashMap<String, u64>>,
+    /// Chats whose turn is being stopped for a prompt that takes its place
+    /// ([`SessionsEngine::replace_turn`]); `true` once that turn has ended.
+    /// Its end is kept off the session row, which stays as the stopped turn
+    /// left it until the replacement starts.
+    replacing: Mutex<HashMap<String, bool>>,
     /// Loopback IPC port this engine serves, once known (0 = not serving):
     /// what the injected `zeron mcp` server dials back into.
     ipc_port: std::sync::atomic::AtomicU16,
@@ -345,6 +383,14 @@ struct Inner {
     /// dispatch or accepted steer) — the diff sync snapshots the checkout tree
     /// for the Changes pane's "Latest turn" scope. Absent in bare tests.
     turn_listener: OnceLock<TurnListener>,
+    /// An Agent coordinator's briefing, put in front of the first prompt of
+    /// every fresh harness session (see `crate::agents`). Absent in bare tests.
+    agent_briefing: OnceLock<AgentBriefing>,
+    /// Turns healing from a transient provider error (see [`auto_resume`]).
+    auto_resumes: auto_resume::AutoResumes,
+    /// Agent sessions expected to connect Zeron's MCP server (see
+    /// [`mcp_health`]).
+    mcp_health: mcp_health::McpHealth,
     /// Plugins whose native MCP servers local runs get (absent in bare tests).
     plugins: OnceLock<crate::plugins::Plugins>,
     /// New chats' warm starts, by the id the chat will be created with
@@ -463,6 +509,9 @@ pub const MCP_PROXY_SUBCOMMAND: &str = "mcp-proxy";
 /// Turn-start hook: called with `(chat_id, cwd)`.
 pub type TurnListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
 
+/// `chat_id` → the briefing its fresh harness session starts with, or `None`
+/// for a chat that is not an Agent's coordinator.
+pub type AgentBriefing = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 #[path = "warm_start.rs"]
 mod warm_start;
 pub use warm_start::WarmOutcome;
@@ -495,6 +544,7 @@ impl SessionsEngine {
                 revivals_starting: Mutex::new(std::collections::HashSet::new()),
                 cancelled_sends: Mutex::new(HashMap::new()),
                 user_stops: Mutex::new(HashMap::new()),
+                replacing: Mutex::new(HashMap::new()),
                 ipc_port: std::sync::atomic::AtomicU16::new(0),
                 ipc_ready: tokio::sync::Notify::new(),
                 ipc_none: std::sync::atomic::AtomicBool::new(false),
@@ -518,6 +568,9 @@ impl SessionsEngine {
                 generated_images: OnceLock::new(),
                 scratch_root: OnceLock::new(),
                 turn_listener: OnceLock::new(),
+                agent_briefing: OnceLock::new(),
+                auto_resumes: Default::default(),
+                mcp_health: Default::default(),
                 plugins: OnceLock::new(),
                 warm: Mutex::new(HashMap::new()),
                 warm_leases: Mutex::new(None),
@@ -653,6 +706,16 @@ impl SessionsEngine {
         let _ = self.inner.scratch_root.set(root);
     }
 
+    /// The scratch root from boot, or `~/.zeron/scratch` when a bare test
+    /// never set one.
+    pub(crate) fn scratch_root(&self) -> std::path::PathBuf {
+        self.inner
+            .scratch_root
+            .get()
+            .cloned()
+            .unwrap_or_else(|| crate::repos::home_dir().join(".zeron").join("scratch"))
+    }
+
     pub fn set_generated_images(
         &self,
         uploads: crate::uploads::Uploads,
@@ -709,6 +772,11 @@ impl SessionsEngine {
     }
 
     /// Wire the turn-start listener (called once at engine assembly).
+    /// Wire Agent briefings (engine assembly).
+    pub fn set_agent_briefing(&self, briefing: AgentBriefing) {
+        let _ = self.inner.agent_briefing.set(briefing);
+    }
+
     pub fn set_turn_listener(&self, listener: TurnListener) {
         let _ = self.inner.turn_listener.set(listener);
     }
@@ -773,9 +841,16 @@ impl SessionsEngine {
     }
 
     pub fn turn_in_flight(&self, chat_id: &str) -> bool {
-        lock(&self.inner.statuses)
+        let active = lock(&self.inner.statuses)
             .get(chat_id)
-            .is_some_and(is_active)
+            .is_some_and(is_active);
+        // A turn stopped to be replaced has ended, though its row doesn't
+        // say so (see [`Self::replace_turn`]).
+        active
+            && !lock(&self.inner.replacing)
+                .get(chat_id)
+                .copied()
+                .unwrap_or(false)
     }
 
     /// Whether the chat's live runtime reports background work (subagents,
@@ -1113,6 +1188,7 @@ impl SessionsEngine {
     pub async fn start_idle(
         &self,
         chat_id: &str,
+        harness: HarnessId,
         request: RunRequest,
     ) -> Result<String, EngineError> {
         // A fresh explicit request may renew an identity-invalidated idle
@@ -1146,7 +1222,7 @@ impl SessionsEngine {
         }
         self.dispatch_inner(
             chat_id,
-            HarnessId::Codex,
+            harness,
             request,
             None,
             false,
@@ -1157,21 +1233,21 @@ impl SessionsEngine {
         .await
     }
 
+    /// The driver born with `chat_id`'s run, for harnesses that host their
+    /// own realtime model (Codex).
     pub(crate) fn take_voice_bridge(
         &self,
         chat_id: &str,
     ) -> Option<(
-        zeron_harness::codex::realtime::RealtimeHandle,
+        crate::voice::SharedDriver,
         tokio::sync::broadcast::Receiver<zeron_proto::voice::VoiceEvent>,
         Arc<VoiceActivity>,
     )> {
         let mut runs = lock(&self.inner.runs);
         let run = runs.get_mut(chat_id)?;
-        Some((
-            run.voice.clone()?,
-            run.voice.as_ref()?.events.subscribe(),
-            run.voice_active.clone(),
-        ))
+        let driver = run.voice.clone()?;
+        let events = driver.subscribe();
+        Some((driver, events, run.voice_active.clone()))
     }
 
     /// Start (or route) a run for `chat_id`.
@@ -1246,6 +1322,17 @@ impl SessionsEngine {
             .unwrap_or_else(|| crate::repos::home_dir().join(".zeron").join("scratch"));
         request.cwd = crate::repos::resolve_chat_cwd(&request.cwd, &scratch_root)
             .map_err(EngineError::Other)?;
+        // Cursor's safety downgrade belongs to the conversation, not one
+        // request: re-derive it from the durable transcript before every
+        // dispatch so restarts and stale clients cannot restore the model.
+        if request.model.as_deref() != Some(zeron_doc::OPUS_SAFETY_FALLBACK_MODEL_ID)
+            && opus_safety::enforce_opus_safety_fallback(
+                &mut request,
+                &self.doc_handle(chat_id)?.doc().read_entries()?,
+            )
+        {
+            self.inner.record_opus_safety_fallback(chat_id);
+        }
         // Native-only catalog entries have no portable file fallback. Reject
         // cross-harness delivery before recording or routing the user turn.
         zeron_proto::invocation::validate_harness_invocations(&request.prompt, harness_id)
@@ -1266,10 +1353,23 @@ impl SessionsEngine {
         // `drive_run`; normalize here so parked-session routing and mid-turn
         // guards go through `code_mode_changed`.
         request.code_mode = false;
+        // A prompt arriving while a turn waits out its auto-resume backoff
+        // continues the work itself; the engine's continuation stands down.
+        if !idle && self.inner.cancel_auto_resume(chat_id) {
+            tracing::info!(chat = %chat_id, "auto-resume superseded by a new prompt");
+        }
+        let between_turns = !self.turn_in_flight(chat_id);
         let routed = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
-                h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire),
+                h.steerable
+                    && !h.retiring.load(std::sync::atomic::Ordering::Acquire)
+                    && !crate::mcp_servers::session_stale(
+                        &self.inner.device_id,
+                        h.runtime_config.harness_id,
+                        h.mcp_generation,
+                        between_turns && lock(&h.routed_steers).is_empty(),
+                    ),
                 h.runtime_config.route(harness_id, &request),
                 h.steer_tx.clone(),
                 h.routed_steers.clone(),
@@ -1307,8 +1407,8 @@ impl SessionsEngine {
                 };
             }
             // A parked session started with another account (Cloud), from a
-            // CLI binary since updated, or with native subagents or Code Mode
-            // since switched: replace it.
+            // CLI binary since updated, with native subagents or Code Mode
+            // since switched, or without Zeron's MCP server: replace it.
             let route = if self
                 .credential_changed(chat_id, harness_id, credential.as_deref())
                 .await
@@ -1317,6 +1417,7 @@ impl SessionsEngine {
                     .await
                 || self.native_subagents_changed(chat_id, harness_id, side_chats_only)
                 || self.code_mode_changed(chat_id, harness_id, code_mode)
+                || self.zeron_mcp_missing(chat_id, harness_id, &run_id)
             {
                 None
             } else {
@@ -1399,7 +1500,7 @@ impl SessionsEngine {
                     // — that gap read as unseen-with-no-live-run = a phantom
                     // "completed" flash on every remote send (2026-07-31).
                     self.set_status(chat_id, SessionStatus::Working, false);
-                    self.inner.note_message(chat_id, &request.prompt);
+                    self.inner.note_message(chat_id, &request.prompt, zeron_proto::MessageAuthor::User);
                     return Ok(run_id);
                 }
                 // The run died around the send. If its exit drain already
@@ -1412,7 +1513,7 @@ impl SessionsEngine {
                     ledger.len() != before
                 };
                 if !reclaimed {
-                    self.inner.note_message(chat_id, &request.prompt);
+                    self.inner.note_message(chat_id, &request.prompt, zeron_proto::MessageAuthor::User);
                     return Ok(run_id);
                 }
                 // Keep the already-written doc entry's id for the fresh run
@@ -1496,6 +1597,8 @@ impl SessionsEngine {
                 });
             resume_injected = request.resume.is_some();
         }
+        let compacted_prompt =
+            self.compact_agent_session(chat_id, harness_id, &mut request, &user_id);
         // A continuation only means something to the session that holds the
         // turn: a run starting fresh gets the original prompt.
         let revival = revival.map(|mut revival| {
@@ -1505,6 +1608,9 @@ impl SessionsEngine {
             revival
         });
         lock(&self.inner.last_requests).insert(chat_id.to_string(), request.clone());
+        if let Some(prompt) = compacted_prompt {
+            request.prompt = prompt;
+        }
 
         let run_id = new_id();
         let (steer_tx, steer_rx) = mpsc::channel::<SteerMessage>(32);
@@ -1549,10 +1655,20 @@ impl SessionsEngine {
         let turn = TurnControl::default();
         let started = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let fork_history_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (voice_handle, realtime, _voice_events) = zeron_harness::codex::realtime::channel();
+        // Codex's driver is born with the run: the helper lives in that
+        // process. Another provider is attached when its call starts.
+        let (voice, realtime) = if harness_id == HarnessId::Codex {
+            let (handle, controls, _events) = zeron_harness::codex::realtime::channel();
+            (
+                Some(Arc::new(handle) as crate::voice::SharedDriver),
+                Some(controls),
+            )
+        } else {
+            (None, None)
+        };
         let voice_active = Arc::new(VoiceActivity::default());
         let controls = RunControls {
-            realtime: (harness_id == HarnessId::Codex).then_some(realtime),
+            realtime,
             execution_lease: None,
             request_input,
             steering: steer_rx,
@@ -1611,7 +1727,7 @@ impl SessionsEngine {
         runs.insert(
             chat_id.to_string(),
             RunHandle {
-                voice: (harness_id == HarnessId::Codex).then_some(voice_handle),
+                voice,
                 voice_active: voice_active.clone(),
                 run_id: run_id.clone(),
                 steerable: harness.supports_steering(),
@@ -1638,6 +1754,7 @@ impl SessionsEngine {
                 binary,
                 side_chats_only,
                 code_mode,
+                mcp_generation: crate::mcp_servers::generation(&self.inner.device_id),
             },
         );
         drop(runs);
@@ -1653,7 +1770,7 @@ impl SessionsEngine {
         // AFTER Working (same causal-order guarantee as the steer path): the
         // lastMessageAt bump must never be observable ahead of the live run.
         if !idle {
-            self.inner.note_message(chat_id, &request.prompt);
+            self.inner.note_message(chat_id, &request.prompt, zeron_proto::MessageAuthor::User);
         }
 
         // Name the chat off the first prompt as soon as the agent answers —
@@ -1666,12 +1783,15 @@ impl SessionsEngine {
             .then(|| self.inner.titles.get().cloned())
             .flatten()
             .map(|titles| {
+                // An agent that names its own session gets a short grace to
+                // do so before a title is generated for it.
                 crate::titles::TitleAfterFirstOutput::new(
                     titles,
                     chat_id,
                     harness_id,
                     &request.prompt,
                     &request.cwd,
+                    harness.emits_titles(&request),
                 )
             });
 
@@ -1834,6 +1954,54 @@ impl SessionsEngine {
         )
     }
 
+    /// An Agent's coordinator whose stored provider session is too large to
+    /// restore: drop the resume id and return the compacted first prompt
+    /// for the fresh session (see `agents::compact`).
+    fn compact_agent_session(
+        &self,
+        chat_id: &str,
+        harness_id: HarnessId,
+        request: &mut RunRequest,
+        current: &str,
+    ) -> Option<String> {
+        let session_id = request.resume.clone()?;
+        if native_command(&request.prompt, harness_id) {
+            return None;
+        }
+        let mut entries = self.doc_handle(chat_id).ok()?.doc().read_entries().ok()?;
+        let reason = crate::agents::compact::compact_reason(
+            harness_id,
+            &request.cwd,
+            &session_id,
+            &entries,
+        )?;
+        // Size and restore compaction are for an agent's coordinator. A
+        // history Grok will not decrypt is unusable for every chat: drop
+        // the stored id (memory and the workspace row) so this dispatch and
+        // the next one both start fresh.
+        let agent = self
+            .inner
+            .agent_briefing
+            .get()
+            .and_then(|briefing| briefing(chat_id))
+            .is_some();
+        if !agent && !matches!(reason, crate::agents::compact::CompactReason::HistoryRejected) {
+            return None;
+        }
+        if matches!(reason, crate::agents::compact::CompactReason::HistoryRejected) {
+            self.inner
+                .drop_rejected_history(chat_id, &session_id, harness_id, &request.cwd);
+        }
+        tracing::info!(chat = %chat_id, session = %session_id, ?reason,
+            "agent session compacted: starting a fresh provider session");
+        request.resume = None;
+        entries.retain(|entry| entry.id != current);
+        Some(crate::agents::compact::compacted_prompt(
+            replay_history(&entries),
+            &request.prompt,
+        ))
+    }
+
     /// Push a steer prompt into the live run's mailbox. `NotSteerable` when no live
     /// steerable run exists — the caller (command executor) dispatches a new turn.
     pub async fn steer(
@@ -1867,9 +2035,19 @@ impl SessionsEngine {
         message_id: Option<String>,
         issued_at: i64,
     ) -> Result<SteerOutcome, EngineError> {
+        let between_turns = !self.turn_in_flight(chat_id);
         let target = lock(&self.inner.runs)
             .get(chat_id)
-            .filter(|h| h.steerable && !h.retiring.load(std::sync::atomic::Ordering::Acquire))
+            .filter(|h| {
+                h.steerable
+                    && !h.retiring.load(std::sync::atomic::Ordering::Acquire)
+                    && !crate::mcp_servers::session_stale(
+                        &self.inner.device_id,
+                        h.runtime_config.harness_id,
+                        h.mcp_generation,
+                        between_turns && lock(&h.routed_steers).is_empty(),
+                    )
+            })
             .map(|h| {
                 (
                     h.run_id.clone(),
@@ -1940,7 +2118,7 @@ impl SessionsEngine {
                 history_sent.store(true, std::sync::atomic::Ordering::Release);
             }
             self.set_status(chat_id, SessionStatus::Working, false);
-            self.inner.note_message(chat_id, prompt);
+            self.inner.note_message(chat_id, prompt, zeron_proto::MessageAuthor::User);
             return Ok(SteerOutcome::Accepted);
         }
         // The run died around the send. Exit drain claimed the entry → its
@@ -1956,7 +2134,7 @@ impl SessionsEngine {
         if reclaimed {
             return Ok(SteerOutcome::NotSteerable);
         }
-        self.inner.note_message(chat_id, prompt);
+        self.inner.note_message(chat_id, prompt, zeron_proto::MessageAuthor::User);
         Ok(SteerOutcome::Accepted)
     }
 
@@ -2168,11 +2346,50 @@ impl SessionsEngine {
         self.terminate(chat_id).await
     }
 
+    /// [`Self::stop_turn`] for a prompt the caller dispatches next, in the
+    /// stopped turn's place (an agent's message to a busy chat, "send now").
+    ///
+    /// The stopped turn's end is kept off the chat's session row while the
+    /// returned [`ReplacedTurn`] lives: the row stays as that turn left it
+    /// until the replacement's dispatch says `Working` again. Whoever follows
+    /// the row for the chat's next finished turn (a pushed reply,
+    /// `wait_for_turn`, a sleep waiting on the chat) would otherwise take the
+    /// moment between the two turns for the chat going idle, interrupted,
+    /// and stop following before the replacement answers. Only the row is
+    /// held: [`Self::turn_in_flight`] says the turn is over, and the stopped
+    /// reply is stamped `aborted` in the transcript as for any stop.
+    ///
+    /// Hold the returned value across the dispatch. Dropped with no turn
+    /// started since (the dispatch failed, or found the message cancelled),
+    /// it puts the stopped turn's end on the row.
+    pub async fn replace_turn(&self, chat_id: &str) -> Result<ReplacedTurn, EngineError> {
+        lock(&self.inner.replacing).insert(chat_id.to_string(), false);
+        let replaced = ReplacedTurn {
+            inner: self.inner.clone(),
+            chat_id: chat_id.to_string(),
+        };
+        self.stop_turn(chat_id).await?;
+        Ok(replaced)
+    }
+
     /// Tear the chat's live runtime down (protocol interrupt, then the
     /// child). The run settles with a synthetic `Done{interrupted}` and its
     /// streaming entry stamped `aborted`; this waits (bounded) for that
     /// settlement. Background work the runtime held dies with it.
     pub async fn terminate(&self, chat_id: &str) -> Result<bool, EngineError> {
+        // A turn waiting out an auto-resume backoff has no runtime, but it
+        // is still the user's turn to stop: the resume is dropped and the
+        // row settles the way an interrupted turn does.
+        if self.inner.cancel_auto_resume(chat_id) && !self.has_run(chat_id) {
+            self.inner.set_status_with_completion(
+                chat_id,
+                SessionStatus::Idle,
+                false,
+                None,
+                Some(DoneStatus::Interrupted),
+            );
+            return Ok(true);
+        }
         let target = lock(&self.inner.runs).get(chat_id).map(|h| {
             (
                 h.run_id.clone(),
@@ -2316,6 +2533,17 @@ impl SessionsEngine {
                 self.inner.journal.clear_shutdown_interrupt(&chat_id);
             }
         }
+        // A shutdown Done can be followed by the harness stream closing:
+        // another interrupted Done with no error. An earlier boot then
+        // discarded the marker. The note is still the turn that was cut off.
+        for (chat_id, at) in self.inner.journal.blank_interrupts()? {
+            if cut_off.contains_key(&chat_id) {
+                continue;
+            }
+            if self.inner.ended_by_shutdown(&chat_id) {
+                cut_off.insert(chat_id, Some(at));
+            }
+        }
         let mut recovered = 0usize;
         for (chat_id, shutdown_at) in cut_off {
             self.inner.journal.clear_shutdown_interrupt(&chat_id);
@@ -2386,10 +2614,15 @@ impl SessionsEngine {
             // A crash's journal can stay open past a finished turn: a parked
             // session's background subagents journal on after its Done. A
             // shutdown only marks a turn it cut off.
+            let archived = self
+                .inner
+                .doc_host()
+                .is_some_and(|host| host.is_archived(&chat_id));
             let pickup = match &request {
                 Some((_, harness_id))
                     if fresh
                         && !stopped
+                        && !archived
                         && !(crashed && tail.finished)
                         && prompt
                             .as_ref()
@@ -2413,7 +2646,8 @@ impl SessionsEngine {
                     .to_owned(),
                 Pickup::Exhausted => format!(
                     "Run interrupted by engine restart — not resumed automatically after \
-                     {MAX_AUTO_RESUME} tries in a row; send a message to continue"
+                     {MAX_AUTO_RESUME} tries in a row that got nothing done; send a message \
+                     to continue"
                 ),
                 Pickup::Skip => "Run interrupted by engine restart".to_owned(),
             };
@@ -2480,6 +2714,8 @@ impl SessionsEngine {
             lock(&self.inner.revivals_starting).insert(chat_id.clone());
             request.resume = None; // dispatch re-injects the remembered session
             request.attachments = Vec::new();
+            // A turn this engine's own shutdown cut off had a live queue behind it.
+            let thaw_queue = !crashed;
             let sessions = self.clone();
             tokio::spawn(async move {
                 let Some(host) = sessions.inner.doc_host() else {
@@ -2515,6 +2751,9 @@ impl SessionsEngine {
                     // Empty: dispatch found the chat had moved on.
                     Ok(run_id) if run_id.is_empty() => {}
                     Ok(_) => {
+                        if thaw_queue {
+                            host.thaw_resumed_queue(&chat_id);
+                        }
                         tracing::info!(chat = %chat_id, attempt, "auto-resumed interrupted run")
                     }
                     Err(err) => {
@@ -2633,6 +2872,12 @@ impl SessionsEngine {
     /// the coming [`Self::shutdown`] cuts off stay ended, rather than
     /// starting again when the account next signs in. Sign-out is the user
     /// ending the session, like a Stop.
+    pub fn is_shutting_down(&self) -> bool {
+        self.inner
+            .shutting_down
+            .load(std::sync::atomic::Ordering::Acquire)
+    }
+
     pub fn forgo_revival(&self) {
         self.inner
             .revive_after_shutdown
@@ -2647,6 +2892,13 @@ impl SessionsEngine {
 
     fn set_status(&self, chat_id: &str, status: SessionStatus, fresh_start: bool) {
         self.inner.set_status(chat_id, status, fresh_start);
+    }
+
+    /// The 15 s liveness heartbeat's effect, now, without its throttle:
+    /// bumps the row's freshness and nothing else.
+    #[cfg(test)]
+    pub(crate) fn heartbeat_now(&self, chat_id: &str) {
+        self.inner.touch_session_after(chat_id, 0);
     }
 }
 
@@ -2922,19 +3174,27 @@ impl Inner {
     /// Bump the session's freshness on stream activity WITHOUT a status
     /// transition. Long silent-LOOKING stretches (thinking heartbeats, a big
     /// tool input being generated) still carry events — the UI's 45s
-    /// staleness gate must not flip "Working" off mid-run. Each touch is a
-    /// stored registry write, so it comes only as often as that gate needs
-    /// ([`zeron_proto::view::SESSION_HEARTBEAT_MS`]), and never for a row
-    /// with nothing to expire: a session parked idle after its turn read the
-    /// same with or without one, and touched every 15 s for its 30 minutes.
+    /// staleness gate must not flip "Working" off mid-run. It comes only as
+    /// often as that gate needs ([`zeron_proto::view::SESSION_HEARTBEAT_MS`]),
+    /// and never for a row with nothing to expire: a session parked idle
+    /// after its turn read the same with or without one.
+    ///
+    /// On the wire this is a liveness beat where the edge takes them, not a
+    /// row write: the activity projection (`session_activity.rs`) sees only
+    /// `updated_at` moved and publishes one small `live` frame covering
+    /// every running chat. Against an older edge it is a stored row write.
     fn touch_session(&self, chat_id: &str) {
+        self.touch_session_after(chat_id, zeron_proto::view::SESSION_HEARTBEAT_MS);
+    }
+
+    fn touch_session_after(&self, chat_id: &str, min_age_ms: i64) {
         let now = Utc::now();
         let session = {
             let mut statuses = lock(&self.statuses);
             let Some(entry) = statuses.get_mut(chat_id) else {
                 return;
             };
-            if !touch_due(entry, now) {
+            if !touch_due(entry, now, min_age_ms) {
                 return;
             }
             entry.updated_at = now;
@@ -3049,6 +3309,21 @@ impl Inner {
         completed_turn: Option<String>,
         outcome: Option<DoneStatus>,
     ) {
+        // A turn stopped for a prompt that takes its place: its end is held
+        // back (see [`SessionsEngine::replace_turn`]). The next status after
+        // it, the replacement starting or failing to, is the row's again.
+        {
+            let mut replacing = lock(&self.replacing);
+            if let Some(ended) = replacing.get_mut(chat_id) {
+                if status == SessionStatus::Idle && outcome == Some(DoneStatus::Interrupted) {
+                    *ended = true;
+                    return;
+                }
+                if *ended {
+                    replacing.remove(chat_id);
+                }
+            }
+        }
         let now = Utc::now();
         let session = {
             let mut statuses = lock(&self.statuses);
@@ -3219,12 +3494,14 @@ impl Inner {
     /// subagents, so all delegation goes through this server. `waits`: the
     /// runtime wakes its agent as background work ends
     /// ([`Harness::wakes_on_background`]), so the agent is offered
-    /// `wait_on_background`.
+    /// `wait_on_background`. `call_limit`: its MCP client's per-call deadline
+    /// ([`Harness::mcp_call_limit`]).
     fn zeron_mcp(
         &self,
         chat_id: &str,
         side_chats_only: bool,
         waits: bool,
+        call_limit: Option<std::time::Duration>,
     ) -> Option<(zeron_proto::McpServer, Option<zeron_mcp::http::Grant>)> {
         let command = crate::managed::mcp_executable()?.to_str()?.to_owned();
         let mut env: std::collections::BTreeMap<String, String> = [
@@ -3245,6 +3522,12 @@ impl Inner {
                 "1".to_owned(),
             );
         }
+        if let Some(limit) = call_limit {
+            env.insert(
+                zeron_proto::MCP_CALL_LIMIT_ENV.to_owned(),
+                limit.as_secs().to_string(),
+            );
+        }
         let endpoint = lock(&self.mcp_endpoint).clone();
         if let Some(endpoint) = endpoint {
             let origin = zeron_mcp::Origin {
@@ -3253,7 +3536,7 @@ impl Inner {
                 side_chats_only,
                 waits_on_background: waits,
             };
-            match endpoint.grant(origin) {
+            match endpoint.grant_limited(origin, call_limit) {
                 Ok(grant) => {
                     let url = endpoint.url();
                     env.insert(zeron_proto::McpServer::URL_ENV.to_owned(), url.clone());
@@ -3309,17 +3592,37 @@ impl Inner {
         ))
     }
 
+    /// Where this run's agent reaches the engine's MCP auth proxy: the served
+    /// IPC port and the agent token its listener accepts. `None` (agents get
+    /// upstream bearers directly) until the port is served.
+    fn mcp_proxy(&self) -> Option<crate::mcp_servers::McpProxyEndpoint> {
+        let port = self.ipc_port.load(std::sync::atomic::Ordering::Relaxed);
+        if port == 0 {
+            return None;
+        }
+        let path = lock(&self.ipc_token_file).clone()?;
+        match zeron_rpc::ipc_auth::read_token(&path) {
+            Ok(Some(token)) => Some(crate::mcp_servers::McpProxyEndpoint { port, token }),
+            Ok(None) => None,
+            Err(err) => {
+                tracing::warn!(error = %err, "mcp-proxy: cannot read the agent IPC token");
+                None
+            }
+        }
+    }
+
     fn workspace(&self) -> Option<crate::workspace_host::WorkspaceHost> {
         self.doc_host().and_then(|host| host.workspace().cloned())
     }
 
-    /// Sidebar freshness: push a message-persist preview into the chat's workspace row.
-    fn note_message(&self, chat_id: &str, text: &str) {
+    /// Sidebar freshness: push a message-persist preview (and its author)
+    /// into the chat's workspace row.
+    fn note_message(&self, chat_id: &str, text: &str, role: zeron_proto::MessageAuthor) {
         if text.is_empty() {
             return;
         }
         if let Some(ws) = self.workspace() {
-            ws.note_message(chat_id, text);
+            ws.note_message(chat_id, text, role);
         }
     }
 
@@ -3616,21 +3919,39 @@ impl Inner {
         lock(&self.fresh_start_notices).insert(chat_id.to_string());
     }
 
+    /// Grok refused this session's history. Same in-memory tombstone as
+    /// [`Self::reject_resume`], plus the workspace row, so a restart does
+    /// not resume the id the provider will reject again.
+    fn drop_rejected_history(
+        &self,
+        chat_id: &str,
+        session_id: &str,
+        harness: HarnessId,
+        cwd: &str,
+    ) {
+        self.reject_resume(chat_id, Some(session_id), harness, cwd);
+        if let Some(ws) = self.workspace() {
+            ws.set_chat_harness_session(chat_id, "", cwd, Some(harness));
+        }
+    }
+
     /// Whether the last turn journaled for `chat_id` is one the shutdown cut
     /// off: its last `Done` carries [`SHUTDOWN_NOTE`].
     fn ended_by_shutdown(&self, chat_id: &str) -> bool {
         let Ok(events) = self.journal.events_rev(chat_id) else {
             return false;
         };
-        events
-            .map_while(Result::ok)
-            .find_map(|(_, event)| match event {
-                AgentEvent::Done { status, error, .. } => Some((status, error)),
-                _ => None,
-            })
-            .is_some_and(|(status, error)| {
-                status == DoneStatus::Interrupted && error.as_deref() == Some(SHUTDOWN_NOTE)
-            })
+        for (_, event) in events.map_while(Result::ok) {
+            let AgentEvent::Done { status, error, .. } = event else {
+                continue;
+            };
+            // The harness stream closing after the shutdown Done. Not a later turn.
+            if status == DoneStatus::Interrupted && error.is_none() {
+                continue;
+            }
+            return shutdown_done(status, error.as_deref());
+        }
+        false
     }
 
     /// Whether `message_id`'s dispatch is `chat_id`'s pending revival.
@@ -3920,6 +4241,22 @@ fn format_history_prompt(
     prompt: &str,
     intro: &str,
 ) -> Option<String> {
+    let (omitted, history) = replay_history(entries)?;
+    let omitted_note = if omitted > 0 {
+        format!("({omitted} earlier messages omitted for length.)\n")
+    } else {
+        String::new()
+    };
+    Some(format!(
+        "{intro}\n{omitted_note}<conversation>\n{history}\n</conversation>\n\n{}",
+        prompt
+    ))
+}
+
+/// `entries` as the JSON message list replayed into a fresh provider
+/// session: tool outputs clipped, newest messages first into
+/// [`HISTORY_REPLAY_CHARS`]. Returns how many older messages were dropped.
+pub(crate) fn replay_history(entries: &[SessionMessageEntry]) -> Option<(usize, String)> {
     let history: Vec<_> = entries
         .iter()
         .map(|entry| {
@@ -3964,16 +4301,7 @@ fn format_history_prompt(
     if history.is_empty() {
         return None;
     }
-    let omitted_note = if omitted > 0 {
-        format!("({omitted} earlier messages omitted for length.)\n")
-    } else {
-        String::new()
-    };
-    Some(format!(
-        "{intro}\n{omitted_note}<conversation>\n{}\n</conversation>\n\n{}",
-        serde_json::to_string(history).unwrap_or_default(),
-        prompt
-    ))
+    Some((omitted, serde_json::to_string(history).unwrap_or_default()))
 }
 
 /// Whether the provider routes this prompt as a native command: a command
@@ -4114,6 +4442,15 @@ fn revival_prompt(original: &str) -> String {
 /// The note a turn the engine's own shutdown cut off ends with.
 const SHUTDOWN_NOTE: &str = "Run interrupted by engine shutdown";
 
+/// Whether `done` is the shutdown's own closing event. An interrupted Done
+/// with no error is the harness stream closing after that, not a later turn.
+fn shutdown_done(status: DoneStatus, error: Option<&str>) -> bool {
+    if status == DoneStatus::Interrupted && error.is_none() {
+        return false;
+    }
+    status == DoneStatus::Interrupted && error == Some(SHUTDOWN_NOTE)
+}
+
 /// The note a reply opens with when the provider no longer had the session
 /// the run asked to resume.
 const FRESH_START_NOTICE: &str = "The provider no longer has this chat's earlier session, \
@@ -4204,13 +4541,12 @@ fn is_active(session: &Session) -> bool {
 /// `SESSION_HEARTBEAT_MS` plus this.
 const HEARTBEAT_CHECK: std::time::Duration = std::time::Duration::from_secs(5);
 
-/// Whether a liveness touch should restamp (and so store) `session` at
-/// `now`: only a row readers would expire, once its last stamp is a
-/// heartbeat old.
-fn touch_due(session: &Session, now: chrono::DateTime<Utc>) -> bool {
+/// Whether a liveness touch should restamp `session` at `now`: only a row
+/// readers would expire, once its last stamp is `min_age_ms` old (a
+/// heartbeat, outside tests).
+fn touch_due(session: &Session, now: chrono::DateTime<Utc>, min_age_ms: i64) -> bool {
     zeron_proto::view::session_expires(session)
-        && now.signed_duration_since(session.updated_at).num_milliseconds()
-            >= zeron_proto::view::SESSION_HEARTBEAT_MS
+        && now.signed_duration_since(session.updated_at).num_milliseconds() >= min_age_ms
 }
 
 // ── subagent docs ───────────────────────────────────────────────────────────
@@ -4708,6 +5044,7 @@ async fn drive_run(
     });
     // The host stamps its own MCP server onto every run it drives, so the
     // agent can spawn and talk to side chats through the engine it runs in.
+    let own_mcp = request.mcp.is_none();
     // Held for the run's life: its MCP token stops working when it drops.
     let mut _mcp_grant = None;
     // A new chat's warm start (`warm_start`): its runtime was launched with
@@ -4749,11 +5086,27 @@ async fn drive_run(
     }
     if request.mcp.is_none()
         && let Some((server, grant)) =
-            inner.zeron_mcp(&chat_id, side_chats_only, harness.wakes_on_background())
+            inner.zeron_mcp(
+                &chat_id,
+                side_chats_only,
+                harness.wakes_on_background(),
+                harness.mcp_call_limit(),
+            )
     {
         request.mcp = Some(server);
         _mcp_grant = grant;
     }
+    crate::agent_mcp::filter(&device_id, harness_id, &mut request.mcp);
+    // The server reports back once the agent has its tools; a session not
+    // heard from this long after it opens is restarted (see `mcp_health`).
+    let mcp_window = inner.expect_zeron_mcp(
+        &chat_id,
+        &run_id,
+        harness.as_ref(),
+        request.mcp.as_mut().filter(|_| own_mcp),
+        _mcp_grant.as_ref(),
+    );
+    let mut mcp_deadline: Option<tokio::time::Instant> = None;
     // Plugins' native MCP servers come from this host's own allowed plugins,
     // run from their verified snapshots — never from what a sender put here.
     request.extra_mcp = inner
@@ -4823,6 +5176,18 @@ async fn drive_run(
             Some(&resume_state.user_message_id),
         ));
     }
+    // An Agent's coordinator keeps its state outside the transcript; a fresh
+    // provider session (its first turn, a lost resume, a provider switch)
+    // starts from that state instead of from nothing.
+    if matches!(provider, ProviderSession::Fresh)
+        && !native_command(&request.prompt, harness_id)
+        && let Some(briefing) = inner
+            .agent_briefing
+            .get()
+            .and_then(|briefing| briefing(&chat_id))
+    {
+        request.prompt = format!("{briefing}\n\n---\n\n{}", request.prompt);
+    }
     // Startup can stop before the SDK saves user text, with no new session
     // ID or receipt. Bridge that unacknowledged tail from our transcript;
     // a fresh session needs all prior user text, not just the latest tail.
@@ -4835,6 +5200,9 @@ async fn drive_run(
     // folding the echo would mint an orphan chip mid-text in the NEXT
     // segment — the mid-word transcript splits.
     let mut seen_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // Whether this run has finished a tool call yet (see the auto-resume
+    // budget below).
+    let mut made_progress = false;
     // The turn's tool calls still running, published for a steer to read
     // ([`SessionsEngine::steer_now`]).
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
@@ -4980,6 +5348,11 @@ async fn drive_run(
                     wire_request.prompt =
                         zeron_proto::invocation::harness_prompt(&wire_request.prompt, harness_id);
                 }
+                // Rust builds in a worktree take the shared fast path; an
+                // explicit run env wins.
+                for (key, value) in crate::worker_build::worker_build_env(std::path::Path::new(&wire_request.cwd)) {
+                    wire_request.env.entry(key).or_insert(value);
+                }
                 // Everything the agent starts inherits its chat, which is how
                 // preview discovery tells its dev servers from the user's own.
                 wire_request.env.insert(
@@ -4988,57 +5361,63 @@ async fn drive_run(
                 );
                 // Host-resolved spawn env (a Cloud device's credential broker);
                 // `RunRequest::env` is serde-skipped, never persisted.
-                let prepared = inner
-                    .registry
-                    .prepare_run(harness_id, Some(&chat_id), &mut wire_request)
-                    .await;
-                if prepared.is_ok() {
-                    // Preparing can decide the chat's account (a plugin's
-                    // `run.preparing` pin): the session parks on what it
-                    // really started with, not on what dispatch read before.
-                    let now = inner.registry.run_credential(harness_id, Some(&chat_id)).await;
-                    let binary = {
-                        let mut runs = lock(&inner.runs);
-                        let handle = runs.get_mut(&chat_id).filter(|h| h.run_id == run_id);
-                        handle.map(|h| {
-                            h.credential = now.clone();
-                            h.binary.clone()
-                        })
-                    };
-                    // A warm start launched with another account, or from a
-                    // CLI binary since replaced, is another runtime (as a
-                    // parked session's would be: `credential_changed`).
-                    let stale = warm.as_ref().and_then(|taken| {
-                        if taken.parked.credential != now {
-                            Some("its credential changed")
-                        } else if let (Some(was), Some(Some(is))) = (&taken.parked.binary, &binary)
-                            && was != is
-                        {
-                            Some("its CLI changed")
-                        } else {
-                            None
-                        }
-                    });
-                    if let Some(why) = stale
-                        && let Some(taken) = warm.take()
-                    {
-                        inner.discard_taken(harness.as_ref(), &chat_id, taken, why).await;
-                    }
-                }
-                tracing::debug!(target: "first_word", chat = %chat_id, "drive_run: prepared");
-                match prepared {
-                    Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
-                    Ok(()) => {
-                        crate::wake_trace::mark(crate::wake_trace::Stage::AgentSpawn);
-                        match warm.take() {
-                            Some(taken) => {
-                                harness.run_warm(&taken.key, wire_request, controls).await
+                let run = async {
+                    let prepared = inner
+                        .registry
+                        .prepare_run(harness_id, Some(&chat_id), &mut wire_request)
+                        .await;
+                    if prepared.is_ok() {
+                        // Preparing can decide the chat's account (a plugin's
+                        // `run.preparing` pin): the session parks on what it
+                        // really started with, not on what dispatch read before.
+                        let now = inner.registry.run_credential(harness_id, Some(&chat_id)).await;
+                        let binary = {
+                            let mut runs = lock(&inner.runs);
+                            let handle = runs.get_mut(&chat_id).filter(|h| h.run_id == run_id);
+                            handle.map(|h| {
+                                h.credential = now.clone();
+                                h.binary.clone()
+                            })
+                        };
+                        // A warm start launched with another account, or from a
+                        // CLI binary since replaced, is another runtime (as a
+                        // parked session's would be: `credential_changed`).
+                        let stale = warm.as_ref().and_then(|taken| {
+                            if taken.parked.credential != now {
+                                Some("its credential changed")
+                            } else if let (Some(was), Some(Some(is))) = (&taken.parked.binary, &binary)
+                                && was != is
+                            {
+                                Some("its CLI changed")
+                            } else {
+                                None
                             }
-                            None => harness.run(wire_request, controls).await,
+                        });
+                        if let Some(why) = stale
+                            && let Some(taken) = warm.take()
+                        {
+                            inner.discard_taken(harness.as_ref(), &chat_id, taken, why).await;
                         }
                     }
-                    Err(message) => Err(zeron_harness::HarnessError::NotSignedIn(message)),
-                }
+                    tracing::debug!(target: "first_word", chat = %chat_id, "drive_run: prepared");
+                    match prepared {
+                        Ok(()) if resume_state.idle => harness.start_idle(wire_request, controls).await,
+                        Ok(()) => {
+                            crate::wake_trace::mark(crate::wake_trace::Stage::AgentSpawn);
+                            match warm.take() {
+                                Some(taken) => {
+                                    harness.run_warm(&taken.key, wire_request, controls).await
+                                }
+                                None => harness.run(wire_request, controls).await,
+                            }
+                        }
+                        Err(message) => Err(zeron_harness::HarnessError::NotSignedIn(message)),
+                    }
+                };
+                // The user's MCP servers, in scope for the driver's session.
+                let proxy = inner.mcp_proxy();
+                crate::mcp_servers::scope_run(&device_id, &chat_id, harness_id, &run_cwd, proxy, run)
+                    .await
             } else {
                 Ok(futures::stream::once(async {
                     Ok(AgentEvent::Done {
@@ -5252,6 +5631,9 @@ async fn drive_run(
     let mut interrupt_deadline: Option<tokio::time::Instant> = None;
     let mut interrupted = false;
     let mut saw_session_started = false;
+    // The agent named the chat during the current turn; its Done skips the
+    // generated title that would otherwise follow.
+    let mut agent_titled = false;
     // Liveness heartbeat: this loop RUNNING is proof the harness stream is
     // open, so freshness must not depend on events arriving. Silent stretches
     // are normal and UNBOUNDED — a long tool call, redacted thinking, an
@@ -5412,6 +5794,13 @@ async fn drive_run(
 
     let mut final_completed_turn = None;
     let mut final_outcome = None;
+    // One automatic re-dispatch when Grok rejects the stored history. The
+    // next `compact_agent_session` sees `HistoryRejected` and drops the
+    // resume id. A second rejection is left as the visible error.
+    let mut history_retry: Option<RunRequest> = None;
+    // Set when this run's errored Done is being healed: the attempt number
+    // of the resume that follows once the run has settled.
+    let mut auto_resuming: Option<u32> = None;
     let final_status = loop {
         let event: AgentEvent = if let Some(event) = prepared_events.pop_front() {
             event
@@ -5436,6 +5825,46 @@ async fn drive_run(
                 },
                 _ = live_heartbeat.tick() => {
                     inner.touch_session(&chat_id);
+                    continue;
+                }
+                // The session has been open its window: Zeron's MCP server
+                // has reported in, or the session came up without it.
+                _ = tokio::time::sleep_until(
+                    mcp_deadline.unwrap_or_else(tokio::time::Instant::now)
+                ), if mcp_deadline.is_some() => {
+                    mcp_deadline = None;
+                    let notice = mcp_window.and_then(|window| {
+                        inner.zeron_mcp_overdue(&chat_id, &run_id, harness_id, window)
+                    });
+                    match notice {
+                        // Mid-turn the notice is part of the reply being
+                        // written.
+                        Some(message) if idle_since.is_none() => {
+                            prepared_events.push_back(AgentEvent::Error {
+                                message: message.into(),
+                            });
+                        }
+                        // Between turns it stands alone. Not published: the
+                        // journal holds no turn for it to belong to.
+                        Some(message) => {
+                            let part = MessagePart::Error {
+                                id: "e0".into(),
+                                message: message.into(),
+                            };
+                            if let Err(err) = finish_segment(
+                                doc_ref,
+                                None,
+                                &new_id(),
+                                &device_id,
+                                now_ms(),
+                                &[part],
+                                MessageStatus::Complete,
+                            ) {
+                                tracing::warn!(chat = %chat_id, error = %err, "MCP notice entry failed");
+                            }
+                        }
+                        None => {}
+                    }
                     continue;
                 }
                 Ok(()) = background_processes.changed() => {
@@ -5771,7 +6200,7 @@ async fn drive_run(
                         ) {
                             tracing::warn!(chat = %chat_id, error = %err, "quiesce segment finish failed");
                         }
-                        inner.note_message(&chat_id, &folded_text(&folded));
+                        inner.note_message(&chat_id, &folded_text(&folded), zeron_proto::MessageAuthor::Assistant);
                     }
                     folded.clear();
                     dirty = false;
@@ -6037,6 +6466,15 @@ async fn drive_run(
             }
             continue;
         }
+        // The agent's own session title is chat metadata, not transcript, and
+        // never reopens a parked turn. Not published: older clients reject
+        // event kinds they don't know.
+        if let AgentEvent::TitleChanged { title } = &event {
+            if let Some(titles) = inner.titles.get() {
+                agent_titled |= titles.apply_native(&chat_id, title);
+            }
+            continue;
+        }
         // PARKED: a steer boundary, a terminal Done, or SELF-CONTINUED OUTPUT
         // re-opens the session; everything else stays gated. The ACP child
         // keeps forwarding `session/update` frames after a turn completes,
@@ -6173,6 +6611,14 @@ async fn drive_run(
                 if !in_segment(&folded, id) && seen_tools.contains(id) =>
             {
                 continue;
+            }
+            AgentEvent::ToolResult { .. } if !made_progress => {
+                // A run that finished real work since it woke is not a
+                // crash loop: only revivals that die before getting anything
+                // done spend the auto-resume budget, so a long task cut off
+                // by restart after restart keeps coming back.
+                made_progress = true;
+                inner.journal.clear_resume_attempts(&chat_id);
             }
             _ => {}
         }
@@ -6328,7 +6774,7 @@ async fn drive_run(
             ) {
                 tracing::warn!(chat = %chat_id, error = %err, "segment finish failed");
             }
-            inner.note_message(&chat_id, &folded_text(&folded));
+            inner.note_message(&chat_id, &folded_text(&folded), zeron_proto::MessageAuthor::Assistant);
             folded.clear();
             dirty = false;
             entry_id = next_assistant_message_id.clone().unwrap_or_else(new_id);
@@ -6360,6 +6806,9 @@ async fn drive_run(
             AgentEvent::SessionStarted {
                 session_id, cwd, ..
             } => {
+                if !saw_session_started && let Some(window) = mcp_window {
+                    mcp_deadline = Some(tokio::time::Instant::now() + window);
+                }
                 saw_session_started = true;
                 // The event's own cwd (where the harness actually created the
                 // session) scopes the stored id, not the request's.
@@ -6397,7 +6846,32 @@ async fn drive_run(
             AgentEvent::InputResolved { .. } => {
                 inner.set_status(&chat_id, SessionStatus::Working, false);
             }
+            AgentEvent::ModeChanged { mode } => inner.record_agent_mode(&chat_id, mode),
             _ => {}
+        }
+
+        // SELF-HEALING (see `auto_resume`): a turn the provider connection
+        // killed — not the user, not the agent binary — resumes itself in
+        // the same harness session after a backoff. The transcript gets a
+        // status line where the raw error would go, and the row stays
+        // Working so nothing downstream reads the blip as the turn's end.
+        let mut event = event;
+        if let AgentEvent::Done {
+            status: DoneStatus::Errored,
+            error: Some(error),
+            ..
+        } = &mut event
+            && !interrupted
+            && !resume_state.idle
+            && !inner
+                .shutting_down
+                .load(std::sync::atomic::Ordering::Acquire)
+            && let Some(kind) = zeron_harness::transient_provider_error(error)
+            && let Some(attempt) =
+                inner.plan_auto_resume(&chat_id, &run_id, harness_id, kind, error)
+        {
+            *error = auto_resume::notice(attempt);
+            auto_resuming = Some(attempt);
         }
 
         inner.publish(&chat_id, &event);
@@ -6467,7 +6941,7 @@ async fn drive_run(
                 ) {
                     tracing::warn!(chat = %chat_id, error = %err, "final segment finish failed");
                 }
-                inner.note_message(&chat_id, &folded_text(&folded));
+                inner.note_message(&chat_id, &folded_text(&folded), zeron_proto::MessageAuthor::Assistant);
             }
             // The turn's session has now seen the transcript through its reply.
             if let Some((session_id, cwd)) = &run_session {
@@ -6477,12 +6951,18 @@ async fn drive_run(
                 // A cleanly completed turn resets the auto-resume revival
                 // budget: only consecutive crash-revive-crash cycles spend it.
                 inner.journal.clear_resume_attempts(&chat_id);
+                // Likewise the transient-error budget.
+                inner.clear_auto_resumes(&chat_id);
             }
             // Exchange completed on an untitled chat → name it (fire-and-forget;
-            // interrupted/errored turns never trigger naming).
+            // interrupted/errored turns never trigger naming). A title the
+            // agent sent during this turn already counts as a fresh one.
+            let titled_this_turn = std::mem::take(&mut agent_titled);
             if *status == DoneStatus::Completed
+                && !titled_this_turn
                 && let Some(titles) = inner.titles.get()
             {
+                inner.registry.note_completed_turn(&chat_id);
                 titles.maybe_generate(&chat_id, harness_id, &user_prompt, &run_cwd);
             }
             // A turn stopped in place: the runtime lives on, parked like a
@@ -6575,8 +7055,26 @@ async fn drive_run(
                 continue;
             }
             final_completed_turn = completed_turn;
+            // A healing turn is still in flight: no outcome is stamped and
+            // the row stays Working until the resumed turn settles.
+            if auto_resuming.is_some() {
+                final_outcome = None;
+                break SessionStatus::Working;
+            }
             // Retiring an already parked process is not a new turn outcome.
             final_outcome = turn_was_active.then_some(*status);
+            if *status == DoneStatus::Errored
+                && let AgentEvent::Done { error: Some(message), .. } = &event
+                && crate::agents::compact::is_history_rejected(message)
+                && doc
+                    .read_entries()
+                    .ok()
+                    .is_some_and(|entries| {
+                        crate::agents::compact::history_rejected_count(&entries) <= 1
+                    })
+            {
+                history_retry = retry_request.take();
+            }
             break match status {
                 DoneStatus::Errored => SessionStatus::Errored,
                 _ => SessionStatus::Idle,
@@ -6636,6 +7134,45 @@ async fn drive_run(
         final_completed_turn,
         final_outcome,
     );
+    if let Some(retry) = history_retry {
+        let engine = SessionsEngine {
+            inner: inner.clone(),
+        };
+        let chat = chat_id.clone();
+        let message_id = resume_state.user_message_id.clone();
+        let stops_seen = resume_state.stops_seen;
+        tracing::info!(chat = %chat, "history rejected; retrying the turn on a fresh provider session");
+        tokio::spawn(async move {
+            if let Err(err) = engine
+                .dispatch_with(
+                    &chat,
+                    harness_id,
+                    retry,
+                    Some(message_id),
+                    true,
+                    0,
+                    Some(stops_seen),
+                )
+                .await
+            {
+                tracing::error!(chat = %chat, error = %err, "history-rejected retry dispatch failed");
+                engine
+                    .inner
+                    .set_status(&chat, SessionStatus::Errored, false);
+            }
+        });
+    }
+    // The run is gone and the row still says Working: the resume task
+    // waits out the backoff and dispatches the continuation (or stands down
+    // if an interrupt, a new prompt or an archive gets there first).
+    if let Some(attempt) = auto_resuming {
+        tokio::spawn(auto_resume::run_auto_resume(
+            inner.clone(),
+            chat_id.clone(),
+            harness_id,
+            attempt,
+        ));
+    }
     // A Stop cancels the messages it found waiting; one accepted after it
     // began is still the user's next message and must run.
     let orphans: Vec<RoutedSteer> = if inner
@@ -6725,8 +7262,8 @@ mod tests {
         let ms = chrono::Duration::milliseconds;
         let beat = zeron_proto::view::SESSION_HEARTBEAT_MS;
         for status in [SessionStatus::Working, SessionStatus::AwaitingInput] {
-            assert!(!touch_due(&session_at(status, now - ms(beat - 1)), now));
-            assert!(touch_due(&session_at(status, now - ms(beat)), now));
+            assert!(!touch_due(&session_at(status, now - ms(beat - 1)), now, zeron_proto::view::SESSION_HEARTBEAT_MS));
+            assert!(touch_due(&session_at(status, now - ms(beat)), now, zeron_proto::view::SESSION_HEARTBEAT_MS));
         }
         // A due row is stored by the next check: at most 30 s apart, which
         // leaves shipped readers' 45 s gate 15 s for delivery and skew.
@@ -6735,17 +7272,17 @@ mod tests {
         assert!(beat + check + 15_000 <= zeron_proto::view::SESSION_STALE_MS);
 
         let long_ago = now - chrono::Duration::minutes(20);
-        assert!(!touch_due(&session_at(SessionStatus::Idle, long_ago), now));
-        assert!(!touch_due(&session_at(SessionStatus::Errored, long_ago), now));
+        assert!(!touch_due(&session_at(SessionStatus::Idle, long_ago), now, zeron_proto::view::SESSION_HEARTBEAT_MS));
+        assert!(!touch_due(&session_at(SessionStatus::Errored, long_ago), now, zeron_proto::view::SESSION_HEARTBEAT_MS));
         let mut subagents = session_at(SessionStatus::Idle, long_ago);
         subagents.running_subagents = 1;
-        assert!(touch_due(&subagents, now));
+        assert!(touch_due(&subagents, now, zeron_proto::view::SESSION_HEARTBEAT_MS));
         let mut waiting = session_at(SessionStatus::Idle, long_ago);
         waiting.waiting = Some(zeron_proto::SessionWaiting {
             on: Vec::new(),
             since: long_ago,
         });
-        assert!(touch_due(&waiting, now));
+        assert!(touch_due(&waiting, now, zeron_proto::view::SESSION_HEARTBEAT_MS));
     }
 
     #[tokio::test(start_paused = true)]
@@ -7408,7 +7945,10 @@ mod tests {
         core.sessions
             .inner
             .remember_harness_session("idle", "old-native-thread", &request.cwd, HarnessId::Codex);
-        core.sessions.start_idle("idle", request).await.unwrap();
+        core.sessions
+            .start_idle("idle", HarnessId::Codex, request)
+            .await
+            .unwrap();
         tokio::time::timeout(std::time::Duration::from_secs(5), async {
             loop {
                 let completed = if fail {
@@ -7849,6 +8389,46 @@ mod tests {
     fn tail_of(mut events: Vec<AgentEvent>, closed: bool) -> TurnTail {
         events.reverse();
         turn_tail(events.into_iter(), closed)
+    }
+
+    #[test]
+    fn a_blank_done_after_shutdown_is_still_the_shutdown_turn() {
+        let shutdown = AgentEvent::Done {
+            status: DoneStatus::Interrupted,
+            result: None,
+            error: Some(SHUTDOWN_NOTE.into()),
+            session_id: Some("s".into()),
+        };
+        let stub = AgentEvent::Done {
+            status: DoneStatus::Interrupted,
+            result: None,
+            error: None,
+            session_id: Some("s".into()),
+        };
+        let finished = AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: Some("s".into()),
+        };
+        // Newest first, as events_rev yields them.
+        assert!(shutdown_done_seq([stub.clone(), shutdown.clone()]));
+        assert!(shutdown_done_seq([shutdown.clone()]));
+        assert!(!shutdown_done_seq([finished, shutdown]));
+        assert!(!shutdown_done_seq([stub]));
+    }
+
+    fn shutdown_done_seq(events: impl IntoIterator<Item = AgentEvent>) -> bool {
+        for event in events {
+            let AgentEvent::Done { status, error, .. } = event else {
+                continue;
+            };
+            if status == DoneStatus::Interrupted && error.is_none() {
+                continue;
+            }
+            return shutdown_done(status, error.as_deref());
+        }
+        false
     }
 
     #[test]
@@ -8302,6 +8882,56 @@ mod tests {
         assert!(s.waiting.is_none());
         assert_eq!(s.status, SessionStatus::Idle);
         assert!(s.last_completed_turn.is_some(), "a wait never swallows the finish");
+        rig.core.sessions.shutdown().await;
+    }
+
+    /// A turn stopped so another can take its place leaves the chat's row
+    /// as it was: whoever follows the row sees no end between the two. With
+    /// no turn started in its place, the stop shows after all.
+    #[tokio::test]
+    async fn a_turn_stopped_for_a_replacement_shows_on_the_row_only_if_none_starts() {
+        let rig = wake_rig("chat-replace", false).await;
+        assert_eq!(settled(&rig).await.status, SessionStatus::Working);
+
+        let replaced = rig.core.sessions.replace_turn(rig.chat).await.unwrap();
+        let s = settled(&rig).await;
+        assert_eq!(s.status, SessionStatus::Working, "the row is held");
+        assert_eq!(s.last_turn_outcome, None);
+        assert_eq!(s.last_completed_turn, None);
+        assert!(
+            !rig.core.sessions.turn_in_flight(rig.chat),
+            "the turn itself is over: the next one may start"
+        );
+
+        drop(replaced);
+        let s = rig.core.sessions.session_status(rig.chat).unwrap();
+        assert_eq!(s.status, SessionStatus::Idle);
+        assert_eq!(
+            s.last_turn_outcome.map(|outcome| outcome.status),
+            Some(DoneStatus::Interrupted)
+        );
+        rig.core.sessions.shutdown().await;
+    }
+
+    /// Nothing was running: there is nothing to hold, and nothing to show
+    /// when the replacement is given up.
+    #[tokio::test]
+    async fn replacing_a_turn_that_already_ended_changes_nothing_on_the_row() {
+        let rig = wake_rig("chat-replace-idle", false).await;
+        rig.feed.send(done(DoneStatus::Completed)).unwrap();
+        let before = settled(&rig).await;
+        assert_eq!(before.status, SessionStatus::Idle);
+
+        let replaced = rig.core.sessions.replace_turn(rig.chat).await.unwrap();
+        drop(replaced);
+        let after = settled(&rig).await;
+        assert_eq!(after.status, SessionStatus::Idle);
+        assert_eq!(
+            after.last_turn_outcome.map(|outcome| outcome.status),
+            Some(DoneStatus::Completed),
+            "the finished turn's end stands"
+        );
+        assert_eq!(after.last_completed_turn, before.last_completed_turn);
         rig.core.sessions.shutdown().await;
     }
 

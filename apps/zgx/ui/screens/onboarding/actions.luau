@@ -48,8 +48,9 @@ function M.back()
 	while i > 1 do
 		i -= 1
 		local s = order[i]
-		-- (Nor to Sign in once signed in: leaving is Sign out.)
-		local signin = s == "signin" and state.path:peek() == "signed_in"
+		-- (Nor to Sign in once signed in: leaving is Sign out. A
+		-- self-hosted server has no Sign in to go back to.)
+		local signin = s == "signin" and state.path:peek() ~= "skipped"
 		if s ~= "username" and s ~= "org" and not signin then
 			state.step:set(s)
 			return
@@ -107,6 +108,10 @@ local ASK = 4000
 -- one). Then on to the first page left; with none left, setup is done.
 -- Meanwhile Sign in stays as it was (or, on a launch, isn't drawn).
 function M.signed_in()
+	if auth.open_edge:peek() then
+		M.self_hosted()
+		return
+	end
 	state.path:set("signed_in")
 	state.claimed:set(false)
 	state.card:set(nil)
@@ -148,6 +153,20 @@ function M.signed_in()
 		end
 		answered()
 	end, answered)
+end
+
+-- On a self-hosted server with no sign-in: its way through, at once.
+-- Nothing is asked of the server first (it has no usernames, cards or
+-- organizations to answer with), and only this Mac's pages are passed over.
+function M.self_hosted()
+	state.path:set("self_hosted")
+	state.claimed:set(false)
+	state.card:set(nil)
+	state.card_dealt:set(false)
+	state.name_done:set(false)
+	M.forget_org()
+	M.start_run({})
+	state.signin:set("ready")
 end
 
 -- A run starts: it opens on the first page not finished before it (the

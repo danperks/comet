@@ -8,6 +8,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         case folder(String)
         case session(String)
         case header(String)
+        case agent(String)
         /// "Show N more" at a section's foot (Activity's Archived).
         case more(String)
     }
@@ -17,8 +18,13 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     var dataSource: UICollectionViewDiffableDataSource<String, Item>!
     private(set) var sessions: [String: SessionRowVM] = [:]
     private(set) var folders: [String: FolderRowVM] = [:]
+    private(set) var agents: [String: AgentRowVM] = [:]
     private var headers: [String: String] = [:]
     private var token: AnyObject?
+    private var sleepToken: AnyObject?
+    /// The hosts of this list's rows, followed for their sleeps.
+    private lazy var sleepClaim = app.sleeps.claim()
+    private var iconToken: NSObjectProtocol?
     /// Show drag handles in edit mode (Pinned).
     var reorderable = false
     /// The Archived list: rows offer Unarchive instead of Archive / Pin / Move.
@@ -38,7 +44,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     /// Long-press drags a session between the list's sections (front page);
     /// `dropTarget` names what each section means as a destination.
     var movesAcrossSections = false
-    private(set) var collapsed = Set(UserDefaults.standard.stringArray(forKey: "collapsedSections") ?? [])
+    fileprivate(set) var collapsed = Set(UserDefaults.standard.stringArray(forKey: "collapsedSections") ?? [])
     /// Activity's shelves start folded: the ones opened, kept apart.
     private(set) var openShelves = Set(UserDefaults.standard.stringArray(forKey: ActivityList.Keys.openShelves) ?? [])
     private var headerStates: [String: SectionHeaderCell.State] = [:]
@@ -109,16 +115,27 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
             guard let state = self?.headerStates[id] else { return }
             cell.configure(state)
         }
+        let agentReg = UICollectionView.CellRegistration<AgentCell, String> { [weak self] cell, _, id in
+            guard let vm = self?.agents[id] else { return }
+            cell.configure(vm)
+        }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { [weak self] cv, path, item in
             switch item {
             case let .session(id): cv.dequeueConfiguredReusableCell(using: sessionReg, for: path, item: id)
             case let .folder(id): cv.dequeueConfiguredReusableCell(using: folderReg, for: path, item: id)
+            case let .agent(id): cv.dequeueConfiguredReusableCell(using: agentReg, for: path, item: id)
             case let .header(id) where self?.collapsible == true: cv.dequeueConfiguredReusableCell(using: sectionReg, for: path, item: id)
             case let .header(id): cv.dequeueConfiguredReusableCell(using: headerReg, for: path, item: id)
             case let .more(id): cv.dequeueConfiguredReusableCell(using: moreReg, for: path, item: id)
             }
         }
-        token = app.observe { [weak self] in self?.reload(animated: true) }
+        token = app.observe { [weak self] in self?.reloadWhenVisible(animated: true) }
+        // A sleep came or went on a row's host, or the countdown moved on.
+        sleepToken = app.sleeps.observe { [weak self] in self?.reloadWhenVisible(animated: false) }
+        SpaceIconStore.shared.app = app
+        iconToken = NotificationCenter.default.addObserver(forName: SpaceIconStore.didChange, object: nil, queue: .main) { [weak self] _ in
+            MainActor.assumeIsolated { self?.redrawSessionRows() }
+        }
         reload(animated: false)
         // Text size changes: fixed row heights change with the category.
         registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: SessionListController, _) in
@@ -142,32 +159,70 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     /// Subclasses build their sections from the app model.
     func buildSections() -> [(id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])] { [] }
 
+    /// Agent rows heading the list (the front page's Agents group).
+    func buildAgents() -> (id: String, header: String, rows: [AgentRowVM])? { nil }
+
+    /// Workspace changes keep arriving while a chat is pushed over the list
+    /// (every registry event of a working fleet); rebuilding the snapshot
+    /// then is wasted main-thread work. Off-window, remember and rebuild
+    /// once on the way back.
+    private var reloadPending = false
+
+    private func reloadWhenVisible(animated: Bool) {
+        guard view.window != nil else {
+            reloadPending = true
+            return
+        }
+        reload(animated: animated)
+    }
+
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        if reloadPending {
+            reloadPending = false
+            reload(animated: false)
+        }
+    }
+
     func reload(animated: Bool) {
-        let sections = buildSections()
+        reloadPending = false
+        let sections = sleepAware(buildSections())
         var snapshot = NSDiffableDataSourceSnapshot<String, Item>()
         var nextSessions: [String: SessionRowVM] = [:]
         var nextFolders: [String: FolderRowVM] = [:]
+        var nextAgents: [String: AgentRowVM] = [:]
         var changed: [Item] = []
+        /// Appends a section's header; true when the section is folded.
+        func appendHeader(_ id: String, _ title: String, count: Int, live: StatusGlyph.Kind?, into items: inout [Item]) -> Bool {
+            headers[id] = title
+            items.append(.header(id))
+            guard collapsible else { return false }
+            let state = SectionHeaderCell.State(id: id, title: title, count: count, collapsed: isCollapsed(id), live: live)
+            if let old = headerStates[id], old != state { changed.append(.header(id)) }
+            headerStates[id] = state
+            return state.collapsed
+        }
+        if let group = buildAgents() {
+            snapshot.appendSections([group.id])
+            var items: [Item] = []
+            let live: StatusGlyph.Kind? = group.rows.contains { $0.status == .needsYou } ? .dot(StatusTone.input) : group.rows.contains { $0.status == .working } ? .spinner : nil
+            if !appendHeader(group.id, group.header, count: group.rows.count, live: live, into: &items) {
+                for r in group.rows where nextAgents[r.id] == nil {
+                    if let old = agents[r.id], old != r { changed.append(.agent(r.id)) }
+                    nextAgents[r.id] = r
+                    items.append(.agent(r.id))
+                }
+            }
+            snapshot.appendItems(items, toSection: group.id)
+        }
         for s in sections {
             snapshot.appendSections([s.id])
             var items: [Item] = []
             if let header = s.header {
-                headers[s.id] = header
-                items.append(.header(s.id))
-                if collapsible {
-                    let state = SectionHeaderCell.State(
-                        id: s.id,
-                        title: header,
-                        count: s.sessions.count,
-                        collapsed: isCollapsed(s.id),
-                        live: s.sessions.contains { $0.status == .working } ? .spinner : s.sessions.contains { $0.status == .awaiting } ? .dot(StatusTone.input) : nil
-                    )
-                    if let old = headerStates[s.id], old != state { changed.append(.header(s.id)) }
-                    headerStates[s.id] = state
-                    if state.collapsed {
-                        snapshot.appendItems(items, toSection: s.id)
-                        continue
-                    }
+                let live: StatusGlyph.Kind? = s.sessions.contains { $0.status == .working } ? .spinner : s.sessions.contains { $0.status == .awaiting } ? .dot(StatusTone.input) : nil
+                if appendHeader(s.id, header, count: s.sessions.count + s.folders.count, live: live, into: &items) {
+                    snapshot.appendItems(items, toSection: s.id)
+                    continue
                 }
             }
             for f in s.folders {
@@ -188,9 +243,28 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         }
         sessions = nextSessions
         folders = nextFolders
+        agents = nextAgents
         let present = Set(snapshot.itemIdentifiers)
         snapshot.reconfigureItems(changed.filter { present.contains($0) })
         dataSource.apply(snapshot, animatingDifferences: animated && view.window != nil)
+    }
+
+    /// A sleep lives on its chat's host: follow the hosts of the rows listed
+    /// (the Agents' too; one stream each, however many rows share one), and
+    /// put each sleeping chat's wake on its row. Archived chats are stopped,
+    /// so their hosts (often long gone) aren't followed for them.
+    private func sleepAware(_ sections: [(id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])]) -> [(id: String, header: String?, folders: [FolderRowVM], sessions: [SessionRowVM])] {
+        let sleeps = app.sleeps
+        var hosts = Set(app.agents.map(\.deviceId))
+        for s in sections where !archivedRows && s.id != ActivityList.Section.archived {
+            for vm in s.sessions {
+                if let host = vm.deviceId { hosts.insert(host) }
+            }
+        }
+        sleeps.follow(hosts, for: sleepClaim)
+        guard !sleeps.isEmpty else { return sections }
+        let nowMs = AgentSleep.nowMs()
+        return sections.map { s in (s.id, s.header, s.folders, s.sessions.map { sleeps.decorate($0, nowMs: nowMs) }) }
     }
 
     /// Subclasses follow the scroll (the front page fades its wallpaper).
@@ -209,6 +283,9 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
             openSession(id)
         case let .folder(id):
             openFolder(id)
+        case let .agent(id):
+            // An Agent is its coordinator chat.
+            if let chatId = agents[id]?.chatId { openSession(chatId) }
         case let .header(id) where collapsible:
             toggleSection(id)
         case let .more(id):
@@ -272,6 +349,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     }
 
     func openFolder(_ id: String) {
+        if ZeronHooks.openHomeRow(id, from: self, app: app) { return }
         guard let f = folders[id] ?? app.frontPage.folders.first(where: { $0.id == id }) else { return }
         navigationController?.pushViewController(FolderViewController(app: app, folder: f), animated: true)
     }
@@ -292,7 +370,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     }
 
     private func leadingSwipe(_ path: IndexPath) -> UISwipeActionsConfiguration? {
-        guard !isArchivedRow(path), let id = sessionId(path), let vm = sessions[id] else { return nil }
+        guard !isArchivedRow(path), let id = sessionId(path), let vm = sessions[id], vm.depth == 0 else { return nil }
         let pin = UIContextualAction(style: .normal, title: vm.pinned ? "Unpin" : "Pin") { [weak self] _, _, done in
             self?.app.setPinned(id, !vm.pinned)
             done(true)
@@ -319,6 +397,9 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         }
         archive.image = UIImage(systemName: "archivebox.fill")
         archive.backgroundColor = Palette.secondary
+        if (sessions[id]?.depth ?? 0) > 0 {
+            return UISwipeActionsConfiguration(actions: [archive])
+        }
         // Activity: Sleep (or, asleep, Wake) where Move stands; it lists no
         // sections to move into. A chat under way isn't archived (as the
         // desktop's Archive: stop it first).
@@ -354,6 +435,12 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         if let path = indexPaths.first, case let .header(id) = dataSource.itemIdentifier(for: path), let menu = headerMenu(id) {
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
         }
+        if let path = indexPaths.first, case let .agent(id) = dataSource.itemIdentifier(for: path), let agent = agents[id] {
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { [weak self] _ in
+                guard let self else { return nil }
+                return AgentsHome.menu(agent, from: self, app: self.app)
+            }
+        }
         guard let path = indexPaths.first, let id = sessionId(path), let vm = sessions[id] else { return nil }
         let archivedRow = isArchivedRow(path)
         return UIContextMenuConfiguration(identifier: id as NSString, previewProvider: nil) { [weak self] _ in
@@ -365,6 +452,15 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
                     self.deleteAction(id),
                 ])
             }
+            if vm.depth > 0 {
+                return UIMenu(children: [
+                    UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { _ in self.rename(id) },
+                    UIAction(title: "Archive", image: UIImage(systemName: "archivebox")) { _ in self.app.archive(id) },
+                    self.deleteAction(id),
+                ])
+            }
+            // Its agent sleeps: bring the wake forward, as the chat's banner does.
+            let wakeNow: [UIMenuElement] = self.app.sleeps.wakeNowAction(chatId: id).map { [UIMenu(options: .displayInline, children: [$0])] } ?? []
             if self.app.activityOn {
                 // Activity lists no sections (nothing to move into); Sleep or
                 // Wake, and Stop Waiting on a process it waits on.
@@ -372,7 +468,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
                 if vm.canStopWaiting {
                     activity.append(UIAction(title: "Stop Waiting", image: UIImage(systemName: "xmark.circle")) { _ in self.app.stopWaiting(id) })
                 }
-                return UIMenu(children: [
+                return UIMenu(children: wakeNow + [
                     UIAction(title: vm.pinned ? "Unpin" : "Pin", image: UIImage(systemName: vm.pinned ? "pin.slash" : "pin")) { _ in self.app.setPinned(id, !vm.pinned) },
                     UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { _ in self.rename(id) },
                     UIMenu(options: .displayInline, children: activity),
@@ -382,7 +478,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
                     self.deleteAction(id),
                 ])
             }
-            return UIMenu(children: [
+            return UIMenu(children: wakeNow + [
                 UIAction(title: vm.pinned ? "Unpin" : "Pin", image: UIImage(systemName: vm.pinned ? "pin.slash" : "pin")) { _ in self.app.setPinned(id, !vm.pinned) },
                 self.moveMenu(id),
                 UIAction(title: "Rename…", image: UIImage(systemName: "pencil")) { _ in self.rename(id) },
@@ -493,7 +589,7 @@ enum SessionDropTarget: Equatable {
 
 extension SessionListController: UICollectionViewDragDelegate, UICollectionViewDropDelegate {
     func collectionView(_ collectionView: UICollectionView, itemsForBeginning session: UIDragSession, at indexPath: IndexPath) -> [UIDragItem] {
-        guard let id = sessionId(indexPath), dropTarget(listSection(of: indexPath)) != nil else { return [] }
+        guard let id = sessionId(indexPath), (sessions[id]?.depth ?? 0) == 0, dropTarget(listSection(of: indexPath)) != nil else { return [] }
         let item = UIDragItem(itemProvider: NSItemProvider())
         item.localObject = id
         return [item]
@@ -506,6 +602,7 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
     func collectionView(_ collectionView: UICollectionView, dropSessionDidUpdate session: UIDropSession, withDestinationIndexPath destinationIndexPath: IndexPath?) -> UICollectionViewDropProposal {
         guard let id = session.localDragSession?.items.first?.localObject as? String,
               let path = destinationIndexPath,
+              !isSideChat(at: path),
               let slot = dropSlot(for: id, at: path)
         else { return UICollectionViewDropProposal(operation: .cancel) }
         // Recent sorts by activity: a drag within it has nothing to place.
@@ -519,6 +616,7 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
         guard let item = coordinator.items.first,
               let id = item.dragItem.localObject as? String,
               let path = coordinator.destinationIndexPath,
+              !isSideChat(at: path),
               let slot = dropSlot(for: id, at: path)
         else { return }
         let source = currentTarget(of: id)
@@ -580,13 +678,31 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
         if case .header = items.first { headed = 1 } else { headed = 0 }
         if path.item < headed { return nil }
         let index = min(path.item, items.count)
-        func session(_ item: Item?) -> String? {
-            if case let .session(id) = item { return id }
-            return nil
-        }
-        let after = index > 0 ? session(items[index - 1]) : nil
-        let before = index < items.count ? session(items[index]) : nil
+        let after = index > 0 ? topLevelSession(in: items, from: index - 1, step: -1) : nil
+        let before = index < items.count ? topLevelSession(in: items, from: index, step: 1) : nil
         return (target, items, index, after, before)
+    }
+
+    /// A drop whose destination row is a side chat would record that id in
+    /// pin or section order. Those lists only accept top-level sessions.
+    private func isSideChat(at path: IndexPath) -> Bool {
+        guard let id = sessionId(path) else { return false }
+        return (sessions[id]?.depth ?? 0) > 0
+    }
+
+    /// The nearest depth-0 session, walking past side chats. Headers stop the walk.
+    fileprivate func topLevelSession(in items: [Item], from index: Int, step: Int) -> String? {
+        var i = index
+        while items.indices.contains(i) {
+            switch items[i] {
+            case let .session(sid):
+                if (sessions[sid]?.depth ?? 0) == 0 { return sid }
+                i += step
+            default:
+                return nil
+            }
+        }
+        return nil
     }
 }
 
@@ -608,10 +724,14 @@ class SessionsViewController: SessionListController {
         let backdrop = UIView()
         backdrop.addSubview(wallpaper)
         collectionView.backgroundView = backdrop
-        title = "Sessions"
-        navigationItem.largeTitleDisplayMode = .always
-        navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: optionsMenu())
-        navigationItem.rightBarButtonItem?.accessibilityIdentifier = "sessions-options"
+        title = "Zeron"
+        // A large title on the same row as the trailing icons.
+        navigationItem.largeTitleDisplayMode = .inline
+        let filter = UIBarButtonItem(image: UIImage(systemName: "line.3.horizontal.decrease"), menu: optionsMenu())
+        filter.accessibilityIdentifier = "sessions-options"
+        filter.accessibilityLabel = "Filter and organize"
+        // Rightmost first: the devices sheet sits left of the filter.
+        navigationItem.rightBarButtonItems = [filter, DevicesSheet.barItem(app: app, from: self)]
     }
 
     /// iPhone: search lives in the bottom bar (the system's toolbar-integrated
@@ -645,15 +765,15 @@ class SessionsViewController: SessionListController {
         for f in app.frontPage.folders {
             out.append((f.id, f.name, [], app.sessions(inFolder: f.id)))
         }
-        if app.groupByProject {
-            for g in app.frontPage.projectGroups {
-                out.append((g.id, g.name, [], g.sessions))
-            }
-            return out
-        }
-        out.append(("recent", out.isEmpty ? nil : "Recent", [], app.frontPage.sessions))
+        out += ZeronHooks.homeSections(app)
+        out += SessionListLook.sections(app, headerless: out.isEmpty && app.agents.isEmpty, collapsed: &collapsed)
         return out
     }
+
+    override func buildAgents() -> (id: String, header: String, rows: [AgentRowVM])? {
+        query.trimmingCharacters(in: .whitespaces).isEmpty ? AgentsHome.section(app) : nil
+    }
+
 
     /// Activity: Pinned above, then one list (every other chat, sections
     /// and all, the one back last first), then its shelves at the foot,
@@ -720,6 +840,12 @@ class SessionsViewController: SessionListController {
 
     override func headerMenu(_ id: String) -> UIMenu? {
         if id == "recent" || id.hasPrefix(ActivityList.Section.list) { return nil }
+        if id == AgentsHome.sectionId {
+            return UIMenu(children: [UIAction(title: "New Agent…", image: UIImage(systemName: "plus")) { [weak self] _ in
+                guard let self else { return }
+                NewAgentViewController.present(from: self, app: self.app)
+            }])
+        }
         guard let folder = app.frontPage.folders.first(where: { $0.id == id }) else { return nil }
         let open = UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right")) { [weak self] _ in self?.openFolder(id) }
         if id == "pinned" {
@@ -787,6 +913,10 @@ class SessionsViewController: SessionListController {
                     UIAction(title: "New Section…", image: UIImage(systemName: "folder.badge.plus"), attributes: off) { [weak self] _ in
                         self?.promptForSection { name in self?.app.createSection(name) }
                     },
+                    UIAction(title: "New Agent…", image: UIImage(systemName: "rectangle.3.group")) { [weak self] _ in
+                        guard let self else { return }
+                        NewAgentViewController.present(from: self, app: self.app)
+                    },
                     UIAction(title: "Collapse All", image: UIImage(systemName: "rectangle.compress.vertical")) { [weak self] _ in
                         guard let self else { return }
                         if self.app.activityOn {
@@ -836,7 +966,10 @@ final class FolderViewController: SessionListController {
             navigationItem.rightBarButtonItem = editButtonItem
             reorderable = true
             reload(animated: false)
-            dataSource.reorderingHandlers.canReorderItem = { _ in true }
+            dataSource.reorderingHandlers.canReorderItem = { [weak self] item in
+                guard let self, case let .session(id) = item else { return false }
+                return (self.sessions[id]?.depth ?? 0) == 0
+            }
             dataSource.reorderingHandlers.didReorder = { [weak self] tx in self?.pinsReordered(tx) }
         } else if folder.id != "archived" {
             navigationItem.rightBarButtonItem = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: UIMenu(children: [
@@ -856,14 +989,12 @@ final class FolderViewController: SessionListController {
     }
 
     private func pinsReordered(_ tx: NSDiffableDataSourceTransaction<String, Item>) {
-        let ids = tx.finalSnapshot.itemIdentifiers.compactMap { item -> String? in
-            if case let .session(id) = item { return id }
-            return nil
-        }
+        let items = tx.finalSnapshot.itemIdentifiers
         for change in tx.difference.insertions {
             guard case let .insert(offset, item, _) = change, case let .session(id) = item else { continue }
-            let after = offset > 0 ? ids[offset - 1] : nil
-            let before = offset + 1 < ids.count ? ids[offset + 1] : nil
+            guard (sessions[id]?.depth ?? 0) == 0 else { continue }
+            let after = offset > 0 ? topLevelSession(in: items, from: offset - 1, step: -1) : nil
+            let before = offset + 1 < items.count ? topLevelSession(in: items, from: offset + 1, step: 1) : nil
             app.movePin(id, after: after, before: before)
         }
     }

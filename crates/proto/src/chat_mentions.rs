@@ -15,7 +15,12 @@ pub struct ChatMentionLink {
 }
 
 /// Chat ids are opaque but plain: never a path, query or markup.
-fn valid_chat_id(id: &str) -> bool {
+///
+/// This is the edge's room-id shape (`ID_RE` in `edge/src/index.ts`,
+/// `^[A-Za-z0-9_-]{1,128}$`): anything else can never be dialled as
+/// `/chat2/{id}/ws`. `zeron_sync::is_chat_doc_id` builds on it to decide
+/// what the engine may open as a chat.
+pub fn is_plain_chat_id(id: &str) -> bool {
     !id.is_empty()
         && id.len() <= 128
         && id
@@ -35,7 +40,7 @@ fn clean_title(title: &str) -> String {
 
 /// `[title](zeron-chat:<id>)`, or `None` for an id that isn't a plain chat id.
 pub fn chat_mention_link(chat_id: &str, title: &str) -> Option<String> {
-    valid_chat_id(chat_id).then(|| {
+    is_plain_chat_id(chat_id).then(|| {
         format!(
             "[{}]({CHAT_MENTION_SCHEME}{chat_id})",
             escape_mention_label(&clean_title(title))
@@ -64,7 +69,7 @@ pub fn chat_mention_links(text: &str) -> Vec<ChatMentionLink> {
         match event {
             pulldown_cmark::Event::Start(pulldown_cmark::Tag::Link { dest_url, .. }) => {
                 if let Some(id) = dest_url.strip_prefix(CHAT_MENTION_SCHEME)
-                    && valid_chat_id(id)
+                    && is_plain_chat_id(id)
                 {
                     open = Some((range, id.to_owned()));
                     title.clear();

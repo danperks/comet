@@ -9,7 +9,8 @@
 # one-user-many-devices model; chat/device rooms are claim-on-first-join per user.
 #
 # Usage: scripts/e2e-smoke.sh
-# Env:   ZERON_E2E_EDGE_PORT (default 27640), ZERON_E2E_KEEP_LOGS=1 to keep logs.
+# Env:   ZERON_E2E_EDGE_PORT (default 27640), ZERON_E2E_KEEP_LOGS=1 to keep
+#        logs, CARGO_TARGET_DIR (default ./target).
 #        ZERON_E2E_RELAY_A=1 / ZERON_E2E_RELAY_B=1 turn the relay layer on in that
 #        engine (docs/design/relay-layer.md), and on the edge if this script starts it.
 #        With both on, the driver also proves generation 3. ZERON_E2E_OLD_RETURNS=1
@@ -22,6 +23,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 EDGE_PORT="${ZERON_E2E_EDGE_PORT:-27640}"
 EDGE_URL="http://localhost:${EDGE_PORT}"
 TOKEN="${ZERON_E2E_USER:-alice}@org1"
@@ -84,6 +86,10 @@ wait_for() { # wait_for <description> <timeout_s> <command...>
 if curl -sf -m 3 "$EDGE_URL/health" | grep -q '"auth":"dev"'; then
   echo "edge: reusing healthy dev-mode worker on :$EDGE_PORT"
 else
+  if [[ ! -d "$ROOT/edge/node_modules" ]]; then
+    echo "edge: installing npm dependencies (fresh checkout)"
+    (cd "$ROOT/edge" && npm ci --no-audit --no-fund >"$LOG_DIR/npm.log" 2>&1)
+  fi
   echo "edge: starting wrangler dev on :$EDGE_PORT"
   # Monitor mode gives the background job its own process group on both macOS
   # and Linux, without depending on the Linux-only `setsid` utility.
@@ -106,8 +112,8 @@ echo "build: zeron + e2e_driver"
 # bin — the smoke then dies on "No such file or directory".
 (cd "$ROOT" && cargo build -q -p zeron)
 (cd "$ROOT" && cargo build -q -p zeron-rpc --example e2e_driver)
-ZERON="$ROOT/target/debug/zeron"
-DRIVER="$ROOT/target/debug/examples/e2e_driver"
+ZERON="$TARGET_DIR/debug/zeron"
+DRIVER="$TARGET_DIR/debug/examples/e2e_driver"
 
 # ── 3. Two headless engines, one user, two devices ─────────────────────────────
 rm -rf "$A_DIR" "$B_DIR"
@@ -161,6 +167,14 @@ RESTART
 fi
 
 # ── 4. Drive the cross-device flow through both IPCs ───────────────────────────
-"$DRIVER" "$A_PORT" "$B_PORT" "$A_DIR" "$B_DIR"
-STATUS=$?
+STATUS=0
+"$DRIVER" "$A_PORT" "$B_PORT" "$A_DIR" "$B_DIR" || STATUS=$?
+# The registry shares the docs store with chats; it must never be opened as a
+# chat (the workspace host owns it).
+NOT_A_CHAT='/chat2/registry1/'
+if [[ "$STATUS" -eq 0 && -n "$EDGE_PID" ]] && grep -q "$NOT_A_CHAT" "$LOG_DIR/edge.log"; then
+  echo "FAIL: an engine dialed a chat2 room for a non-chat doc:" >&2
+  grep "$NOT_A_CHAT" "$LOG_DIR/edge.log" | head -3 >&2
+  STATUS=1
+fi
 exit "$STATUS"

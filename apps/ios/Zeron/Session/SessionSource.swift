@@ -7,8 +7,6 @@ struct SessionChrome: Equatable {
         case none
         case working(since: Date?, word: String)
         case sending
-        case offline
-        case reconnecting(in: Int)
         case notDelivered
         case failed(String)
         case editing
@@ -86,6 +84,9 @@ protocol SessionSource: AnyObject {
     func detach()
     /// The session's screen is showing again (another copy may have detached).
     func reattach()
+    /// Where this visit's unread messages start (measured against the seen
+    /// marker as it stood when `attach` ran), or nil when nothing is unread.
+    func firstUnread() -> FirstUnread?
     /// False when the message wasn't taken (it stays in the composer).
     @discardableResult
     func send(text: String, images: [StagedImage], mode: DeliveryMode) -> Bool
@@ -265,6 +266,7 @@ final class FixtureSessionSource: SessionSource {
 extension SessionSource {
     /// Nothing was ever sent or queued here.
     var isUnused: Bool { false }
+    func firstUnread() -> FirstUnread? { nil }
     func modelPicker() -> UIViewController? { nil }
     func signInTarget() -> AgentAccountsViewController.Target? { nil }
 }

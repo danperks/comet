@@ -239,26 +239,21 @@ impl VoiceManager {
                     result: result.clone(),
                 });
                 r.attempted.store(true, Ordering::Release);
-                let bridge = s.provider.clone().ok_or(VoiceRejection::Protocol)?;
+                let driver = s.driver.clone().ok_or(VoiceRejection::Protocol)?;
                 let voice = s.snapshot.voice.clone();
                 let cancel = s.cancel.clone();
                 let manager = self.clone();
                 let p = p.clone();
                 tokio::spawn(async move {
                     let operation = async {
-                        let (reply, answer) = tokio::sync::oneshot::channel();
-                        bridge
-                            .commands
-                            .send(VoiceCommand::External {
+                        let answer = driver
+                            .answer_webrtc(
                                 voice,
-                                session_id: p.lease.voice.session_id.clone(),
-                                generation: p.lease.voice.generation,
-                                offer: p.offer,
-                                reply,
-                            })
-                            .await
-                            .map_err(|_| VoiceRejection::Protocol)?;
-                        let answer = answer.await.map_err(|_| VoiceRejection::Protocol)??;
+                                p.lease.voice.session_id.clone(),
+                                p.lease.voice.generation,
+                                p.offer,
+                            )
+                            .await?;
                         manager.validate_remote(&p.lease)?;
                         {
                             let mut state = manager.inner.slot.lock().unwrap();
@@ -301,9 +296,7 @@ impl VoiceManager {
         chat: String,
         voice: Option<String>,
         voices: Vec<String>,
-        bridge: RealtimeHandle,
-        mut events: tokio::sync::broadcast::Receiver<VoiceEvent>,
-        active: Arc<crate::sessions::VoiceActivity>,
+        attached: super::providers::Attached,
         doc: Arc<crate::doc_host::ChatDocHandle>,
         sessions: crate::sessions::SessionsEngine,
         workspace: crate::workspace_host::WorkspaceHost,
@@ -311,6 +304,11 @@ impl VoiceManager {
         epoch: u64,
         attempt: CancellationToken,
     ) -> Result<wire::Prepared, VoiceRejection> {
+        let super::providers::Attached {
+            driver,
+            mut events,
+            activity,
+        } = attached;
         let lifecycle = self.inner.native_lifecycle.clone().lock_owned().await;
         if attempt.is_cancelled() {
             return Err(VoiceRejection::InvalidLease);
@@ -332,7 +330,7 @@ impl VoiceManager {
                 confirmed: false,
                 attempted: attempted.clone(),
             });
-            s.provider = Some(bridge.clone());
+            s.driver = Some(driver.clone());
             s.snapshot.voice = voice;
             s.snapshot.voices = voices.clone();
             s.cancel.clone()
@@ -348,7 +346,7 @@ impl VoiceManager {
             lease_seconds: wire::LEASE_SECS,
         };
         let manager = self.clone();
-        let call = active.call();
+        let call = activity.call();
         tokio::spawn(async move {
             let _call = call;
             let _lifecycle = lifecycle;
@@ -358,7 +356,7 @@ impl VoiceManager {
                 _=cancel.cancelled()=>return Ok(()),
                 _=attempt.cancelled()=>return Err(VoiceRejection::InvalidLease),
                 _=ticker.tick()=>{
-                    if bridge.invalidated(){return Err(VoiceRejection::InvalidLease);}
+                    if driver.invalidated(){return Err(VoiceRejection::InvalidLease);}
                     if workspace.chat(&chat).ok().flatten().is_none_or(|c|c.device_id!=expected.device_id || c.config!=expected.config || c.cwd!=expected.cwd){return Err(VoiceRejection::InvalidLease);}
                     let state=manager.inner.slot.lock().unwrap();
                     let s=state.as_ref().filter(|s|Self::matches(s,&lease)).ok_or(VoiceRejection::InvalidLease)?;
@@ -375,7 +373,7 @@ impl VoiceManager {
                     match &event {
                         VoiceEvent::Final{transcript}=>{
                             if transcript.session_id!=lease.session_id{continue;}
-                            if doc.commit_voice(transcript).map_err(|_|VoiceRejection::Protocol)?.is_some(){workspace.note_message(&chat,&transcript.text);}
+                            if doc.commit_voice(transcript).map_err(|_|VoiceRejection::Protocol)?.is_some(){workspace.note_message(&chat,&transcript.text,zeron_proto::MessageAuthor::User);}
                         },
                         VoiceEvent::Partial{generation,..} | VoiceEvent::InvalidatePlayout{generation,..} if *generation!=lease.generation=>continue,
                         VoiceEvent::Closed{generation,reason}=>{if *generation!=lease.generation{continue;}return reason.map_or(Ok(()),Err);},
@@ -385,8 +383,8 @@ impl VoiceManager {
                     manager.publish(&lease,event)?;
                 }
             }}}.await;
-            bridge.abort_voice(lease.generation);
-            let _ = bridge.stop().await;
+            driver.abort(lease.generation);
+            let _ = driver.stop().await;
             let _ = manager.finish(&lease, result.err());
             // A terminal attempt cannot replay a successful but dead lease.
             attempt.cancel();
@@ -404,14 +402,15 @@ impl VoiceManager {
 mod tests {
     use super::*;
     fn request() -> wire::Prepare {
-        wire::Prepare {
-            attempt_key: wire::AttemptKey::new(),
-            config: serde_json::from_value(
+        wire::Prepare::new(
+            wire::AttemptKey::new(),
+            VoiceProviderId::Codex,
+            serde_json::from_value(
                 serde_json::json!({"harness":"codex","sandbox":"danger-full-access"}),
             )
             .unwrap(),
-            voice: None,
-        }
+            None,
+        )
     }
     #[tokio::test]
     async fn cancel_before_prepare_and_duplicate_payloads_are_terminal() {

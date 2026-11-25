@@ -47,9 +47,15 @@ pub(crate) fn shown(app: &mut TestApp) -> Vec<(String, f32)> {
 
 /// How far what shows moved between two looks (the median of the texts seen
 /// in both), and how many were seen in both.
+/// (Forge, transcript-density: a text whose words show more than once in a
+/// look names no one place, so it isn't measured. At Full the last group
+/// stands open, a row a call, each "Ran": taken by its words, each would
+/// measure to the topmost one.)
 pub(crate) fn moved(before: &[(String, f32)], after: &[(String, f32)]) -> (Option<f32>, usize) {
+    let once = |look: &[(String, f32)], words: &str| look.iter().filter(|(w, _)| w == words).count() == 1;
     let mut deltas: Vec<f32> = before
         .iter()
+        .filter(|(words, _)| once(before, words) && once(after, words))
         .filter_map(|(words, y)| after.iter().find(|(w, _)| w == words).map(|(_, y2)| y2 - y))
         .collect();
     deltas.sort_by(f32::total_cmp);

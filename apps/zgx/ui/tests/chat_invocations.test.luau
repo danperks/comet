@@ -45,6 +45,44 @@ test("`/` lists the agent's commands, read as it opens, narrowing as the name is
 	expect(reads(app)).to_be(1)
 end)
 
+test("typing words reads the agent's list once for each place, so the first `/` opens on it at once", function()
+	local app = chat()
+	local function count(place: string): number
+		local _, n = string.gsub(app:state("calls") or "", `invocations:claude%-code:{place}`, "")
+		return n
+	end
+	-- Blanks, and a file mention, ask nothing.
+	app:type("role:textbox", "   ")
+	settle(app)
+	expect(reads(app)).to_be(0)
+	app:fill("role:textbox", "@READ")
+	settle(app)
+	expect(reads(app)).to_be(0)
+	app:fill("role:textbox", "When is the")
+	settle(app)
+	expect(count("s2")).to_be(1)
+	app:type("role:textbox", " menu")
+	settle(app)
+	expect(count("s2")).to_be(1)
+	-- Read already: the list is there as `/` opens (asked again behind it).
+	app:fill("role:textbox", "")
+	app:type("role:textbox", "/")
+	app:frames(1)
+	expect(app:has('role:option "/review"')).to_be(true)
+	-- Another place is read once in its turn.
+	app:key("Escape")
+	app:fill("role:textbox", "")
+	app:command("go_home")
+	settle(app)
+	local before = reads(app)
+	app:type("role:textbox", "Another")
+	settle(app)
+	expect(reads(app)).to_be(before + 1)
+	app:type("role:textbox", " thing")
+	settle(app)
+	expect(reads(app)).to_be(before + 1)
+end)
+
 test("`$` lists the skills; with the agent's `$` off it's plain text, and with `/` not separate, `/` lists them too", function()
 	local app = chat()
 	app:type("role:textbox", "$")
@@ -235,6 +273,52 @@ test("one of Zeron's own picked runs at once, its token gone and the rest kept; 
 	expect(n).to_be(2)
 	expect(app:state("calls")).never.to_contain("send:")
 	expect(app:text("role:textbox")).to_be("")
+end)
+
+-- (On screen: in the tree and not hidden.)
+local function showing(app: any, sel: string): boolean
+	if not app:has(sel) then
+		return false
+	end
+	local first = string.match(app:tree(sel), "[^\n]+") or ""
+	return string.find(first, " hidden", 1, true) == nil
+end
+
+test("`/space` on a new chat opens Work in on its projects, its token gone; not offered once the chat has started", function()
+	local app = chat()
+	app:type("role:textbox", "/spa")
+	settle(app)
+	expect(app:has('role:option "/space"')).to_be(false)
+	app:key("Escape")
+	app:fill("role:textbox", "")
+	app:command("go_home")
+	settle(app)
+	app:type("role:textbox", "/spa")
+	settle(app)
+	expect(app:has('role:option "/space"')).to_be(true)
+	expect(app:has('~"Zeron: start this conversation in another project"')).to_be(true)
+	app:key("Enter")
+	settle(app)
+	expect(app:text('role:textbox "Message"')).to_be("")
+	expect(showing(app, 'role:menuitem "Project"')).to_be(true)
+	expect(showing(app, 'role:option ~"Atlas"')).to_be(true)
+	expect(app:error()).to_be_nil()
+	expect(app:state("calls")).never.to_contain("send:")
+end)
+
+test("a new chat's draft of only `/space` opens Work in as it's sent", function()
+	local app = mount("chat_fixture.luau")
+	app:resize(900, 700)
+	app:command("go_home")
+	settle(app)
+	app:fill("role:textbox", "/space")
+	settle(app)
+	app:key("Escape")
+	app:key("Enter")
+	settle(app)
+	expect(app:text('role:textbox "Message"')).to_be("")
+	expect(showing(app, 'role:menuitem "Project"')).to_be(true)
+	expect(app:state("calls")).never.to_contain("send:")
 end)
 
 -- (`/rename` opens the sidebar's rename, which reads the host's places:

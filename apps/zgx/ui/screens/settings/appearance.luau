@@ -17,6 +17,8 @@ local motion = require("@ds/motion")
 local prefers = require("@ds/prefers")
 local themes = require("@app/screens/themes/state")
 local route = require("@app/screens/shell/route")
+-- Forge: the transcript's level of tool calls and thinking (transcript-density).
+local Density = require("@app/screens/settings/forge_density")
 
 local M = {}
 
@@ -39,6 +41,7 @@ search.index(M.ID, ui.t("settings.appearance.title"), ui.t("settings.appearance.
 	{ key = "render_math", title = ui.t("settings.appearance.render_math.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.render_math.terms") },
 	{ key = "math_font", title = ui.t("settings.appearance.math_font.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.math_font.terms") },
 	{ key = "math_size", title = ui.t("settings.appearance.math_size.label"), section = ui.t("settings.appearance.fonts"), terms = ui.t("settings.appearance.math_size.terms") },
+	{ key = "transcript_density", title = ui.t("settings.appearance.density.label"), section = ui.t("settings.appearance.transcript"), terms = ui.t("settings.appearance.density.terms") },
 	{ key = "wallpaper", title = ui.t("settings.appearance.wallpaper.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.wallpaper.terms") },
 	{ key = "wallpaper_image", title = ui.t("settings.appearance.wallpaper.image.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.wallpaper.image.terms") },
 	{ key = "effect", title = ui.t("settings.appearance.effect.label"), section = ui.t("settings.appearance.new_chat"), terms = ui.t("settings.appearance.effect.terms") },
@@ -505,6 +508,14 @@ function M.view(): Node
 						end)(),
 					},
 				}),
+			},
+		},
+		-- Forge: how much of a turn's tool calls and thinking a transcript
+		-- shows, on every device of yours (screens/settings/forge_density).
+		ds.Settings.Section {
+			title = ui.t("settings.appearance.transcript"),
+			ds.Settings.Group {
+				row("transcript_density", Density.row()),
 			},
 		},
 		-- What a new chat opens on: nothing, your picture (the shipping

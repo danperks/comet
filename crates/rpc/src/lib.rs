@@ -18,6 +18,7 @@ use async_trait::async_trait;
 use futures::stream::BoxStream;
 use serde::{Deserialize, Serialize};
 
+mod agent_methods;
 mod caller;
 mod client;
 pub mod device_room;
@@ -33,7 +34,10 @@ pub use device_room::{
     NudgeHandler, PeerLiveness, PeerLivenessProbe, StaticToken, TokenError, TokenSource,
     decode_device_frame, device_room_ws_url, encode_device_frame, is_liveness_probe,
 };
-pub use server::{agent_service, serve_connection, serve_ws_listener, serve_ws_listener_scoped};
+pub use server::{
+    LocalHttp, agent_service, serve_connection, serve_ipc_listener, serve_ws_listener,
+    serve_ws_listener_scoped,
+};
 
 /// RPC method names — single source of truth for both ends.
 /// Full surface: docs/research/feature-inventory.md §2.
@@ -238,6 +242,8 @@ pub mod methods {
     pub const LIST_ORGS: &str = "ListOrgs";
     pub const CREATE_ORG: &str = "CreateOrg";
     pub const SELECT_ORG: &str = "SelectOrg";
+    /// Self-hosted edge pairing QR for Settings → Devices (IPC-only).
+    pub const SELFHOST_PAIRING_INFO: &str = "SelfhostPairingInfo";
     /// One-time local→synced profile import: what's importable (unary).
     pub const LOCAL_IMPORT_STATUS: &str = "LocalImportStatus";
     /// One-time local→synced profile import: run it (stream of progress items).
@@ -726,6 +732,7 @@ pub mod methods {
     /// shown as the engine's own are, under the same Settings, at most a few
     /// a minute for each `source`; clicking it opens `session`.
     pub const POST_NOTIFICATION: &str = "PostNotification";
+    pub use crate::agent_methods::*;
 }
 
 /// Methods answered only over this device's own local IPC, never to a peer
@@ -902,7 +909,7 @@ pub fn agent_allowed(method: &str) -> bool {
             | methods::UPDATE_THEME
             | methods::DELETE_THEME
             | methods::USE_THEME
-    )
+    ) || agent_methods::agent_tool_allowed(method)
 }
 
 /// Stable capability error codes transported without provider stderr.
@@ -1309,6 +1316,43 @@ mod tests {
             .await
             .expect("second device's quiet stream cancelled")
             .expect("second drop signal");
+    }
+
+    #[tokio::test]
+    async fn dropping_idle_legacy_receiver_cancels_server_stream() {
+        let (dropped_tx, dropped_rx) = tokio::sync::oneshot::channel();
+        let service = Arc::new(CancelAwareService {
+            dropped: Mutex::new(Some(dropped_tx)),
+        });
+        let client = memory_client(service.clone());
+        let items = client
+            .subscribe("Silent", serde_json::Value::Null)
+            .await
+            .unwrap();
+        while service.dropped.lock().unwrap().is_some() {
+            tokio::task::yield_now().await;
+        }
+        // The stream never yields, so only an eager cancel can release it.
+        drop(items);
+        tokio::time::timeout(std::time::Duration::from_secs(1), dropped_rx)
+            .await
+            .expect("server stream cancelled")
+            .expect("drop signal");
+    }
+
+    #[tokio::test]
+    async fn legacy_receiver_closes_when_its_client_is_dropped() {
+        let client = memory_client(Arc::new(TestService));
+        let mut items = client
+            .subscribe("Never", serde_json::Value::Null)
+            .await
+            .unwrap();
+        drop(client);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(1), items.recv()).await;
+        assert_eq!(
+            end.expect("receiver left open after its client dropped"),
+            None
+        );
     }
 
     #[tokio::test]

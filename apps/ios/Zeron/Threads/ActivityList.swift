@@ -172,7 +172,12 @@ enum ActivityList {
 
     /// Whether auto-archive may take a chat idle long enough: never one
     /// that's pinned, open now, asleep, woken, under way or needing you.
-    static func archivesWhenIdle(_ vm: SessionRowVM, open: Bool) -> Bool {
+    /// `agentAsleep` is a pending agent sleep (`SleepDirectory`), which
+    /// archiving would cancel. `hostSleepsKnown` is false until that chat's
+    /// host has listed its sleeps: an offline host looks idle, and its
+    /// last tool call is not on the row, so an unknown list is left alone.
+    static func archivesWhenIdle(_ vm: SessionRowVM, open: Bool, agentAsleep: Bool = false, hostSleepsKnown: Bool = true) -> Bool {
+        if agentAsleep || !hostSleepsKnown { return false }
         if vm.pinned || open || vm.sleepUntil != nil || vm.wokeAt != nil || vm.sendFailed { return false }
         switch vm.status {
         case .working, .awaiting, .errored, .woke: return false

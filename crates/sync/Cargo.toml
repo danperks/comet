@@ -7,6 +7,7 @@ publish.workspace = true
 
 [dependencies]
 zeron-doc.workspace = true
+zeron-proto.workspace = true
 loro.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
@@ -31,9 +32,18 @@ block2 = "0.6"
 # infrastructure for this crate's tests and zeron-engine's integration tests.
 mock-server = []
 
+# These drive the in-process mock registry; `cargo test -p zeron-sync` alone
+# (no engine dev-deps to unify the feature) must still compile.
+[[test]]
+name = "registry_client"
+required-features = ["mock-server"]
+
+[[test]]
+name = "transport_reliability"
+required-features = ["mock-server"]
+
 [dev-dependencies]
 chrono.workspace = true
-zeron-proto.workspace = true
 tempfile.workspace = true
 base64 = "0.22"
 # `start_paused` virtual-clock tests (the 2026-07-30 sync-stall regressions).

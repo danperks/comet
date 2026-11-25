@@ -20,6 +20,7 @@ pub mod capability {
     pub const PROJECTLESS_SCRATCH_V1: &str = zeron_proto::capabilities::PROJECTLESS_SCRATCH_V1;
     /// The host can move a chat to another provider between turns.
     pub const PROVIDER_SWITCH_V1: &str = zeron_proto::capabilities::PROVIDER_SWITCH_V1;
+    pub const NEXT_TURN_CONFIG_V1: &str = zeron_proto::capabilities::NEXT_TURN_CONFIG_V1;
 
     /// The host fetches attachment bytes from the edge's store.
     pub const ATTACHMENT_STORE_V1: &str = zeron_proto::capabilities::ATTACHMENT_STORE_V1;

@@ -52,6 +52,8 @@ local icon_button = require("@self/icon_button")
 local motion = require("@self/motion")
 local ContextMenu = require("@self/context_menu")
 local locale = require("@self/locale")
+local ForgeBuckets = require("@self/forge_buckets")
+local ForgeView = require("@self/forge_view")
 
 local M = {}
 
@@ -193,11 +195,45 @@ function M.when(s: Session): string
 	return t or ""
 end
 
+-- Forge (sidebar-status-dot): a state as a small mark: the working ring
+-- while it's under way, else a dot in its hue; its long name a tooltip.
+function M.forge_mark(kind: status.Kind): Node
+	local k = status.KINDS[kind]
+	if not k.pulse then
+		return ui.div { class = "forge-status-dot", shrink = 0, status.StatusDot { kind = kind, size = 6 } }
+	end
+	return ui.div {
+		class = "forge-status-dot",
+		shrink = 0,
+		tooltip = k.long,
+		label = k.long,
+		status.Spinner { size = 10, ink = `$zeron.status.{kind}` },
+	}
+end
+
 -- Its corner at rest: its state's glyph, else how long ago it moved.
 function M.standing(cur: () -> Session): Node
 	return ui.presence(function(): string
-		return cur().status or "time"
+		-- (Forge: as the view's own options have it, ds/forge_view.)
+		return ForgeView.corner(cur().status) or cur().status or "time"
 	end, function(kind: string): Node
+		if kind == "forge:none" then
+			return ui.div {}
+		end
+		local marked, timed = ForgeView.marked(kind)
+		if marked then
+			return ui.row {
+				h = 16,
+				gap = "$space.1",
+				items = "center",
+				M.forge_mark(marked :: status.Kind),
+				if timed
+					then M.hint(function(): string
+						return M.when(cur())
+					end)
+					else nil,
+			}
+		end
 		if kind == "time" then
 			return M.hint(function(): string
 				return M.when(cur())
@@ -430,6 +466,10 @@ function M.levels(v: any): { string }
 	local seen: { [string]: boolean } = {}
 	local list: { any } = if type(v) == "table" then v elseif type(v) == "string" then string.split(v, ">") else {}
 	for _, l in list do
+		-- (Forge: a bucketed view, ds/forge_buckets, is its one level alone.)
+		if ForgeBuckets.is(l) then
+			return { l }
+		end
 		if type(l) == "string" and M.LEVELS[l] and not seen[l] then
 			seen[l] = true
 			table.insert(out, l)
@@ -452,6 +492,14 @@ end
 function M.where(project: string?, device: string?, by: any): string?
 	local p = if M.groups_by(by, "project") then nil else project
 	local d = if M.groups_by(by, "device") then nil else device
+	-- (Forge, sidebar-location: either half alone, as the view's Workspace
+	-- and Machine say.)
+	if not ForgeView.workspace() then
+		p = nil
+	end
+	if not ForgeView.machine() then
+		d = nil
+	end
 	if p and d then
 		return `{p} · {d}`
 	end
@@ -475,12 +523,16 @@ end
 -- leading while `branch` shows); there while `shown` (regular, with
 -- something to say), faded in and out (`wrap`: the caller's fade, the
 -- sidebar's with its rail). It sits `PULL` up under the title.
+-- (Forge, sidebar-project-icon: `lead`, its project's icon, stands just
+-- before the words while `lead_shown`.)
 M.PULL = -8
 function M.second_line(
 	text: () -> string,
 	branch: () -> boolean,
 	shown: () -> boolean,
-	wrap: ((ContainerProps, () -> boolean) -> ContainerProps)?
+	wrap: ((ContainerProps, () -> boolean) -> ContainerProps)?,
+	lead: Node?,
+	lead_shown: (() -> boolean)?
 ): Node
 	local props: ContainerProps = {
 		w_full = true,
@@ -489,6 +541,11 @@ function M.second_line(
 		gap = "$space.1",
 		items = "center",
 		ui.show(branch, ui.div { color = "$text.tertiary", Icon { name = "git-branch", size = 11 } }),
+		if lead
+			then ui.show(lead_shown or function(): boolean
+				return true
+			end, ui.div { class = "forge-icon-by-name", shrink = 0, lead })
+			else nil,
 		FadeText {
 			text,
 			grow = 1,
@@ -791,6 +848,10 @@ export type RowProps = {
 	branch: (() -> boolean)?,
 	title_lead: Node?,
 	title_lead_shown: (() -> boolean)?,
+	-- (Forge, sidebar-project-icon: its project's icon by the name on its
+	-- second line while `detail_lead_shown`.)
+	detail_lead: Node?,
+	detail_lead_shown: (() -> boolean)?,
 	-- What leads it instead of its harness's mark (a port's glyph).
 	lead: Node?,
 	-- What the pointer finds in its corner (archive), as the sidebar's rows.
@@ -890,7 +951,7 @@ function M.Row(props: RowProps): Node
 				mt = ui.raw(M.PULL, "up a row's inset, under the title"),
 				M.second_line(detail, props.branch or function(): boolean
 					return false
-				end, second_shown),
+				end, second_shown, nil, props.detail_lead, props.detail_lead_shown),
 			},
 		},
 	}

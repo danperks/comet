@@ -49,9 +49,15 @@
 //! session is signed in while its workspace is still local, it is stopped
 //! and started again ([`needs_restart`]); a synced engine stops by itself on
 //! sign-out and is started again, signed out.
+//!
+//! Forge (device-daemon): where `zeron daemon` is installed for the beta's
+//! data dir, the engine is that job's and this app starts none of its own
+//! there ([`device_daemon`], [`Spawner::device_daemon`]).
 
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
+
+use super::device_daemon;
 
 /// The production engine's data dirs, relative to home: today's and the one
 /// it was renamed from in 0.2.0.
@@ -173,8 +179,9 @@ impl Config {
         client: &str,
         callback_port: u16,
     ) -> Result<Self, Refusal> {
-        let production = crate::auth::production();
-        if (edge, client, callback_port) != (production.edge.as_str(), production.client.as_str(), production.port) {
+        // Production's, or the self-hosted edge the bundle names.
+        let account = crate::auth::self_hosted(&var).unwrap_or_else(crate::auth::production);
+        if (edge, client, callback_port) != (account.edge.as_str(), account.client.as_str(), account.port) {
             return Err(format!("{edge} isn't production's edge and sign-in"));
         }
         let port = zeron_cli::ipc_port_from(var("ZERON_IPC_PORT").as_deref());
@@ -267,11 +274,34 @@ pub struct Spawner {
     last: Option<Instant>,
     said_missing: bool,
     said_held: bool,
+    /// Forge (device-daemon): the hand-off to an installed `zeron daemon`.
+    handoff: device_daemon::Handoff,
+    /// Whether the last look found one installed for the config's data dir.
+    daemon: bool,
 }
 
 impl Spawner {
     pub fn new() -> Self {
-        Self { last: None, said_missing: false, said_held: false }
+        Self::on(device_daemon::os())
+    }
+
+    /// A spawner on `system` (a test's made-up machine).
+    pub(crate) fn on(system: std::sync::Arc<dyn device_daemon::System>) -> Self {
+        Self { last: None, said_missing: false, said_held: false, handoff: device_daemon::Handoff::new(system), daemon: false }
+    }
+
+    /// Forge (device-daemon): the hand-off to the device's own engine, where
+    /// `zeron daemon` is installed for `config`'s data dir. Only Zeron.app's
+    /// build asks (a development build's staging engine is never a
+    /// daemon's, and never reads this machine's unit).
+    pub fn device_daemon(&mut self, config: &Config) -> Option<device_daemon::Handoff> {
+        self.daemon = config.managed && self.handoff.installed(&config.data_dir);
+        self.daemon.then(|| self.handoff.clone())
+    }
+
+    /// Whether the last look found the engine to be the device daemon's.
+    pub fn daemon_owned(&self) -> bool {
+        self.daemon
     }
 
     /// Whether the last look found another engine holding the data dir.
@@ -292,6 +322,12 @@ impl Spawner {
     /// out: none is started beside it, and one follows once it has let go.
     pub fn start_if_due(&mut self, config: &Config) -> bool {
         if !config.spawn || self.last.is_some_and(|at| at.elapsed() < SPAWN_SPACING) {
+            return false;
+        }
+        // Forge (device-daemon): that data dir is the device engine's. One
+        // of this app's would take its lock and leave the installed job
+        // exiting behind it.
+        if self.device_daemon(config).is_some() {
             return false;
         }
         let Some(bin) = &config.bin else {
@@ -518,6 +554,12 @@ mod tests {
         assert!(config_of(&[("ZERON_IPC_PORT", "27871")], home, Some(&exe), &prod.edge).is_err());
         assert!(config_of(&[("ZERON_DATA_DIR", "/Users/someone/.zeron-staging")], home, Some(&exe), &prod.edge).is_err());
         assert!(config_of(&[], home, Some(&exe), "https://staging.zeron.sh").is_err());
+        // A self-hosted bundle's own edge and no other, with the edge's sign-in.
+        let own = [("ZERON_EDGE_URL", "https://zeron.example.dev")];
+        let vars = |key: &str| own.iter().find(|(k, _)| *k == key).map(|(_, v)| v.to_string());
+        let hosted = Config::from_vars(vars, home, Some(&exe), "https://zeron.example.dev", "", 27641).unwrap();
+        assert_eq!((hosted.edge.as_str(), hosted.client.as_str()), ("https://zeron.example.dev", ""));
+        assert!(Config::from_vars(vars, home, Some(&exe), &prod.edge, &prod.client, prod.port).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -550,6 +592,51 @@ mod tests {
         assert!(!spawner.start_if_due(&config), "held: nothing started");
         lock.unlock().unwrap();
         assert!(spawner.start_if_due(&config), "let go: started at once");
+    }
+
+    /// Forge (device-daemon): with `zeron daemon` installed for the data
+    /// dir, Zeron.app's build starts no engine of its own there, free as
+    /// the dir is; a development build, or a daemon for another dir, does.
+    #[cfg(unix)]
+    #[test]
+    fn no_engine_of_the_app_s_own_starts_where_the_device_daemon_is_installed() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("engine");
+        std::fs::write(&bin, "#!/bin/sh\nexit 0\n").unwrap();
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let data_dir = dir.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        // (`managed` with a script for an engine: started as a development
+        // engine would be, never through crates/launch.)
+        let config = |managed: bool, data_dir: &Path| Config {
+            port: 1,
+            data_dir: data_dir.to_path_buf(),
+            bin: Some(bin.clone()),
+            home: None,
+            spawn: true,
+            edge: String::new(),
+            client: String::new(),
+            callback_port: 0,
+            managed,
+        };
+        let machine = device_daemon::tests::Fake::installed_for(&data_dir);
+        let mut spawner = Spawner::on(machine.clone());
+        assert!(spawner.device_daemon(&config(true, &data_dir)).is_some());
+        assert!(spawner.daemon_owned());
+        assert!(!spawner.start_if_due(&config(true, &data_dir)), "the daemon's data dir: nothing started");
+        assert!(!spawner.starting());
+        // A development build never asks, whatever is installed.
+        let mut dev = Spawner::on(machine.clone());
+        assert!(dev.device_daemon(&config(false, &data_dir)).is_none());
+        assert!(!dev.daemon_owned());
+        assert!(dev.start_if_due(&config(false, &data_dir)));
+        // The daemon is another data dir's: this one is the app's own.
+        let other = dir.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        assert!(Spawner::on(machine.clone()).device_daemon(&config(true, &other)).is_none());
+        // Nothing was done to the machine by asking.
+        assert_eq!(machine.with(|m| (m.kickstarts, m.signals.len())), (0, 0));
     }
 
     /// A start returns at once (the process is made on a thread of its own),

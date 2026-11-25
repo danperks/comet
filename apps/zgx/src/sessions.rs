@@ -15,9 +15,12 @@
 //!                 updated, created, harness?, agent?, model?,
 //!                 running_subagents, side_chats, working_side_chats } },
 //!     children = { [parent id] = { { id, parent, title, device, status?,
-//!                 updated, created, harness?, agent?, child_kind? } } } (its
+//!                 updated, created, harness?, agent?, child_kind?,
+//!                 forge_running? } } } (its
 //!                 side chats, newest first; `child_kind` "subagent" or
-//!                 "side" for one a Zeron chat started, none for the person's),
+//!                 "side" for one a Zeron chat started, none for the person's;
+//!                 Forge: `forge_running` on one at work, `{ started?,
+//!                 activity, tag?, title }`, src/forge_running_children.rs),
 //!     places = { pinned = { id }, sections = { { id, name, sessions = { id },
 //!                collapsed } } },
 //!     archived = { chat, … } (as `chats`, the most recently moved first),
@@ -196,6 +199,9 @@ struct RowWith {
     /// The last turn its agent finished, as its session row marks it
     /// (`lastCompletedTurn`): what a "finished" chime rings on moving.
     turn: Option<String>,
+    /// Forge: a side chat at work, as its parent's running card reads it
+    /// (src/forge_running_children.rs).
+    forge_running: Option<crate::forge_running_children::Running>,
 }
 
 /// A session row's finished turn, and whether the row is fresh: written in
@@ -639,6 +645,7 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, 
         known_project: false,
         agent_icon: harness.and_then(crate::agents::registry_icon),
         turn: None,
+        forge_running: (status == Some("working")).then(|| crate::forge_running_children::Running::of(c, session)),
     };
     if rows.get(id).is_some_and(|row| row.with == with) {
         return;
@@ -667,6 +674,8 @@ fn child_row(rows: &mut HashMap<String, Row>, c: &Json, id: &str, parent: &str, 
         // Started by a Zeron chat through Zeron's tools ("subagent" or
         // "side"); none for a side chat the person started.
         ("child_kind", opt(c["childKind"].as_str())),
+        // Forge: at work, what its parent's running card says of it.
+        ("forge_running", with.forge_running.as_ref().map_or(Value::Nil, |running| running.value(title))),
     ]);
     rows.insert(id.to_owned(), Row { moved: moved(c), updated: updated as f64, marks: seen_marks(c), with, value });
 }
@@ -700,6 +709,7 @@ fn top_row(
         known_project: project.is_some(),
         agent_icon: harness.and_then(crate::agents::registry_icon),
         turn: finished_turn(session, at).0,
+        forge_running: None,
     };
     if let Some(row) = rows.get(id).filter(|row| row.with == with) {
         return row.value.clone();
@@ -990,6 +1000,12 @@ pub(crate) fn other_devices_online() -> Vec<String> {
             .filter(|id| Some(id.as_str()) != here.as_deref())
             .collect()
     })
+}
+
+/// A device's row as the engine lists it (Forge: what its engine advertises,
+/// src/chat/queue_now.rs).
+pub(crate) fn device_row(id: &str) -> Option<Json> {
+    SESSIONS.with(|s| s.devices.try_borrow().ok()?.as_array()?.iter().find(|d| d["id"].as_str() == Some(id)).cloned())
 }
 
 #[derive(Clone, Copy)]
@@ -2514,6 +2530,43 @@ mod tests {
         assert_eq!(p.field("side_chats").and_then(|n| n.as_f64()), Some(2.));
         assert_eq!(p.field("working_side_chats").and_then(|n| n.as_f64()), Some(1.));
         assert_eq!(p.field("running_subagents").and_then(|n| n.as_f64()), Some(2.));
+    }
+
+    /// Forge (`running-subagents-card`): a side chat at work says what its
+    /// parent's running card shows of it; one at rest says nothing.
+    #[test]
+    fn a_working_side_chat_says_what_it_is_doing() {
+        let s = super::Sessions::default();
+        s.set_chats(serde_json::json!([
+            { "id": "p", "title": "Parent", "deviceId": "d", "archived": false, "createdAt": "2026-11-01T10:00:00Z" },
+            { "id": "a", "parentChatId": "p", "title": "t-7: Fix the flake", "deviceId": "d", "archived": false,
+              "lastMessagePreview": "Reading ci.yml", "lastMessageAuthor": "assistant", "createdAt": "2026-11-01T10:05:00Z" },
+            { "id": "b", "parentChatId": "p", "title": "Idle one", "deviceId": "d", "archived": false, "createdAt": "2026-11-01T10:07:00Z" },
+        ]));
+        s.set_live(serde_json::json!([
+            { "chatId": "a", "deviceId": "d", "status": "working", "startedAt": "2026-11-01T10:06:00Z", "updatedAt": "2099-01-01T00:00:00Z" },
+        ]));
+        let kid = |v: &zgx_script::Value, at: usize| v.field("children").unwrap().field("p").unwrap().list()[at].clone();
+        let v = s.value();
+        let text = |v: &zgx_script::Value, name: &str| v.field(name).map(crate::auth::text);
+        // (Newest first: b, then a.)
+        assert!(kid(&v, 0).field("forge_running").is_none_or(|r| matches!(r, zgx_script::Value::Nil)));
+        let running = kid(&v, 1).field("forge_running").cloned().expect("a working side chat's");
+        assert_eq!(text(&running, "tag").as_deref(), Some("t-7"));
+        assert_eq!(text(&running, "title").as_deref(), Some("Fix the flake"));
+        assert_eq!(text(&running, "activity").as_deref(), Some("Reading ci.yml"));
+        assert_eq!(running.field("started").and_then(|n| n.as_f64()), super::unix_seconds("2026-11-01T10:06:00Z").map(|at| at as f64));
+        // (The row's own title stays whole, for the lanes' lists.)
+        assert_eq!(text(&kid(&v, 1), "title").as_deref(), Some("t-7: Fix the flake"));
+        // What it says next shows: its row is built again.
+        let mut chats = s.chats.borrow().clone();
+        chats[1]["lastMessagePreview"] = serde_json::json!("Running the tests");
+        s.heard(super::Slot::Chats, chats);
+        let running = kid(&s.value(), 1).field("forge_running").cloned().unwrap();
+        assert_eq!(text(&running, "activity").as_deref(), Some("Running the tests"));
+        // At rest: nothing of it.
+        s.heard(super::Slot::Live, serde_json::json!([]));
+        assert!(kid(&s.value(), 1).field("forge_running").is_none_or(|r| matches!(r, zgx_script::Value::Nil)));
     }
 
     #[test]

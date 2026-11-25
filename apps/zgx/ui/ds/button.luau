@@ -101,11 +101,17 @@ local INK: { [string]: string } = {
 local SPIN: { [string]: number } = { sm = 12, md = 14, lg = 16 }
 
 local status = require("@self/status")
+local cues = require("@self/cues")
 
 return function(props: Props): Node
 	local p = table.clone(props) :: any
 	p.variants = recipe { tone = props.tone, size = props.size, shape = props.shape, icon = props.icon }
 	p.tone, p.size, p.shape, p.icon, p.busy = nil, nil, nil, nil, nil
+	-- Forge (sound-pack): the way on and the confirm that can't be taken
+	-- back are heard, down and up.
+	if props.tone == nil or props.tone == "primary" or props.tone == "danger" then
+		cues.presses(p)
+	end
 	local given = props.busy
 	if given == nil then
 		return ui.button(p)

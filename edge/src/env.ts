@@ -24,8 +24,17 @@ export interface Env {
    * (src/model-list.ts): "staging", or unset for none (404). */
   MODEL_LIST?: string;
   WORKOS_CLIENT_ID: string;
-  /** "workos" (verify AuthKit JWTs) or "dev" (bearer == userId, never prod). */
+  /** "workos" (verify AuthKit JWTs), "dev" (bearer == userId, never prod), or
+   * "none" (self-host: no bearer, every caller is the fixed SELFHOST_* identity;
+   * docs/SELFHOST.md). */
   AUTH_MODE: string;
+  /** AUTH_MODE=none identity (default `local` / `local`). Single-tenant
+   * self-host: every device shares this user+org. */
+  SELFHOST_USER_ID?: string;
+  SELFHOST_ORG_ID?: string;
+  /** AUTH_MODE=none: the URL other devices should dial (a LAN, tailnet or
+   * proxy address), advertised on /health for the desktop's pairing QR. */
+  PUBLIC_ORIGIN?: string;
   /** "1": ChatRoom also stores its head on every push. Set this and wait out
    * one bookkeeping flush (5 min) before rolling back past the release that
    * derives the head from the rows: older code reads the stored copy, and a

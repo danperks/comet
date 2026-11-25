@@ -192,7 +192,7 @@ fn read_logged(path: &Path) -> Option<String> {
 
 /// Which of `tokens` an `Authorization` header carries: `Some(false)` the
 /// full one, `Some(true)` the agent-scoped one, `None` neither.
-pub(crate) fn bearer_scope(tokens: &IpcTokens, header: Option<&[u8]>) -> Option<bool> {
+pub fn bearer_scope(tokens: &IpcTokens, header: Option<&[u8]>) -> Option<bool> {
     // Both compared, always, in constant time.
     let full = bearer_matches(&tokens.full, header);
     let agent = bearer_matches(&tokens.agent, header);

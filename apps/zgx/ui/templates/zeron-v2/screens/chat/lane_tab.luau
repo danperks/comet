@@ -25,6 +25,8 @@ local LinkNotice = require("@app/screens/chat/link_notice")
 local ReplyImages = require("@app/screens/chat/reply_images")
 local FileLinks = require("@app/screens/chat/file_links")
 local LinkChips = require("@app/screens/chat/link_chips")
+-- Forge: a chat locked to Opus 4.8, as its model picker is told of it.
+local ForgeOpusLock = require("@app/screens/chat/forge_opus_lock")
 local LinkMenu = require("@app/screens/chat/link_menu")
 local Shared = require("@app/screens/chat/shared")
 local boundary = require("@app/screens/shell/boundary")
@@ -491,6 +493,10 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		fast = fast,
 		options = options,
 		open_model = open_model,
+		-- Forge: a chat locked to Opus 4.8 shows and keeps it.
+		model_lock = ForgeOpusLock(function(): any
+			return session:get()
+		end),
 		-- The app's settings: what sends, and whether Escape stops the agent.
 		send_with = function(): string
 			return prefs.send_with:get()
@@ -676,6 +682,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 			return running:get()
 		end,
 		on_queue_send = asks.on_queue_send,
+		on_queue_now = asks.on_queue_now,
 		on_queue_edit = edits.on_queue_edit,
 		on_queue_save = edits.on_queue_save,
 		on_queue_cancel = edits.on_queue_cancel,

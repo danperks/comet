@@ -46,9 +46,36 @@ const REFRESH_FRAME: std::time::Duration = std::time::Duration::from_millis(16);
 /// would be an endless spinner, so it says what it's waiting for instead.
 const LOAD_PATIENCE_MS: i64 = 20_000;
 
+/// How long a session keeps its room after its view leaves: a back-and-tap
+/// within this window reconnects nothing. Past it the socket closes and the
+/// chat is kept current by the registry's head marker instead
+/// ([`crate::live::catchup`]).
+pub(crate) const ROOM_LINGER_MS: i64 = 10_000;
+
+static ROOM_LINGER_OVERRIDE_MS: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+
+/// The linger in force ([`ROOM_LINGER_MS`] unless a test shortened it).
+pub(crate) fn room_linger_ms() -> i64 {
+    match ROOM_LINGER_OVERRIDE_MS.load(Ordering::Acquire) {
+        0 => ROOM_LINGER_MS,
+        ms => ms,
+    }
+}
+
+/// Tests: a shorter linger, process-wide.
+#[cfg(test)]
+pub(crate) fn set_room_linger_ms(ms: i64) {
+    ROOM_LINGER_OVERRIDE_MS.store(ms, Ordering::Release);
+}
+
 impl Drop for SessionCore {
     fn drop(&mut self) {
         self.tasks.cancel();
+        // Lazy rooms: with none open at eviction time nothing else would
+        // flush what the catch-up applied into the doc.
+        if let Some(persister) = &self.persister {
+            persister.settle();
+        }
     }
 }
 
@@ -195,9 +222,22 @@ pub(crate) struct SessionCore {
     pub(crate) chat_id: String,
     client: Weak<ClientInner>,
     /// Live chat2 room (declared before `doc`: it drops — and flushes — first).
-    room: Mutex<Option<Arc<crate::live::room::Room>>>,
-    /// Verified cursor restored with the local snapshot (room join cursor).
-    initial_cursor: u64,
+    /// Open only while [`Self::wants_room`]: a view is on the session, it
+    /// has sends in flight, or a view left within [`ROOM_LINGER_MS`].
+    room: Arc<Mutex<Option<Arc<crate::live::room::Room>>>>,
+    /// Live: the doc's incremental writer, shared by every room this session
+    /// opens (the cursor and saved version survive a room closing).
+    persister: Option<Arc<crate::live::room::Persister>>,
+    /// Live: own writes go to the store's outbox the moment they commit, then
+    /// to the room if one is open (`None` without a backend).
+    _outbox: Option<loro::Subscription>,
+    /// When the last view left (0 = never / a view is on).
+    detached_ms: std::sync::atomic::AtomicI64,
+    /// Live, no room open: whether the store's outbox holds own rows for
+    /// this chat (a send from before a restart, or one the last room did
+    /// not get acked). Read when the core opens and when a room closes;
+    /// while a room is open the room knows.
+    outbox_pending: Arc<AtomicBool>,
     /// Newest relay journal row replayed with that snapshot.
     journaled: std::sync::atomic::AtomicI64,
     /// When a view last attached (ms): the idle clock's and the load's starting point.
@@ -215,6 +255,11 @@ pub(crate) struct SessionCore {
     /// under it, so an older read can't land after a newer one.
     recompute_gate: Mutex<()>,
     view_attached: AtomicBool,
+    /// The chat's registry `last_seen_at` (millis; inner `None` = never seen
+    /// anywhere) as it stood when a transcript view last came on screen,
+    /// captured before that attach marked the chat seen. Outer `None` until
+    /// a view attaches (or while the chat has no registry row).
+    seen_before_view: Mutex<Option<Option<i64>>>,
     /// Last open/attach/detach (warm-set eviction order).
     touched_ms: std::sync::atomic::AtomicI64,
 }
@@ -224,7 +269,7 @@ impl SessionCore {
         chat_id: &str,
         client: &Arc<ClientInner>,
         doc: SessionDoc,
-        cursor: u64,
+        persisted: crate::live::room::Persisted,
     ) -> Arc<Self> {
         let doc = Arc::new(doc);
         let dirty = Arc::new(Mutex::new(Dirty::all()));
@@ -239,11 +284,53 @@ impl SessionCore {
         let composer = Arc::new(empty_composer(chat_id));
         let refresh_wake = Arc::new(tokio::sync::Notify::new());
         let tasks = client.cancel.child_token();
+        let persister = client.live().map(|live| {
+            let persister =
+                crate::live::room::Persister::new(&doc, live.store.clone(), chat_id, persisted);
+            persister.start(tasks.clone());
+            persister
+        });
+        let outbox_pending = Arc::new(AtomicBool::new(client.live().is_some_and(|live| {
+            live.store
+                .has_pending_chat_updates(chat_id)
+                .unwrap_or(false)
+        })));
+        let room: Arc<Mutex<Option<Arc<crate::live::room::Room>>>> = Arc::new(Mutex::new(None));
+        // Own writes (commands, queue rows): durable outbox first, then the
+        // room (if one is open; otherwise the next one loads the outbox).
+        // Journaling never waits for a socket: a write with no room open is
+        // what makes one wanted.
+        let outbox = client
+            .live()
+            .zip(persister.as_ref())
+            .map(|(live, persister)| {
+                let store = live.store.clone();
+                let chat = chat_id.to_owned();
+                let persister = persister.clone();
+                let room = room.clone();
+                let pending = outbox_pending.clone();
+                doc.doc()
+                    .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
+                        let batch_id = crate::new_id();
+                        if let Err(err) = store.enqueue_chat_update(&chat, &batch_id, bytes) {
+                            tracing::warn!(chat = %chat, error = %err, "outbox enqueue failed");
+                        }
+                        pending.store(true, Ordering::Release);
+                        if let Some(room) = lock(&room).as_ref() {
+                            room.publish(batch_id, bytes.clone());
+                        }
+                        persister.dirty(false);
+                        true
+                    }))
+            });
         let core = Arc::new(Self {
             chat_id: chat_id.to_owned(),
             client: Arc::downgrade(client),
-            room: Mutex::new(None),
-            initial_cursor: cursor,
+            room,
+            persister,
+            _outbox: outbox,
+            detached_ms: std::sync::atomic::AtomicI64::new(0),
+            outbox_pending,
             journaled: std::sync::atomic::AtomicI64::new(0),
             attached_at_ms: std::sync::atomic::AtomicI64::new(0),
             refresh_wake: refresh_wake.clone(),
@@ -286,6 +373,7 @@ impl SessionCore {
             composer: RwLock::new(composer),
             recompute_gate: Mutex::new(()),
             view_attached: AtomicBool::new(false),
+            seen_before_view: Mutex::new(None),
             touched_ms: std::sync::atomic::AtomicI64::new(now_ms()),
         });
         // Coalesced republish for remote imports (a backfill of N rows costs
@@ -315,16 +403,66 @@ impl SessionCore {
         lock(&self.room).clone()
     }
 
-    /// Drop the room (deleted chat): its tasks stop and it flushes once.
+    /// Drop the room (view gone past the linger, deleted chat, background):
+    /// its tasks stop and it flushes once. Local writes keep landing in the
+    /// durable outbox; the next room pushes them.
     pub(crate) fn close_room(&self) {
         let room = lock(&self.room).take();
+        if room.is_some() {
+            tracing::debug!(chat = %self.chat_id, "closing room");
+            let pending = self.client().ok().and_then(|client| {
+                let live = client.live()?;
+                live.store.has_pending_chat_updates(&self.chat_id).ok()
+            });
+            self.outbox_pending
+                .store(pending.unwrap_or(false), Ordering::Release);
+        }
         drop(room);
+    }
+
+    pub(crate) fn persister(&self) -> Option<&Arc<crate::live::room::Persister>> {
+        self.persister.as_ref()
+    }
+
+    /// Interest in every commit as it lands: a view is on this chat, or it
+    /// has sends still waiting for the host's echo. Drives both the room's
+    /// relay attachment ([`Self::sync_room_attachment`]) and whether a room
+    /// is held open at all ([`Self::wants_room`]).
+    pub(crate) fn wants_live(&self) -> bool {
+        self.view_attached() || self.has_pending_sends()
+    }
+
+    /// Whether this session needs a room socket now. Foregrounded: it
+    /// [`Self::wants_live`], or a view left within the linger (so a quick
+    /// back-and-forth does not redial). Backgrounded: only while own writes
+    /// await their ack.
+    pub(crate) fn wants_room(&self, foreground: bool, now: i64) -> bool {
+        if !foreground {
+            return self.room().is_some_and(|room| room.has_pending_pushes());
+        }
+        if self.wants_live() {
+            return true;
+        }
+        let detached = self.detached_ms.load(Ordering::Acquire);
+        detached > 0 && now - detached < room_linger_ms()
+    }
+
+    /// Open or close the room to match [`Self::wants_room`].
+    pub(crate) fn reconcile_room(self: &Arc<Self>, client: &Arc<ClientInner>, now: i64) {
+        if self.wants_room(client.is_foreground(), now) {
+            self.ensure_room(client);
+        } else {
+            self.close_room();
+        }
     }
 
     /// Live: join the chat's chat2 room once its row says it's dialable
     /// (roomGen ≥ 2). Idempotent.
     pub(crate) fn ensure_room(self: &Arc<Self>, client: &Arc<ClientInner>) {
         let Some(live) = client.live() else { return };
+        let Some(persister) = self.persister.clone() else {
+            return;
+        };
         if lock(&self.room).is_some() {
             return;
         }
@@ -368,10 +506,11 @@ impl SessionCore {
                 }
             }
         });
+        tracing::debug!(chat = %self.chat_id, "opening room");
         let room = crate::live::room::Room::start(
             &self.doc,
             &self.chat_id,
-            self.initial_cursor,
+            persister,
             crate::live::room::RoomDeps {
                 bearer: crate::live::LiveBackend::bearer(client),
                 edge: live.edge.clone(),
@@ -386,6 +525,9 @@ impl SessionCore {
                 path: client.path_gate(),
             },
         );
+        // A room opened ahead of interest (a write about to land, a linger
+        // reconcile) starts detached from relays.
+        room.set_attached(self.wants_live());
         let mut slot = lock(&self.room);
         if slot.is_none() {
             *slot = Some(room);
@@ -430,8 +572,8 @@ impl SessionCore {
 
     /// Persist the doc now (backgrounding).
     pub(crate) fn flush(&self) {
-        if let Some(room) = self.room() {
-            room.flush();
+        if let Some(persister) = &self.persister {
+            persister.settle();
         }
     }
 
@@ -449,7 +591,7 @@ impl SessionCore {
 
     /// Serialized doc write, then an incremental refresh.
     pub(crate) fn write<R>(
-        &self,
+        self: &Arc<Self>,
         f: impl FnOnce(&SessionDoc) -> std::result::Result<R, zeron_doc::DocError>,
     ) -> Result<R> {
         let result = {
@@ -466,6 +608,9 @@ impl SessionCore {
                     .schedule_sync_job(&self.chat_id, crate::live::delivery::JOB)
                     .map_err(|err| ClientError::Storage(err.to_string()))?;
                 live.delivery_wake.notify_one();
+                // The write is in the outbox; a room pushes it and stays
+                // until the ack (or a reconcile pass opens one later).
+                self.ensure_room(&client);
             }
             result
         };
@@ -497,7 +642,26 @@ impl SessionCore {
 
     pub(crate) fn has_pending_sends(&self) -> bool {
         !lock(&self.state).pending.is_empty()
-            || self.room().is_some_and(|room| room.has_pending_pushes())
+            || match self.room() {
+                Some(room) => room.has_pending_pushes(),
+                None => self.outbox_pending.load(Ordering::Acquire),
+            }
+    }
+
+    /// Keep the room in step with interest ([`Self::wants_live`]): a chat
+    /// that wants every commit live attaches its socket to relays; one that
+    /// no longer does detaches and, once past the linger (or at once when
+    /// backgrounded with nothing to push), closes the socket altogether.
+    /// Opening is the callers' job ([`Self::ensure_room`] from a view
+    /// attaching, a write, or a reconcile pass).
+    pub(crate) fn sync_room_attachment(&self) {
+        let Some(room) = self.room() else { return };
+        let foreground = self.client().is_ok_and(|client| client.is_foreground());
+        if !self.wants_room(foreground, now_ms()) {
+            self.close_room();
+            return;
+        }
+        room.set_attached(self.wants_live());
     }
 
     /// Apply queued doc events + time-driven state; publish what changed.
@@ -617,6 +781,7 @@ impl SessionCore {
         if send_before != send_after {
             client.recompute_workspace();
         }
+        self.sync_room_attachment();
     }
 
     /// Rebuild the composer view (also after workspace/connectivity changes).
@@ -745,12 +910,16 @@ impl SessionCore {
             .map(|e| e.id.clone())
     }
 
-    fn queue_command(&self, device_id: &str, payload: SessionCommandPayload) -> Result<String> {
+    fn queue_command(
+        self: &Arc<Self>,
+        device_id: &str,
+        payload: SessionCommandPayload,
+    ) -> Result<String> {
         self.queue_command_as(crate::new_id(), device_id, payload)
     }
 
     fn queue_command_as(
-        &self,
+        self: &Arc<Self>,
         id: String,
         device_id: &str,
         payload: SessionCommandPayload,
@@ -782,7 +951,7 @@ impl SessionCore {
 
     /// A held send's bytes are safe: it enters the chat under the id it was
     /// held with, its clocks starting now. Repeatable after a crash.
-    pub(crate) fn release_held(&self, send: &HeldSend, device_id: &str) -> Result<()> {
+    pub(crate) fn release_held(self: &Arc<Self>, send: &HeldSend, device_id: &str) -> Result<()> {
         match &send.payload.body {
             HeldBody::Command { payload } => {
                 let present = self
@@ -977,6 +1146,7 @@ fn derive_pending(
             SessionCommandPayload::Steer {
                 prompt,
                 message_id: Some(message_id),
+                ..
             } => (message_id, prompt, PendingKind::Steer),
             _ => continue,
         };
@@ -1365,17 +1535,31 @@ impl SessionHandle {
     pub fn set_view_attached(&self, attached: bool) {
         let was = self.core.view_attached.swap(attached, Ordering::AcqRel);
         self.core.touch();
+        self.core
+            .detached_ms
+            .store(if attached { 0 } else { now_ms() }, Ordering::Release);
         if attached && !was {
             self.core.attached_at_ms.store(now_ms(), Ordering::Release);
-        }
-        if attached
-            && !was
-            && let Some(room) = self.core.room()
-        {
-            // On screen: verify the room is live now rather than trusting a
-            // quiet socket (the 15-min quiet probe is far too slow for a
-            // chat someone is looking at).
-            room.kick();
+            // On screen: open the room (closed while nobody looked), or
+            // attach and verify it is live now rather than trusting a quiet
+            // socket (the 15-min quiet probe is far too slow for a chat
+            // someone is looking at).
+            match self.core.room() {
+                Some(room) => {
+                    // Attach (catch up from the cursor) before the kick probes.
+                    self.core.sync_room_attachment();
+                    room.kick();
+                }
+                None => {
+                    if let Ok(client) = self.core.client() {
+                        self.core.ensure_room(&client);
+                    }
+                }
+            }
+        } else {
+            // Off screen: the room detaches from live relays now and closes
+            // after the linger ([`SessionCore::sync_room_attachment`]).
+            self.core.sync_room_attachment();
         }
         if attached != was
             && let Ok(client) = self.core.client()
@@ -1385,6 +1569,13 @@ impl SessionHandle {
             self.core.recompute_composer(&client);
         }
         if attached && !was {
+            // Remember where "seen" stood before this visit moves it: the
+            // first-unread jump is measured against that.
+            let seen = self.core.client().ok().and_then(|client| {
+                let chat = client.workspace.chat(&self.core.chat_id)?;
+                Some(chat.last_seen_at.map(|t| t.timestamp_millis()))
+            });
+            *lock(&self.core.seen_before_view) = seen;
             self.mark_seen();
         }
     }
@@ -1393,6 +1584,46 @@ impl SessionHandle {
         if let Ok(client) = self.core.client() {
             client.mark_seen(&self.core.chat_id);
         }
+    }
+
+    /// The first transcript message newer than the chat's seen marker as it
+    /// stood when the view attached (`zeron_proto::unread`), and how many
+    /// such messages there are. Replies and messages other chats' agents
+    /// delivered count; this device's own prompts (by the message ids it
+    /// issued in the command ledger) do not. `None` when nothing is unread
+    /// or no view has attached yet.
+    pub fn first_unread(&self) -> Option<zeron_proto::unread::FirstUnread> {
+        let seen = (*lock(&self.core.seen_before_view))?;
+        let client = self.core.client().ok()?;
+        let device_id = client.config.device_id.as_str();
+        let snapshot = self.core.snapshot();
+        let own_ids: HashSet<String> = lock(&self.core.state)
+            .commands
+            .iter()
+            .filter(|command| command.issued_by == device_id)
+            .filter_map(|command| match &command.payload {
+                SessionCommandPayload::Run { message_id, .. } => Some(message_id.clone()),
+                SessionCommandPayload::Steer {
+                    message_id: Some(message_id),
+                    ..
+                } => Some(message_id.clone()),
+                _ => None,
+            })
+            .collect();
+        zeron_proto::unread::first_unread(
+            snapshot
+                .transcript()
+                .iter()
+                .map(|entry| zeron_proto::unread::UnreadCandidate {
+                    id: &entry.id,
+                    created_at_ms: entry.message.created_at,
+                    from_user: entry.role() == MessageRole::User,
+                    device_id: &entry.message.device_id,
+                }),
+            seen,
+            device_id,
+            |id| own_ids.contains(id),
+        )
     }
 
     /// Send a message: a new turn when idle; while the agent works, park it
@@ -1478,6 +1709,7 @@ impl SessionHandle {
                     SessionCommandPayload::Steer {
                         prompt: content,
                         message_id: Some(message_id.clone()),
+                        interrupt: false,
                     },
                     &refs,
                     via_store,
@@ -2056,6 +2288,107 @@ impl SessionHandle {
 }
 
 #[cfg(test)]
+mod unread_tests {
+    use super::*;
+    use crate::config::{ClientConfig, Credentials};
+
+    fn message(id: &str, role: MessageRole, device: &str, at: i64) -> SessionMessageEntry {
+        SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts: vec![MessagePart::Text {
+                id: "t0".into(),
+                text: id.into(),
+            }],
+            created_at: at,
+            device_id: device.into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        }
+    }
+
+    #[test]
+    fn first_unread_is_measured_against_the_marker_before_the_visit() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = ClientConfig::new("https://edge.invalid", dir.path());
+        config.device_id = "phone".into();
+        let client = crate::Client::new(
+            config,
+            Credentials::Demo(Default::default()),
+            Arc::new(crate::events::NullListener),
+        )
+        .unwrap();
+        // A demo chat seeded unseen: its marker sits a minute before its
+        // last activity, and its fixture messages are older than that.
+        let chat_id = "chat-tabs";
+        let chat = client.inner.workspace.chat(chat_id).expect("seeded chat");
+        assert!(chat.unseen());
+        let seen = chat.last_seen_at.unwrap().timestamp_millis();
+        let handle = client.open_session(chat_id).unwrap();
+        assert!(
+            handle.snapshot().transcript().iter().all(|e| e.message.created_at <= seen),
+            "fixture messages predate the marker"
+        );
+        let host = handle.composer().host.device_id.clone();
+        // Since the last visit: a reply, a prompt this phone issued (the host
+        // stamps its own id on it), a prompt typed on this phone's own doc
+        // row, and a prompt typed on the desktop.
+        handle
+            .core
+            .queue_command(
+                "phone",
+                SessionCommandPayload::Run {
+                    request: RunRequest {
+                        prompt: "mine-late".into(),
+                        harness: None,
+                        model: None,
+                        reasoning: None,
+                        model_options: Default::default(),
+                        cwd: "~".into(),
+                        sandbox: SandboxLevel::WorkspaceWrite,
+                        auto_approve: true,
+                        resume: None,
+                        attachments: Vec::new(),
+                        worktree: None,
+                        mcp: None,
+                        env: Default::default(),
+                        access: Default::default(),
+                        extra_mcp: Vec::new(),
+                        plan: false,
+                        code_mode: false,
+                    },
+                    message_id: "mine-late".into(),
+                },
+            )
+            .unwrap();
+        handle
+            .core
+            .write(|doc| {
+                doc.push_message(&message("late-agent", MessageRole::Assistant, &host, seen + 1_000))?;
+                doc.push_message(&message("mine-late", MessageRole::User, &host, seen + 2_000))?;
+                doc.push_message(&message("mine-direct", MessageRole::User, "phone", seen + 3_000))?;
+                doc.push_message(&message("from-desktop", MessageRole::User, "mac", seen + 4_000))
+            })
+            .unwrap();
+
+        // Nothing to measure against until a view attaches.
+        assert_eq!(handle.first_unread(), None);
+        handle.set_view_attached(true);
+        let unread = handle.first_unread().expect("messages since the marker");
+        assert_eq!(unread.entry_id, "late-agent");
+        assert_eq!(unread.count, 2, "the reply and the desktop prompt");
+        // The visit marked the chat seen, and keeps answering for this visit.
+        assert!(!client.inner.workspace.chat(chat_id).unwrap().unseen());
+        assert_eq!(handle.first_unread().map(|u| u.entry_id), Some("late-agent".into()));
+        // The next visit starts from the new marker: nothing unread.
+        handle.set_view_attached(false);
+        handle.set_view_attached(true);
+        assert_eq!(handle.first_unread(), None);
+    }
+}
+
+#[cfg(test)]
 mod setup_placeholder_tests {
     use super::*;
 
@@ -2185,6 +2518,7 @@ mod setup_placeholder_tests {
             payload: SessionCommandPayload::Steer {
                 prompt: "read the readme".into(),
                 message_id: Some("m1".into()),
+                interrupt: false,
             },
             issued_by: "phone".into(),
             issued_at: 1_000,

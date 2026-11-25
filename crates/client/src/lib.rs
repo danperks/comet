@@ -24,6 +24,7 @@
 //! Demo mode ([`Credentials::Demo`]) runs the *same* registry/session code
 //! against an in-process simulated host, so it exercises the real pipeline.
 
+pub mod agents;
 pub mod attachments;
 pub mod auth;
 pub mod catalog;
@@ -39,13 +40,22 @@ mod host_stream;
 mod live;
 pub mod provider_login;
 pub mod providers;
+mod forge_prs;
+pub mod machines;
+pub mod session_list;
+pub mod plan;
 pub mod rpc;
 pub mod runtime;
 pub mod session;
+pub mod slash;
+pub mod sleep;
 pub mod subagents;
 pub mod terminal;
+pub mod turn_recovery;
 pub mod workspace;
 
+pub use client::agent_notify;
+pub use client::host_bridge;
 pub use client::{Client, NewSession, PRELOAD_CAP, PushPrefs, SessionTarget, WARM_SESSION_CAP};
 pub use cloud::CloudRepoRef;
 pub use config::{

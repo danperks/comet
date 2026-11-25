@@ -1,0 +1,17 @@
+[package]
+name = "zeron-computer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-foundation = "0.10"
+# `highsierra` gates CGEventCreateScrollWheelEvent2, the pixel-unit scroll API.
+core-graphics = { version = "0.24", features = ["highsierra"] }

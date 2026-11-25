@@ -47,6 +47,12 @@ pub enum SessionCommandPayload {
     Steer {
         prompt: String,
         message_id: Option<String>,
+        /// Stop the turn in flight and start a new one with this prompt at
+        /// once, rather than wait for the agent to read it (an agent's
+        /// message to a busy chat). Absent on the wire when false, so a host
+        /// that predates it reads an ordinary steer.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        interrupt: bool,
     },
     Interrupt {},
     #[serde(rename_all = "camelCase")]
@@ -195,6 +201,7 @@ mod tests {
             SessionCommandPayload::Steer {
                 prompt: "go".into(),
                 message_id: None,
+                interrupt: false,
             },
             issued_at,
         )
@@ -256,6 +263,7 @@ mod tests {
                         SessionCommandPayload::Steer {
                             prompt: format!("unique message {i}"),
                             message_id: Some(format!("m{i}")),
+                            interrupt: false,
                         },
                         1_000 + (i * 17 % 23),
                     )
@@ -276,6 +284,64 @@ mod tests {
                 }
             }
             assert_eq!(processed.len(), count as usize);
+        }
+    }
+
+    /// The wire shape of a steer is unchanged unless it interrupts: an older
+    /// host reads either as an ordinary steer, and an older sender's steer
+    /// (no `interrupt`) reads as one that doesn't.
+    #[test]
+    fn an_interrupting_steer_only_adds_its_flag_to_the_wire() {
+        let plain = SessionCommandPayload::Steer {
+            prompt: "go".into(),
+            message_id: Some("m1".into()),
+            interrupt: false,
+        };
+        let wire = serde_json::json!({ "kind": "steer", "prompt": "go", "messageId": "m1" });
+        assert_eq!(serde_json::to_value(&plain).unwrap(), wire);
+        assert_eq!(
+            serde_json::from_value::<SessionCommandPayload>(wire).unwrap(),
+            plain
+        );
+
+        let urgent = SessionCommandPayload::Steer {
+            prompt: "go".into(),
+            message_id: Some("m1".into()),
+            interrupt: true,
+        };
+        let wire = serde_json::to_value(&urgent).unwrap();
+        assert_eq!(
+            wire,
+            serde_json::json!({
+                "kind": "steer", "prompt": "go", "messageId": "m1", "interrupt": true
+            })
+        );
+        assert_eq!(
+            serde_json::from_value::<SessionCommandPayload>(wire).unwrap(),
+            urgent
+        );
+        assert_eq!(urgent.kind(), SessionCommandKind::Steer);
+    }
+
+    /// Interrupting steers are messages like any steer: each runs, and a
+    /// newer one never supersedes an older one.
+    #[test]
+    fn interrupting_steers_are_not_superseded() {
+        let urgent = |id: &str, issued_at| {
+            entry(
+                id,
+                SessionCommandPayload::Steer {
+                    prompt: format!("message {id}"),
+                    message_id: Some(format!("m-{id}")),
+                    interrupt: true,
+                },
+                issued_at,
+            )
+        };
+        let entries = vec![urgent("c1", 1_000), urgent("c2", 2_000)];
+        let context = cx(&entries, &NEVER, &NEVER, 3_000, Some("turn-1"));
+        for entry in &entries {
+            assert_eq!(evaluate_command(entry, &context), CommandDisposition::Execute);
         }
     }
 

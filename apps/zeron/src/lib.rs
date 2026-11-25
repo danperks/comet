@@ -9,6 +9,7 @@ pub mod allocator;
 pub mod auth_cli;
 pub mod background;
 pub mod engine_commands;
+pub mod forge_import_cli;
 pub mod ipc_cli;
 pub mod plugin_cli;
 

@@ -27,6 +27,7 @@ local Icon = require("@self/icon")
 local FadeText = require("@self/fade_text")
 local Kbd = require("@self/kbd")
 local glass = require("@self/glass")
+local cues = require("@self/cues")
 
 local M = {}
 
@@ -167,6 +168,8 @@ function M.lights(props: { [any]: any }, i: number, lit: State<number>, els: { a
 			-- (Set here too: zgx skips this row's `on_focus`, its listener being
 			-- the one running.)
 			lit:set(i)
+			-- Forge (sound-pack).
+			cues.play("tick")
 		end
 	end
 	return props
@@ -215,6 +218,10 @@ function M.Row(props: RowProps): Node
 		p.checked = props.checked
 	end
 	p.disabled = props.disabled
+	-- Forge (sound-pack): a tick as the pointer comes onto a row.
+	if enabled then
+		cues.hovers(p)
+	end
 
 	if props.lead then
 		table.insert(p, props.lead)

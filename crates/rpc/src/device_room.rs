@@ -1245,6 +1245,16 @@ impl LinkCache {
         lock(&self.links).remove(device_id);
     }
 
+    /// Close every cached link with no call or stream outstanding (the app
+    /// is backgrounding); busy links finish their work and dials stay
+    /// allowed. Returns how many closed.
+    pub fn drop_idle_links(&self) -> usize {
+        let mut links = lock(&self.links);
+        let before = links.len();
+        links.retain(|_, link| link.client.outstanding() > 0);
+        before - links.len()
+    }
+
     /// Close every authenticated peer socket. Future dials still consult the
     /// live token provider and therefore remain disabled while signed out.
     pub fn disconnect_all(&self) {

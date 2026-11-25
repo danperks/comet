@@ -29,7 +29,11 @@ test("Show all and Show fewer move the button and what follows together, frame f
 	app:resize(900, 700)
 	app:command("go_s6")
 	app:frames(30)
-	app:click('role:button ~"Thought process"')
+	-- (Forge, transcript-density: its group stands open, the conversation's
+	-- latest at Full; it took a click, which left the view above the
+	-- transcript's end. Scrolled off the end, then: resting there the view
+	-- holds the end as the thought grows, and the button goes above it.)
+	app:wheel("#transcript", { dy = -40 })
 	app:frames(30)
 	local rest = gap(app)
 	expect(rest > 0).to_be(true)

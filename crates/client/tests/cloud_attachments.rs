@@ -45,7 +45,9 @@ fn chat() -> Chat {
         checkout_id: None,
         source_context: None,
         config: None,
+        next_config: None,
         last_message_preview: None,
+        last_message_author: None,
         last_message_at: Some(now),
         created_at: now,
         harness_session_id: None,
@@ -464,6 +466,7 @@ async fn a_month_old_failed_send_is_still_there_to_retry_or_remove() {
                 payload: SessionCommandPayload::Steer {
                     prompt: "from a month ago".into(),
                     message_id: Some("m-old".into()),
+                    interrupt: false,
                 },
             },
             uploads: Vec::new(),

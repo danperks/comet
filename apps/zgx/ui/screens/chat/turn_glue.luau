@@ -7,6 +7,7 @@
 local cloud = require("@account/cloud")
 local sessions = require("@account/sessions")
 local TurnState = require("@app/screens/chat/turn_state")
+local SubagentWait = require("@app/screens/chat/forge_subagent_wait")
 
 local M = {}
 
@@ -102,7 +103,9 @@ function M.of(session: () -> any, messages: any?): (m: any, sending: boolean) ->
 				stepped[m.id] = nil
 			end
 		end
-		return said
+		-- Forge: a turn with nothing else to say that only waits on the
+		-- subagents it spawned says that, not its working word.
+		return if said == nil then SubagentWait.line(m, sending) else said
 	end
 end
 

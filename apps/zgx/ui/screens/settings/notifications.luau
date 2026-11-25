@@ -11,6 +11,7 @@ local toast = require("@ds/toast")
 local prefs = require("@app/screens/settings/prefs")
 local search = require("@app/screens/settings/search")
 local visits = require("@app/screens/settings/visits")
+local forge_sound_pack = require("@app/screens/settings/forge_sound_pack")
 
 local M = {}
 
@@ -25,6 +26,9 @@ search.index(M.ID, ui.t("settings.notifications.title"), ui.t("settings.notifica
 	{ key = "sound_done", title = ui.t("settings.notifications.sound_done.label"), section = ui.t("settings.notifications.sounds_section"), terms = ui.t("settings.notifications.sound_done.terms") },
 	{ key = "sound_request", title = ui.t("settings.notifications.sound_request.label"), section = ui.t("settings.notifications.sounds_section"), terms = ui.t("settings.notifications.sound_request.terms") },
 	{ key = "sound_attention", title = ui.t("settings.notifications.sound_attention.label"), section = ui.t("settings.notifications.sounds_section"), terms = ui.t("settings.notifications.sound_attention.terms") },
+	-- Forge (sound-pack).
+	{ key = "forge_cuelume", title = ui.t("settings.notifications.forge_cuelume.label"), section = ui.t("settings.notifications.sounds_section"), terms = ui.t("settings.notifications.forge_cuelume.terms") },
+	{ key = "forge_interface", title = ui.t("settings.notifications.forge_interface.label"), section = ui.t("settings.notifications.sounds_section"), terms = ui.t("settings.notifications.forge_interface.terms") },
 })
 
 -- The banners' switches, as the engine's file has them (on, unread).
@@ -144,6 +148,19 @@ function M.view(): Node
 				under(prefs.sounds, "sound_attention", {
 					label = ui.t("settings.notifications.sound_attention.label"),
 					control = ds.Switch { value = prefs.sound("attention"), label = ui.t("settings.notifications.sound_attention.name") },
+				}),
+				-- Forge (sound-pack): which chimes those are, and the
+				-- interface's own cues (not the sessions': they don't hang
+				-- off the switch above).
+				under(prefs.sounds, "forge_cuelume", {
+					label = ui.t("settings.notifications.forge_cuelume.label"),
+					description = ui.t("settings.notifications.forge_cuelume.description"),
+					control = ds.Switch { value = forge_sound_pack.cuelume, label = ui.t("settings.notifications.forge_cuelume.label") },
+				}),
+				row("forge_interface", {
+					label = ui.t("settings.notifications.forge_interface.label"),
+					description = ui.t("settings.notifications.forge_interface.description"),
+					control = ds.Switch { value = forge_sound_pack.interface, label = ui.t("settings.notifications.forge_interface.label") },
 				}),
 			},
 		},

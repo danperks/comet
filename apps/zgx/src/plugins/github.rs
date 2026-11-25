@@ -30,14 +30,26 @@ pub fn watch_params(session: &Json) -> Option<Json> {
     Some(params)
 }
 
+/// `params` naming the session's pull request (`url`), when one is known:
+/// the Forge engine asks GitHub only about a pull request it's told of
+/// (`crate::pr_watch_load`); upstream's ignores it and looks by branch.
+pub fn with_pr_url(mut params: Json, url: Option<&str>) -> Json {
+    if let Some(url) = url.filter(|u| !u.is_empty()) {
+        params["prUrl"] = json!(url);
+    }
+    params
+}
+
 /// What a watch is of: a session's checkout as it stands (a new branch or
-/// folder is another watch).
+/// folder is another watch), and the pull request it names (one found
+/// since is another too).
 pub fn watch_key(params: &Json) -> String {
     format!(
-        "{}\u{0}{}\u{0}{}",
+        "{}\u{0}{}\u{0}{}\u{0}{}",
         params["cwd"].as_str().unwrap_or(""),
         params["branch"].as_str().unwrap_or(""),
-        params["targetDeviceId"].as_str().unwrap_or("")
+        params["targetDeviceId"].as_str().unwrap_or(""),
+        params["prUrl"].as_str().unwrap_or("")
     )
 }
 
@@ -458,6 +470,17 @@ mod tests {
         assert!(watch_params(&json!({ "id": "new" })).is_none(), "no folder, nothing to watch");
         let moved = watch_params(&json!({ "cwd": "/w/atlas", "branch": "feat/x", "device": "mac" })).unwrap();
         assert_ne!(watch_key(&p), watch_key(&moved), "another branch is another watch");
+    }
+
+    #[test]
+    fn a_watch_names_the_pull_request_it_s_told_of() {
+        let p = watch_params(&json!({ "cwd": "/w/atlas", "branch": "fix/build", "device": "mac" })).unwrap();
+        assert_eq!(with_pr_url(p.clone(), None), p, "none known: as upstream asks it");
+        assert_eq!(with_pr_url(p.clone(), Some("")), p);
+        let named = with_pr_url(p.clone(), Some("https://github.com/o/r/pull/12"));
+        assert_eq!(named, json!({ "cwd": "/w/atlas", "branch": "fix/build", "targetDeviceId": "mac", "prUrl": "https://github.com/o/r/pull/12" }));
+        assert_ne!(watch_key(&p), watch_key(&named), "found since: another watch");
+        assert_ne!(watch_key(&named), watch_key(&with_pr_url(p, Some("https://github.com/o/r/pull/13"))));
     }
 
     #[test]

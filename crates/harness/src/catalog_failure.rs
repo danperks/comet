@@ -46,11 +46,25 @@ impl CatalogFailure {
             _ => {}
         }
         let text = error.to_string().to_ascii_lowercase();
+        // The agent's stderr tail rides after the error as diagnostics (an
+        // MCP server's OAuth refusal, say); it is not why discovery failed.
+        let text = text.split("; stderr:").next().unwrap_or_default();
         if text.contains("enoent")
             || text.contains("harness binary not found")
             || text.contains("no such file or directory")
         {
             return CatalogFailureCode::MissingExecutable;
+        }
+        if [
+            "timeout",
+            "timed out",
+            "deadline has elapsed",
+            "did not complete within",
+        ]
+        .iter()
+        .any(|pattern| text.contains(pattern))
+        {
+            return CatalogFailureCode::Timeout;
         }
         let auth_status = text
             .split(|c: char| !c.is_ascii_alphanumeric())
@@ -69,17 +83,6 @@ impl CatalogFailure {
             .any(|pattern| text.contains(pattern))
         {
             return CatalogFailureCode::AuthRequired;
-        }
-        if [
-            "timeout",
-            "timed out",
-            "deadline has elapsed",
-            "did not complete within",
-        ]
-        .iter()
-        .any(|pattern| text.contains(pattern))
-        {
-            return CatalogFailureCode::Timeout;
         }
         CatalogFailureCode::Failed
     }
@@ -112,6 +115,10 @@ mod tests {
             ("operation timed out", CatalogFailureCode::Timeout),
             ("model v401 not found", CatalogFailureCode::Failed),
             ("rate limit 429", CatalogFailureCode::Failed),
+            (
+                "Grok model discovery did not complete within 10s; stderr: AuthRequired { error_description=\"Authentication required\" }",
+                CatalogFailureCode::Timeout,
+            ),
         ] {
             assert_eq!(
                 CatalogFailure::classify(&HarnessError::Protocol(message.into())),

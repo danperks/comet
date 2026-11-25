@@ -1,10 +1,11 @@
 import UIKit
 
-/// Root on iPhone: the Sessions list, with a Liquid Glass bottom bar of
-/// native toolbar items — Settings, Search (the system's toolbar-integrated
-/// field), voice, and New session — instead of tabs. A plain container for
-/// the Sessions navigation stack: a hidden tab bar came back on device
-/// whenever a screen that hides the bottom bar was popped.
+/// Root on iPhone: the session list, with a Liquid Glass bottom bar of
+/// native toolbar items — Search (the system's toolbar-integrated field),
+/// voice, and New session — instead of tabs. Settings sits in the top bar,
+/// beside the list menu. A plain container for that navigation stack: a
+/// hidden tab bar came back on device whenever a screen that hides the
+/// bottom bar was popped.
 final class MainTabController: UIViewController, AppRouter {
     private let app: AppModel
 
@@ -28,6 +29,9 @@ final class MainTabController: UIViewController, AppRouter {
         nav.view.autoresizingMask = [.flexibleWidth, .flexibleHeight]
         view.addSubview(nav.view)
         nav.didMove(toParent: self)
+        // The list's view load installs the menu; Settings joins it on the
+        // trailing edge once that item exists.
+        placeSettings()
         voiceToken = app.voice.observe { [weak self] in self?.updateBottomBar() }
         // Hosts coming and going decide whether voice is offered.
         appToken = app.observe { [weak self] in self?.updateBottomBar() }
@@ -70,9 +74,18 @@ final class MainTabController: UIViewController, AppRouter {
         return item
     }()
 
-    /// The bar: Settings · Search · voice (when a host can run it, or a call
-    /// is live) · New session. Rebuilt only when what it shows changes (the
-    /// voice observer also fires for audio levels mid-call).
+    /// Settings shares the top bar with the list menu, trailingmost.
+    private func placeSettings() {
+        // The list's view load sets its menu as the only right item.
+        sessionsList.loadViewIfNeeded()
+        var items = sessionsList.navigationItem.rightBarButtonItems ?? []
+        items.removeAll { $0 === settingsItem }
+        sessionsList.navigationItem.rightBarButtonItems = [settingsItem] + items
+    }
+
+    /// The bar: Search · voice (when a host can run it, or a call is live) ·
+    /// New session. Rebuilt only when what it shows changes (the voice
+    /// observer also fires for audio levels mid-call).
     private var shownBar: (live: Bool, voice: Bool)?
     private func updateBottomBar() {
         let voice = app.voice
@@ -86,7 +99,7 @@ final class MainTabController: UIViewController, AppRouter {
         // Holding the live call must not offer to change its host.
         voiceItem.menu = state.live ? nil : voiceMenu(app: app)
         // Fixed spaces split the glass: each control its own shape.
-        var items: [UIBarButtonItem] = [settingsItem, .fixedSpace(0), sessionsList.navigationItem.searchBarPlacementBarButtonItem, .fixedSpace(0)]
+        var items: [UIBarButtonItem] = [sessionsList.navigationItem.searchBarPlacementBarButtonItem, .fixedSpace(0)]
         if state.voice { items += [voiceItem, .fixedSpace(0)] }
         items.append(composeItem)
         // `viewIfLoaded`: loading the list outside its nav controller lays it
@@ -113,7 +126,13 @@ final class MainTabController: UIViewController, AppRouter {
     }
 
     func presentNewSession(prompt: String? = nil) {
-        let vc = NewSessionViewController(app: app, prompt: prompt) { [weak self] chatId, handoff in
+        presentSeededSession(prompt: prompt, seed: nil, isolated: false)
+    }
+
+    /// `seed` is another chat's machine, project, and model. `isolated` keeps
+    /// that page from overwriting the saved new-session draft.
+    func presentSeededSession(prompt: String?, seed: NewSessionDraft?, isolated: Bool) {
+        let vc = NewSessionViewController(app: app, prompt: prompt, seed: seed, isolated: isolated) { [weak self] chatId, handoff in
             guard let self else { return }
             self.openSession(chatId, handoff: handoff)
         }
@@ -187,6 +206,10 @@ final class MainTabController: UIViewController, AppRouter {
     /// The pushed session, taken off the stack for the split's main column
     /// when the window widens; nil when none is open. It comes back marked
     /// `relocating`, for the split to clear once it's placed.
+    func session(chatId: String) -> SessionViewController? {
+        nav.viewControllers.compactMap { $0 as? SessionViewController }.first { $0.chatId == chatId }
+    }
+
     func releaseSession() -> SessionViewController? {
         // The session itself, not a side chat pushed above it.
         guard let session = nav.viewControllers.first(where: { ($0 as? SessionViewController)?.isCompanion == false }) as? SessionViewController else {

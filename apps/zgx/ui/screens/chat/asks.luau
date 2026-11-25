@@ -218,6 +218,21 @@ function M.bind(b: Bind): { [string]: any }
 				end, item, if type(b.name) == "function" then b.name() else b.name)
 			end
 		end,
+		-- Forge (queue-send-now): sent now, the turn that runs stopped for
+		-- it (↩ on the empty composer, a row's "Send now (interrupt)"). Its
+		-- prompt glides up as a sent one's does.
+		on_queue_now = function(item: string)
+			local id = b.id()
+			if id then
+				T.steer(function()
+					store.queue(id, { op = "now", item = item }, function()
+						if b.say then
+							b.say("danger", "chat.composer.didnt_send")
+						end
+					end)
+				end, item, if type(b.name) == "function" then b.name() else b.name)
+			end
+		end,
 		on_queue_remove = function(item: string)
 			local id = b.id()
 			if id then

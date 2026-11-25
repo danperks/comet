@@ -71,6 +71,11 @@ image = { version = "0.25.10", default-features = false, features = ["webp", "ic
 # The account (src/auth.rs): the edge over HTTPS from worker threads, its
 # JSON, and the browser.
 ureq = { version = "2", features = ["json"] }
+# Link previews (src/forge_link_previews.rs): a redirect resolved against
+# the address it came from, and a label cut by grapheme cluster. Both
+# already in the tree (ureq's, and zgx's text).
+url = "2"
+unicode-segmentation = "1"
 # A template's preview, taken from the window (src/plugins/live.rs): the
 # version zgx's own snapshots are written with.
 png = "0.18"
@@ -94,6 +99,10 @@ rustc-hash = "2"
 similar = "2"
 # (A conversation link's workspace locator, hashed as the shipping app does.)
 sha2 = "0.10"
+# Settings → Devices' pairing code on a self-hosted edge (src/pairing.rs):
+# the QR as an SVG, which `ui.svg` draws. (The version the old desktop app
+# drew it with.)
+qrcode = { version = "0.14", default-features = false, features = ["svg"] }
 # A long chat's rows out of view, compressed (src/chat.rs `FoldedEntry`): the
 # version png and zip already bring.
 miniz_oxide = "0.8"
@@ -157,6 +166,9 @@ objc = "0.2"
 block = "0.1"
 core-foundation = "0.10"
 core-graphics = { version = "0.24", features = ["elcapitan", "highsierra", "link"] }
+# Forge: a shared screen's decoded frames, handed to zgx as it takes them
+# (src/screen_share/decode.rs): the objc2 zgx's own surfaces are built on.
+objc2-core-foundation = { version = "0.3", default-features = false, features = ["std"] }
 foreign-types = "0.5"
 # `ghostty`: on macOS, Ghostty draws the panel's terminals. It draws block
 # elements, box drawing and Powerline glyphs to the cell; zgx's own renderer
@@ -192,6 +204,23 @@ accesskit_consumer = { git = "https://github.com/zeronsh/zgx", rev = "b8f298b6b9
 accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "b8f298b6b9d1a363adf9e21655334a6e260dc4c7" }
 accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "b8f298b6b9d1a363adf9e21655334a6e260dc4c7" }
 accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "b8f298b6b9d1a363adf9e21655334a6e260dc4c7" }
+
+# TEST ONLY, never merged: zgx from a local clone on `macos-text-1x-test`
+# (the pinned rev plus macOS text below 2x at subpixel positions). Every zgx
+# workspace crate in the lockfile, so one copy of each is built; the forks
+# they bring by path (cosmic-text, swash, taffy, mlua, …) follow them. The
+# crates.io patches above stay at the pinned rev, which is the same source.
+[patch."https://github.com/zeronsh/zgx"]
+zgx = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx" }
+zgx-3d = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-3d" }
+zgx-components = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-components" }
+zgx-desktop = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-desktop" }
+zgx-ghostty-sys = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-ghostty-sys" }
+zgx-gpu = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-gpu" }
+zgx-run = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-run" }
+zgx-script = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-script" }
+zgx-terminal = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-terminal" }
+zgx-text = { path = "/Users/danperks/Documents/Personal/Coding/zgx-macos-text/crates/zgx-text" }
 
 # zgx is slow unoptimized (its own setting): optimize dependencies, keep
 # this crate quick to build.

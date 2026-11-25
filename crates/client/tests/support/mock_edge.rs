@@ -7,11 +7,15 @@
 //!   rowsDone, push/ack + broadcast, probe/probeOk) with no checkpoint;
 //! - `/device/{id}/ws`    → the DeviceRoom relay (host/client routing by
 //!   `from`/`to`, `host_offline` bounces) — port of zeron-rpc's test fake;
-//! - anything else (plain HTTP pulls, nudges) is refused, which the client
-//!   must tolerate (it falls back to the sockets).
+//! - `GET /chat2/{chat}/rows?after=` → the plain-HTTPS tail pull (state,
+//!   rows after the cursor, rowsDone), counted per chat;
+//! - anything else (other plain HTTP pulls, nudges) is refused, which the
+//!   client must tolerate (it falls back to the sockets).
 //!
 //! Tests play the host by reading rows ([`MockEdge::rows`]) and injecting
-//! host-authored Loro updates ([`MockEdge::inject`]).
+//! host-authored Loro updates ([`MockEdge::inject`]). Socket and keepalive
+//! counters ([`MockEdge::registry_sockets`], [`MockEdge::pings`]) measure
+//! what an idle client costs.
 
 #![allow(dead_code)]
 // tungstenite fixes the handshake callback's Err type as a full Response.
@@ -84,6 +88,12 @@ struct Shared {
     nudge_status_by_chat: Mutex<HashMap<String, u16>>,
     nudges: Mutex<Vec<(String, usize)>>,
     host_hints: Mutex<HashMap<String, String>>,
+    /// Registry sockets currently open.
+    registry_sockets: Mutex<usize>,
+    /// Keepalive pings received, by socket kind (`registry` / `chat`).
+    pings: Mutex<HashMap<&'static str, usize>>,
+    /// `GET /rows` pulls served: `(chat, after)` in order.
+    rows_pulls: Mutex<Vec<(String, u64)>>,
     /// `CHAT_RELAY_LAYER=1`: answer `relay: 1`, and serve the frames behind it.
     relay_layer: Mutex<bool>,
     /// Answer plain-HTTP chat pulls and checkpoint reads, which [`MockEdge::start`]
@@ -140,6 +150,9 @@ impl MockEdge {
             nudge_status_by_chat: Mutex::new(HashMap::new()),
             nudges: Mutex::new(Vec::new()),
             host_hints: Mutex::new(HashMap::new()),
+            registry_sockets: Mutex::new(0),
+            pings: Mutex::new(HashMap::new()),
+            rows_pulls: Mutex::new(Vec::new()),
             relay_layer: Mutex::new(false),
             http: Mutex::new(false),
             relay_tx: broadcast::channel(4096).0,
@@ -171,6 +184,18 @@ impl MockEdge {
                     }
                     let mut first = [0u8; 4];
                     if *shared.http.lock().unwrap() && serve_plain_get(&mut stream, &shared).await {
+                        return;
+                    }
+                    // The head-marker catch-up's row pulls, always served.
+                    let mut head = [0u8; 512];
+                    let peeked = stream.peek(&mut head).await.unwrap_or(0);
+                    let request_line = String::from_utf8_lossy(&head[..peeked])
+                        .lines()
+                        .next()
+                        .unwrap_or_default()
+                        .to_owned();
+                    if request_line.starts_with("GET ") && request_line.contains("/rows") {
+                        serve_rows_http(stream, shared).await;
                         return;
                     }
                     if stream.peek(&mut first).await.is_ok() && first[0] == b'P' {
@@ -292,7 +317,7 @@ impl MockEdge {
                         ["device", device, "ws"] => {
                             serve_relay(ws, device.to_string(), query, shared).await
                         }
-                        ["registry", _, "ws"] => proxy(ws, &registry_url).await,
+                        ["registry", _, "ws"] => proxy(ws, &registry_url, &shared).await,
                         ["chat2", chat, "ws"] => {
                             if *shared.refuse_chat.lock().unwrap() {
                                 return;
@@ -510,6 +535,131 @@ impl MockEdge {
     pub fn refuse_chat_joins(&self, refuse: bool) {
         *self.shared.refuse_chat.lock().unwrap() = refuse;
     }
+
+    /// Registry sockets open right now.
+    pub fn registry_sockets(&self) -> usize {
+        *self.shared.registry_sockets.lock().unwrap()
+    }
+
+    /// Chat sockets open right now, across every chat.
+    pub fn all_chat_sockets(&self) -> usize {
+        self.shared.sockets.lock().unwrap().values().sum()
+    }
+
+    /// Keepalive pings received so far on `kind` sockets (`"registry"`,
+    /// `"chat"`).
+    pub fn pings(&self, kind: &str) -> usize {
+        self.shared
+            .pings
+            .lock()
+            .unwrap()
+            .get(kind)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// The `after` cursor of every `GET /rows` tail pull served for `chat`,
+    /// in order.
+    pub fn rows_pulls(&self, chat: &str) -> Vec<u64> {
+        self.shared
+            .rows_pulls
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|(id, _)| id == chat)
+            .map(|(_, after)| *after)
+            .collect()
+    }
+
+    /// Every `GET /rows` tail pull served, across chats.
+    pub fn all_rows_pulls(&self) -> usize {
+        self.shared.rows_pulls.lock().unwrap().len()
+    }
+}
+
+/// `GET /chat2/{chat}/rows?after=N[&device=..]`: the edge's pull body —
+/// u32-LE length-prefixed state, row and rowsDone frames.
+async fn serve_rows_http(mut stream: tokio::net::TcpStream, shared: Arc<Shared>) {
+    let mut request = Vec::new();
+    let mut buf = [0u8; 4096];
+    let end = loop {
+        let Ok(n) = stream.read(&mut buf).await else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        request.extend_from_slice(&buf[..n]);
+        if let Some(end) = request.windows(4).position(|b| b == b"\r\n\r\n") {
+            break end;
+        }
+    };
+    let head = String::from_utf8_lossy(&request[..end]).into_owned();
+    let Some(target) = head.lines().next().and_then(|l| l.split(' ').nth(1)) else {
+        return;
+    };
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+    let query: HashMap<String, String> = query
+        .split('&')
+        .filter_map(|kv| kv.split_once('='))
+        .map(|(k, v)| (k.to_owned(), v.to_owned()))
+        .collect();
+    let parts: Vec<&str> = path.trim_matches('/').split('/').collect();
+    let (["chat2", chat, "rows"], false) = (parts.as_slice(), *shared.refuse_chat.lock().unwrap())
+    else {
+        let _ = stream
+            .write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+            .await;
+        return;
+    };
+    let chat = chat.to_string();
+    let after: u64 = query.get("after").and_then(|a| a.parse().ok()).unwrap_or(0);
+    shared
+        .rows_pulls
+        .lock()
+        .unwrap()
+        .push((chat.clone(), after));
+    let (rows, head_seq) = {
+        let rooms = shared.rooms.lock().unwrap();
+        let room = rooms.get(&chat);
+        (
+            room.map(|r| {
+                r.rows
+                    .iter()
+                    .filter(|row| row.seq > after)
+                    .cloned()
+                    .collect::<Vec<_>>()
+            })
+            .unwrap_or_default(),
+            room.map_or(0, |r| r.rows.len() as u64),
+        )
+    };
+    let mut frames = vec![chat_frames::encode(
+        frame_type::STATE,
+        &json!({
+            "headSeq": head_seq, "seqFloor": 0, "checkpointSeq": 0,
+            "checkpointSize": 0, "rowCount": head_seq, "rowBytes": 0,
+        }),
+        &[],
+    )];
+    frames.extend(rows.iter().map(row_frame));
+    frames.push(chat_frames::encode(
+        frame_type::ROWS_DONE,
+        &json!({ "headSeq": head_seq }),
+        &[],
+    ));
+    let mut body = Vec::new();
+    for frame in frames {
+        body.extend_from_slice(&(frame.len() as u32).to_le_bytes());
+        body.extend_from_slice(&frame);
+    }
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    let _ = stream.write_all(header.as_bytes()).await;
+    let _ = stream.write_all(&body).await;
+    let _ = stream.shutdown().await;
 }
 
 impl Drop for MockEdge {
@@ -520,14 +670,22 @@ impl Drop for MockEdge {
 
 type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
 
-async fn proxy(client: Ws, upstream: &str) {
+fn count_ping(shared: &Shared, kind: &'static str) {
+    *shared.pings.lock().unwrap().entry(kind).or_default() += 1;
+}
+
+async fn proxy(client: Ws, upstream: &str, shared: &Shared) {
     let Ok((server, _)) = tokio_tungstenite::connect_async(upstream).await else {
         return;
     };
+    *shared.registry_sockets.lock().unwrap() += 1;
     let (mut client_tx, mut client_rx) = client.split();
     let (mut server_tx, mut server_rx) = server.split();
     let up = async {
         while let Some(Ok(message)) = client_rx.next().await {
+            if matches!(&message, Message::Text(text) if text.as_str() == "ping") {
+                count_ping(shared, "registry");
+            }
             if server_tx.send(message).await.is_err() {
                 return;
             }
@@ -546,6 +704,7 @@ async fn proxy(client: Ws, upstream: &str) {
         _ = up => {}
         _ = down => {}
     }
+    *shared.registry_sockets.lock().unwrap() -= 1;
 }
 
 /// `GET /chat2/{id}/rows` and `/checkpoint`. True: it was a plain GET, and it's done.
@@ -724,6 +883,7 @@ async fn serve_chat(ws: Ws, chat: String, shared: Arc<Shared>) {
                 let bytes = match message {
                     Message::Binary(bytes) => bytes.to_vec(),
                     Message::Text(text) if text.as_str() == "ping" => {
+                        count_ping(&shared, "chat");
                         let _ = tx.send(Message::Text("pong".into())).await;
                         continue;
                     }

@@ -71,7 +71,7 @@
  *     (every public card route goes through publicCardGate: per-IP limit, one plain 503)
  *   GET|POST /username, GET /username/check — user bearer (claim, availability)
  */
-import { authenticate } from "./auth";
+import { authMode, authenticate } from "./auth";
 import { chatRoute } from "./chat-route";
 import { dialDeviceRoom } from "./device-link";
 import { deviceParam, forward } from "./forward";
@@ -79,6 +79,7 @@ import { handleAuthRoute } from "./auth-routes";
 import { handlePublicCardRoute, handleUsernameRoute } from "./card-routes";
 import { publicCardGate } from "./card-gate";
 import type { Env } from "./env";
+import { selfhostHealth, selfhostRefusal } from "./selfhost";
 import { SessionRoom } from "./session-room";
 import { previewRoute } from "./preview-route";
 import { modelListRoute } from "./model-list";
@@ -139,7 +140,13 @@ export default {
     const parts = url.pathname.split("/").filter(Boolean);
 
     if (url.pathname === "/health") {
-      return json({ ok: true, auth: env.AUTH_MODE === "dev" ? "dev" : "workos" });
+      const mode = authMode(env);
+      if (mode === "none") {
+        // Self-host: advertise the fixed identity so engines adopt it without
+        // any out-of-band `user@org` configuration.
+        return json(selfhostHealth(env));
+      }
+      return json({ ok: true, auth: mode });
     }
 
     // ── public install surface (also routed from zeron.sh): the
@@ -156,6 +163,11 @@ export default {
     if (release) return release;
     const modelList = await modelListRoute(request, env, url);
     if (modelList) return modelList;
+
+    // ── self-host (AUTH_MODE=none): everything past this line acts as the
+    //    owner with no bearer, so a browser page must not get there ────────
+    const selfhostRefused = selfhostRefusal(env, request);
+    if (selfhostRefused) return json({ error: "forbidden", message: selfhostRefused }, 403);
 
     // ── WorkOS auth routes (pre-bearer: exchange/refresh/callback have no
     //    access token yet; the org routes verify the bearer themselves) ─────

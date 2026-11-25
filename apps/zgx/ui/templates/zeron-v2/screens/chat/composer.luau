@@ -42,7 +42,10 @@ local mentions = require("@ds/composer_mentions")
 local Draft = require("@ds/draft_text")
 local Invocations = require("@app/screens/chat/invocations")
 local Completions = require("@app/screens/chat/completions")
+local ForgeOpusLock = require("@app/screens/chat/forge_opus_lock")
+local ForgePills = require("@app/screens/chat/forge_pills")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
+local TurnRecovery = require("@app/screens/chat/forge_turn_recovery")
 -- (Loaded with the chat page: captures land on its composer.)
 local Appshots = require("@app/screens/chat/appshots")
 
@@ -783,7 +786,7 @@ local function Composer(): Node
 			end
 		end
 		-- Then Zeron's own (named clear of the agent's).
-		for _, row in ZeronCommands.rows(taken, session_id:get() ~= nil) do
+		for _, row in ZeronCommands.rows(taken, session_id:get() ~= nil, true) do
 			table.insert(slash, row)
 		end
 		given["/"] = slash
@@ -806,6 +809,11 @@ local function Composer(): Node
 		if key and harness and target then
 			Invocations.load(harness, target)
 		end
+	end)
+	-- Words typed read the list once for each agent and place, ahead of
+	-- the first `/` or `$`.
+	ui.effect(function()
+		Invocations.warm(agent(), invocation_target(), shared.text)
 	end)
 	-- What was last searched for: kept, so a reload doesn't search again.
 	local searched = ui.state("chat_mention_searched", nil :: string?)
@@ -1304,6 +1312,27 @@ local function Composer(): Node
 		return question:get() ~= nil or approval:get() ~= nil or route.current:get().name == "settings" or route.current:get().name == "plugin"
 	end, "main")
 
+	-- Forge (turn-recovery): a prompt whose turn showed nothing is back in the
+	-- empty composer, and a turn stopped part-way offers Continue (each said
+	-- under the transcript's last row).
+	TurnRecovery.bind {
+		chat = function(): string?
+			return session_id:get()
+		end,
+		text = shared.text,
+		cargo = shared.cargo,
+		queued = function(): number
+			return #queue:get()
+		end,
+		running = function(): boolean
+			return running:get()
+		end,
+		busy = function(): boolean
+			return editing:get() ~= nil or question:get() ~= nil or approval:get() ~= nil
+		end,
+		send = send,
+	}
+
 	local composer_sizes = ui.state("chat_composer_sizes", nil :: ds.ComposerSizes?)
 	local function composer(): Node
 		return ds.Composer {
@@ -1322,6 +1351,7 @@ local function Composer(): Node
 			keep = "chat",
 			toolbar_id = "composer-toolbar",
 			open_model = shared.open_model,
+			open_where = shared.open_where,
 			model_open = model_open,
 			tray = TRAY,
 			-- ("Scroll to end", while it shows: the trays' pill moves aside.)
@@ -1374,6 +1404,10 @@ local function Composer(): Node
 				local m = default_of(store.catalog:get().models, s.harness)
 				return m and m.value
 			end,
+			-- Forge: a chat locked to Opus 4.8 shows and keeps it.
+			model_lock = ForgeOpusLock(open),
+			-- Forge: the chat's pull request and Slack threads, over its left end.
+			forge_pills = ForgePills(session_id),
 			models = function(): { ds.Model }
 				return store.catalog:get().models
 			end,
@@ -1477,6 +1511,15 @@ local function Composer(): Node
 					-- sent one does (the host's copy has the queued row's id).
 					T.steer(function()
 						store.queue(id, { op = "send", item = item })
+					end, item)
+				end
+			end,
+			-- Forge (queue-send-now): the turn stopped for it.
+			on_queue_now = function(item: string)
+				local id = session_id:peek()
+				if id then
+					T.steer(function()
+						store.queue(id, { op = "now", item = item })
 					end, item)
 				end
 			end,

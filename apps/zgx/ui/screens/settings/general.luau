@@ -16,6 +16,9 @@ local search = require("@app/screens/settings/search")
 local visits = require("@app/screens/settings/visits")
 local chat = require("@app/screens/chat/store")
 local language = require("@app/screens/language")
+local TitleFrequency = require("@app/screens/settings/title_frequency")
+-- Forge: Link previews (link-previews).
+local LinkPreviews = require("@app/screens/settings/forge_link_previews")
 
 local M = {}
 
@@ -25,13 +28,14 @@ M.TITLE = "General"
 search.index(M.ID, ui.t("settings.general.title"), ui.t("settings.general.terms"), {
 	{ key = "language", title = ui.t("settings.general.language.label"), terms = ui.t("settings.general.language.terms") },
 	{ key = "send_with", title = ui.t("settings.general.send_with.label"), terms = ui.t("settings.general.send_with.terms") },
-	{ key = "compact_mode", title = ui.t("settings.general.compact_mode.label"), terms = ui.t("settings.general.compact_mode.terms") },
 	{ key = "escape_stops", title = ui.t("settings.general.escape_stops.label"), terms = ui.t("settings.general.escape_stops.terms") },
 	{ key = "close_panel", title = ui.t("settings.general.close_panel.label"), terms = ui.t("settings.general.close_panel.terms") },
+	{ key = "link_previews", title = ui.t("settings.general.link_previews.label"), terms = ui.t("settings.general.link_previews.terms") },
 	{ key = "keep_running", title = ui.t("settings.general.keep_running.label"), terms = ui.t("settings.general.keep_running.terms") },
 	{ key = "hide_emails", title = ui.t("settings.general.hide_emails.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.hide_emails.terms") },
 	{ key = "keep_chats_local", title = ui.t("settings.general.keep_chats_local.label"), section = ui.t("settings.general.privacy"), terms = ui.t("settings.general.keep_chats_local.terms") },
 	{ key = "thread_naming", title = ui.t("settings.general.thread_naming.label"), terms = ui.t("settings.general.thread_naming.terms") },
+	{ key = "title_frequency", title = ui.t("settings.general.title_frequency.label"), terms = ui.t("settings.general.title_frequency.terms") },
 	{ key = "worktrees", title = ui.t("settings.general.worktrees.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.worktrees.terms") },
 	{ key = "commit_credit", title = ui.t("settings.general.commit_credit.label"), section = ui.t("settings.general.git"), terms = ui.t("settings.general.commit_credit.terms") },
 })
@@ -97,6 +101,7 @@ local function load_all()
 	load("credit", "GetCommitCredit", credit)
 	load("worktrees", "GetWorktreeSettings", worktrees)
 	load("titles", "GetTitleSettings", titles)
+	TitleFrequency.load()
 	load("background", "GetBackgroundSettings", background)
 end
 
@@ -262,11 +267,8 @@ function M.view(): Node
 					end,
 					control = ds.Select { value = prefs.send_with, name = ui.t("settings.general.send_with.label"), w = 128, options = prefs.SEND_WITH },
 				}),
-				row("compact_mode", {
-					label = ui.t("settings.general.compact_mode.label"),
-					description = ui.t("settings.general.compact_mode.description"),
-					control = ds.Switch { value = prefs.compact_transcript, label = ui.t("settings.general.compact_mode.label") },
-				}),
+				-- (Forge: Compact mode is Summary, one of four levels in
+				-- Appearance → Transcript: screens/settings/forge_density.)
 				row("escape_stops", {
 					label = ui.t("settings.general.escape_stops.label"),
 					description = ui.t("settings.general.escape_stops.description"),
@@ -277,6 +279,9 @@ function M.view(): Node
 					description = ui.t("settings.general.close_panel.description"),
 					control = ds.Switch { value = prefs.close_panel_with_last_tab, label = ui.t("settings.general.close_panel.label") },
 				}),
+				-- Forge: bare addresses in the draft as chips saying the
+				-- page's title (screens/settings/forge_link_previews).
+				row("link_previews", LinkPreviews.row()),
 				row("keep_running", {
 					label = ui.t("settings.general.keep_running.label"),
 					description = function()
@@ -330,6 +335,7 @@ function M.view(): Node
 					end,
 					control = naming(),
 				}),
+				row("title_frequency", TitleFrequency.row(says)),
 			},
 		},
 		ds.Settings.Section {

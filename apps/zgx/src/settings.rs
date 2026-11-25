@@ -92,6 +92,9 @@ const ENGINE_METHODS: &[&str] = &[
     "SetWorktreeSettings",
     "GetTitleSettings",
     "SetTitleSettings",
+    // How often a thread is named again (crates/engine/src/title_frequency.rs).
+    "GetTitleFrequency",
+    "SetTitleFrequency",
     "GetNativeSubagents",
     "SetNativeSubagents",
     "GetCodeMode",
@@ -288,6 +291,11 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     // A session's chime, the shipping app's own: "done", "request" (an
     // agent waiting on you) or "attention" (failed, or the connection gone).
     host.action("sound.play", |kind| {
+        // Forge (sound-pack): Cuelume's version while its pack is on, and
+        // nothing under `ZERON_DISABLE_SOUND`.
+        if crate::forge_sounds::play_session(&text(&kind)) {
+            return;
+        }
         let data: &'static [u8] = match text(&kind).as_str() {
             "done" => SOUND_DONE,
             "request" => SOUND_REQUEST,
@@ -465,10 +473,24 @@ fn ui_settings_path() -> Option<std::path::PathBuf> {
     engine::get().ipc_endpoint().map(|(_, dir)| dir.join("ui-settings.json"))
 }
 
+/// Whether Settings → Notifications has desktop banners on: the engine's
+/// rule for its own (on until switched off, and on when the file can't be
+/// read), for a banner this app posts itself (src/agent_tools).
+pub(crate) fn desktop_banners() -> bool {
+    ui_settings_path().is_none_or(|path| banners_on(read_settings_at(&path)))
+}
+
+fn banners_on(settings: Result<Option<Json>, ()>) -> bool {
+    match settings {
+        Ok(Some(prefs)) => prefs[BANNERS].as_bool().unwrap_or(true),
+        Ok(None) | Err(()) => true,
+    }
+}
+
 /// The file as it stands: `None` when there is none yet; an error when it
 /// is there but isn't a JSON object (or can't be read), so a write never
 /// replaces the shipping app's settings with ours alone.
-fn read_settings_at(path: &std::path::Path) -> Result<Option<Json>, ()> {
+pub(crate) fn read_settings_at(path: &std::path::Path) -> Result<Option<Json>, ()> {
     let bytes = match std::fs::read(path) {
         Ok(bytes) => bytes,
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -487,7 +509,7 @@ fn write_ui_settings(changes: serde_json::Map<String, Json>) -> Result<(), ()> {
     write_settings_at(&ui_settings_path().ok_or(())?, changes)
 }
 
-fn write_settings_at(path: &std::path::Path, changes: serde_json::Map<String, Json>) -> Result<(), ()> {
+pub(crate) fn write_settings_at(path: &std::path::Path, changes: serde_json::Map<String, Json>) -> Result<(), ()> {
     let mut prefs = read_settings_at(path)?.unwrap_or_else(|| json!({}));
     let object = prefs.as_object_mut().ok_or(())?;
     for (key, value) in changes {
@@ -846,6 +868,15 @@ fn snake(item: &Json) -> Json {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Settings → General → "Rename threads" reads and writes the engine's
+    // re-title frequency through `settings.engine`.
+    #[test]
+    fn the_title_frequency_is_one_of_settings_engine_methods() {
+        for method in ["GetTitleFrequency", "SetTitleFrequency"] {
+            assert!(ENGINE_METHODS.contains(&method), "{method}");
+        }
+    }
 
     // Registering is everything short of sounding: the System Sound server
     // opens and accepts every sound zgx plays, from the file it's played

@@ -436,6 +436,8 @@ let streamedText = false;
 const activeTools = new Set();
 function mapUpdate(u, parent) {
   if (!u || typeof u !== "object") return;
+  if (!parent && u.type === "turn-ended") awaitingBackground = true;
+  else if (!parent && /^(text|thinking)-delta$|^tool-call-started$/.test(u.type)) awaitingBackground = false;
   const tag = parent ? { parent } : {};
   // Tools, reasoning and step boundaries close the message being written;
   // token counts and the like stream alongside it.
@@ -547,11 +549,18 @@ let preempting = false;
 // The run a steer cancelled: its late stream updates must not leak into the
 // steer's reply.
 let preemptedRun = null;
+// The model ended its turn but the run stays open on background subagents.
+// Cancelling there does not reach the SDK's wait, so a steer goes in natively
+// and the SDK runs it as the next turn.
+let awaitingBackground = false;
 // Tests of the native SDK steering path disable preemption.
 const NATIVE_STEER_ONLY = process.env.ZERON_CURSOR_NATIVE_STEER_ONLY === "1";
+// A chat-title request: text only, with no tools, MCP servers or Cursor
+// settings (plugins, ~/.cursor/mcp.json) loaded.
+const TITLE_ONLY = process.env.ZERON_CURSOR_TITLE_ONLY === "1";
 function preemptForSteer() {
   if (NATIVE_STEER_ONLY) return false;
-  if (!turnActive || !run || activeTools.size || preempting || interrupted || stopping || closing) return false;
+  if (!turnActive || !run || activeTools.size || awaitingBackground || preempting || interrupted || stopping || closing) return false;
   preempting = true;
   preemptedRun = run;
   run.cancel().catch(() => {});
@@ -718,6 +727,7 @@ function abandonSilentTurn(watch, pending) {
 
 async function sendTurn(prompt, ready, accepted, images, watch) {
   turnActive = true;
+  awaitingBackground = false;
   if (closing) return;
   try {
     prompt = await preserveInterruptedContext(prompt);
@@ -840,6 +850,21 @@ function modelSelection(msg) {
   return params.length ? { id, params } : { id };
 }
 
+// Zeron's Settings → MCP servers arrive as ACP descriptors (name/value lists,
+// secrets already resolved); the SDK wants plain maps keyed by server name.
+function userMcpServers(descriptors) {
+  const pairs = list => Object.fromEntries((list ?? []).map(({ name, value }) => [name, value]));
+  const servers = {};
+  for (const d of descriptors ?? []) {
+    if (!d?.name) continue;
+    servers[d.name] = d.url
+      ? { type: d.type === "sse" ? "sse" : "http", url: d.url, headers: pairs(d.headers) }
+      : { type: "stdio", command: d.command, args: d.args ?? [], env: pairs(d.env),
+          ...(d.cwd ? { cwd: d.cwd } : {}) };
+  }
+  return servers;
+}
+
 async function start(msg) {
   if (Number.isFinite(msg.imageBudget) && msg.imageBudget >= 0) imageBudget = msg.imageBudget;
   // setTimeout fires at once past 2^31-1 ms; clamp to it (about 24 days).
@@ -857,7 +882,7 @@ async function start(msg) {
   const local = {
     cwd: msg.cwd || process.cwd(),
     enableAgentRetries: true,
-    settingSources: ["user", "team", "mdm", "plugins"],
+    settingSources: TITLE_ONLY ? [] : ["user", "team", "mdm", "plugins"],
   };
   // Isolated per-run store (see the header above). Resume looks the agent's
   // store up by marker; a markerless (pre-isolation) agent resumes from the
@@ -878,17 +903,21 @@ async function start(msg) {
     runDir = fresh.dir;
   }
   // Zeron's own server plus the plugins' native ones (`extraMcp`); Zeron's
-  // wins a name clash.
+  // wins a name clash. The user's servers (Settings → MCP) sit under both.
   const servers = [...(msg.extraMcp ?? []), ...(msg.mcp ? [msg.mcp] : [])];
+  const mcpServers = TITLE_ONLY ? {} : {
+    ...userMcpServers(msg.userMcp),
+    ...Object.fromEntries(servers.map(server => [server.name, {
+      type: "stdio", command: server.command, args: server.args, env: server.env,
+    }])),
+  };
   const options = {
     model,
-    ...(servers.length ? { mcpServers: Object.fromEntries(servers.map(server => [server.name, {
-      type: "stdio", command: server.command, args: server.args, env: server.env,
-    }])) } : {}),
+    ...(Object.keys(mcpServers).length ? { mcpServers } : {}),
     // askQuestion has no public answer channel in this SDK (SDKRequestMessage
     // carries only a request id) — a question would block the run forever.
     // generateImage has nowhere to land in a zeron session (ACP parity).
-    disallowedTools: ["askQuestion", "generateImage"],
+    ...(TITLE_ONLY ? { tools: [] } : { disallowedTools: ["askQuestion", "generateImage"] }),
     local,
   };
   try {

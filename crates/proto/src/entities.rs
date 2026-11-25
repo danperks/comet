@@ -99,6 +99,11 @@ pub struct Device {
 impl Device {
     pub fn supports(&self, capability: &str) -> bool {
         self.capabilities.iter().any(|value| value == capability)
+            || crate::forge_host::implied_capability(
+                self.version.as_deref(),
+                &self.capabilities,
+                capability,
+            )
     }
 }
 
@@ -275,7 +280,18 @@ pub struct Chat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub source_context: Option<ConversationSourceContext>,
     pub config: Option<ChatConfig>,
+    /// A provider or model picked while a turn was running. The live turn
+    /// keeps its provider; the host makes this the chat's `config` as the
+    /// next user turn starts (`capabilities::NEXT_TURN_CONFIG_V1`). Cleared
+    /// by any pick made between turns.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub next_config: Option<ChatConfig>,
     pub last_message_preview: Option<String>,
+    /// Who wrote `last_message_preview`: the user's prompt or the assistant's
+    /// reply. Absent on rows from engines that predate the tag, which readers
+    /// treat as "unknown" — never as a reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_message_author: Option<MessageAuthor>,
     pub last_message_at: Option<DateTime<Utc>>,
     pub created_at: DateTime<Utc>,
     /// Harness-native session id of the chat's latest run — engine-owned resume
@@ -314,9 +330,9 @@ pub struct Chat {
     pub room_gen: Option<u32>,
     /// The chat this one hangs off: the conversation a side chat was forked
     /// from, or the chat whose agent spawned this one through the Zeron MCP
-    /// server. Children stay out of the main sidebar and list under their
-    /// parent instead. Absent for top-level chats; a dangling id (parent
-    /// deleted) is tolerated rather than cascaded.
+    /// server. Children are not their own sessions in the list; when Side
+    /// chats is on they render under this parent. Absent for top-level chats;
+    /// a dangling id (parent deleted) is tolerated rather than cascaded.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub parent_chat_id: Option<String>,
     /// What a child (`parent_chat_id`) is to its parent: a side chat the
@@ -405,6 +421,34 @@ where
 {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.as_ref().and_then(serde_json::Value::as_str).and_then(ChildKind::parse))
+}
+
+/// Author of a chat's last persisted message (`Chat::last_message_author`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum MessageAuthor {
+    User,
+    Assistant,
+}
+
+impl MessageAuthor {
+    /// The wire spelling, for registry rows written field by field.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+        }
+    }
+
+    /// Inverse of [`Self::as_str`]; anything else (a newer peer's role) is
+    /// `None`, which readers treat as "unknown".
+    pub fn parse(value: &str) -> Option<Self> {
+        match value {
+            "user" => Some(Self::User),
+            "assistant" => Some(Self::Assistant),
+            _ => None,
+        }
+    }
 }
 
 impl Chat {
@@ -554,6 +598,7 @@ pub(crate) fn indicator_from(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum SessionStatus {
+    #[serde(alias = "planPending")]
     Idle,
     Working,
     AwaitingInput,

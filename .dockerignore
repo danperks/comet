@@ -1,0 +1,24 @@
+# Build context for edge/Dockerfile, the self-host edge and the only image
+# built from this directory (docker-compose.selfhost.yml; on a deploy host,
+# /opt/NAME as scripts/selfhost-deploy.sh lays it out). The Worker imports
+# apps/card-web from outside edge/, so the context is those two trees and
+# nothing else: not target/, not .git, not the deployment's .env.
+*
+!edge
+!apps/card-web
+
+# Installed, built and local state; the image runs its own `npm ci`.
+**/node_modules
+**/.wrangler
+edge/data
+edge/dist
+edge/public
+apps/card-web/dist
+apps/card-web/.compare
+
+# Local secrets (wrangler's .dev.vars, env files).
+**/.env
+**/.env.*
+**/.dev.vars
+**/.dev.vars.*
+**/.DS_Store

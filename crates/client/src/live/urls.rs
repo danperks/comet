@@ -38,6 +38,8 @@ pub(crate) fn registry_ws(edge: &str, org_id: &str, token: &str, device_id: &str
     )
 }
 
+/// `caps=live`: this puller applies the body's `live` map itself (the WS
+/// hello's `caps` twin); without it the room folds liveness into the rows.
 /// `relay`: this client runs the relay layer. A beat without it marks the device as
 /// one that can't follow, and holds the whole account's chats on stored rows.
 pub(crate) fn registry_rows(
@@ -48,7 +50,7 @@ pub(crate) fn registry_rows(
     relay: bool,
 ) -> String {
     let mut url = format!(
-        "{}/registry/{}/rows?device={}&beat=1",
+        "{}/registry/{}/rows?device={}&beat=1&caps=live",
         edge.trim_end_matches('/'),
         encode(org_id),
         encode(device_id)
@@ -170,11 +172,11 @@ mod tests {
         );
         assert_eq!(
             registry_rows("https://e.sh", "o", "d", 0, false),
-            "https://e.sh/registry/o/rows?device=d&beat=1"
+            "https://e.sh/registry/o/rows?device=d&beat=1&caps=live"
         );
         assert_eq!(
             registry_rows("https://e.sh", "o", "d", 7, true),
-            "https://e.sh/registry/o/rows?device=d&beat=1&since=7&relay=1"
+            "https://e.sh/registry/o/rows?device=d&beat=1&caps=live&since=7&relay=1"
         );
         assert_eq!(
             chat_rows("https://e.sh", "c", 3, "d", PullReader::Stored),

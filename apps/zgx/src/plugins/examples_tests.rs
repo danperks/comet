@@ -484,6 +484,183 @@ fn github_shows_each_session_s_pull_request_beside_its_title() {
     }
 }
 
+/// A chat on a Forge host (the fork's `forge-prs`): the host stamps its
+/// pull request on the chat rather than answering the checkout's watch, and
+/// its checkout is on a device this Mac's gh can't look at, so it showed no
+/// badge. The engine's resolved stamps (`WatchForgePullRequests`), laid
+/// under what the watches heard as the bridge lays them, are its badge: in
+/// its state, a draft said; a host's own answer wins; gone with its stamp.
+#[test]
+fn github_shows_the_pull_request_a_forge_host_stamped_on_its_chat() {
+    use crate::forge_prs::{laid_over, summaries};
+    let items = vec![builtin("github")];
+    let github = world(json!({ "viewer": "ada", "branches": {} }));
+    let (mut app, _heard) = shell_with(items.clone(), github);
+    assert_eq!(app.error(), None, "the shell with GitHub failed");
+    publish_records(&app, &items);
+    app.frames(30);
+    assert!(!app.target(".github-pr-badge").is_ok(), "nothing known of any chat yet: {}", app.tree());
+    let frame = json!({ "prs": {
+        "b1": { "chatId": "b1", "url": "https://github.com/xai-org/backoffice/pull/431", "number": 431, "state": "merged", "checkedAtMs": 0 },
+        "b2": { "chatId": "b2", "url": "https://github.com/xai-org/backoffice/pull/440", "number": 440, "state": "draft", "checkedAtMs": 0 },
+    } });
+    let forge = summaries(&frame).unwrap();
+    let engine = app.host.shared("plugin.github.github", json_value(&json!({})));
+    // b1's host was asked and said none; b2's wasn't heard at all.
+    let mut said = serde_json::Map::new();
+    said.insert("b1".into(), json!(false));
+    engine.set(json_value(&serde_json::Value::Object(laid_over(&said, &forge))));
+    assert!(app.wait_until(|app| app.tree().contains("Pull request 431, merged")), "{}", app.tree());
+    assert!(app.tree().contains("Pull request 440, draft"), "{}", app.tree());
+    assert!(app.find("#shell-sidebar >> .session-row >> .github-pr-badge >> \"431\"").is_some(), "{}", app.tree());
+    // Its card names it by what it's called (the registry keeps no title).
+    app.hover("#shell-sidebar >> .session-row >> .github-pr-badge >> \"431\"");
+    assert!(app.wait_until(|app| app.find(".session-card >> .github-pr-card-row").is_some()), "{}", app.tree());
+    assert!(app.tree().contains("xai-org/backoffice#431"), "{}", app.tree());
+    // Its host's own watch answers after all: the host's stands.
+    said.insert("b1".into(), json!({ "number": 90, "title": "The host's own", "url": "https://github.com/xai-org/backoffice/pull/90", "state": "open", "base": "main", "head": "feature/pr" }));
+    engine.set(json_value(&serde_json::Value::Object(laid_over(&said, &forge))));
+    assert!(app.wait_until(|app| app.tree().contains("Pull request 90, open") && !app.tree().contains("Pull request 431")), "{}", app.tree());
+    // The stamps gone (a frame with none): b2's badge with them.
+    engine.set(json_value(&serde_json::Value::Object(laid_over(&said, &summaries(&json!({ "prs": {} })).unwrap()))));
+    assert!(app.wait_until(|app| !app.tree().contains("Pull request 440")), "{}", app.tree());
+    assert!(app.tree().contains("Pull request 90, open"));
+    assert_eq!(app.error(), None);
+}
+
+/// A pull request on Origin (`cursor.com/codebase/…`, the fork's
+/// `origin-prs`): the engine resolves a stamped one as it does GitHub's, so
+/// its badge shows the same, in its state. A click opens its page: the
+/// viewer reads through gh, which knows nothing of Origin. GitHub's still
+/// opens in the chat's panel.
+#[test]
+fn github_shows_an_origin_pull_request_s_badge_and_opens_its_page() {
+    use crate::forge_prs::{laid_over, summaries};
+    let items = vec![builtin("github")];
+    let github = world(json!({ "viewer": "ada", "branches": {} }));
+    let (mut app, heard) = shell_with(items.clone(), github);
+    assert_eq!(app.error(), None, "the shell with GitHub failed");
+    publish_records(&app, &items);
+    app.frames(30);
+    let frame = json!({ "prs": {
+        "a1": { "chatId": "a1", "url": "https://cursor.com/codebase/acme/zeron/pull/7", "number": 7, "state": "merged", "checkedAtMs": 0 },
+        "a2": { "chatId": "a2", "url": "https://github.com/acme/zeron/pull/8", "number": 8, "state": "open", "checkedAtMs": 0 },
+    } });
+    let shown = laid_over(&serde_json::Map::new(), &summaries(&frame).unwrap());
+    app.host.shared("plugin.github.github", json_value(&json!({}))).set(json_value(&serde_json::Value::Object(shown)));
+    assert!(app.wait_until(|app| app.tree().contains("Pull request 7, merged") && app.tree().contains("Pull request 8, open")), "{}", app.tree());
+    let of = |heard: &Heard, key: &str| heard.borrow().iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<String>>();
+    // Origin's: its page, no tab.
+    app.click("#shell-sidebar >> .session-row >> .github-pr-badge >> \"7\"");
+    app.frames(5);
+    assert_eq!(of(&heard, "plugin.github.open_url"), ["\"https://cursor.com/codebase/acme/zeron/pull/7\""]);
+    assert!(of(&heard, "plugin.github.open_tab").is_empty(), "the viewer can't read Origin's: {:?}", of(&heard, "plugin.github.open_tab"));
+    assert!(super::surfaces::web_link("https://cursor.com/codebase/acme/zeron/pull/7"), "the host opens it");
+    // GitHub's: the viewer, as ever.
+    app.click("#shell-sidebar >> .session-row >> .github-pr-badge >> \"8\"");
+    app.frames(5);
+    let tabs = of(&heard, "plugin.github.open_tab");
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    assert!(tabs[0].contains("https://github.com/acme/zeron/pull/8"), "{tabs:?}");
+    assert_eq!(of(&heard, "plugin.github.open_url").len(), 1);
+    assert_eq!(app.error(), None);
+}
+
+/// The open chat's pull request over its composer (the fork's
+/// `composer-pills`, core's `zeron.composer.pills` slot): "PR #42 · Merged"
+/// led by its state's glyph, its title under the pointer, the one the
+/// sidebar's badge shows. A click opens it as the badge does: GitHub's in
+/// the chat's panel, Origin's on its page. It follows the chat shown, and
+/// a chat with none (or no chat) has no pill.
+#[test]
+fn github_puts_the_chat_s_pull_request_over_its_composer() {
+    let items = vec![builtin("github")];
+    let github = world(json!({ "viewer": "ada", "branches": {} }));
+    let (mut app, heard) = shell_with(items.clone(), github);
+    assert_eq!(app.error(), None, "the shell with GitHub failed");
+    publish_records(&app, &items);
+    app.frames(30);
+    let pr = |number: u64, title: &str, url: &str, state: &str| json!({ "number": number, "title": title, "url": url, "state": state, "base": "main", "head": "feature/pr" });
+    let engine = app.host.shared("plugin.github.github", json_value(&json!({})));
+    let mut said = json!({
+        "a1": pr(42, "Plugins: class targets", "https://github.com/acme/zeron/pull/42", "merged"),
+        "a2": pr(7, "", "https://cursor.com/codebase/acme/zeron/pull/7", "draft"),
+    });
+    engine.set(json_value(&said));
+    assert!(app.wait_until(|app| app.tree().contains("Pull request 42, merged")), "{}", app.tree());
+    // A new chat: the slot is there, with nothing in it.
+    assert!(app.find("#chat-composer >> .forge-composer-pills").is_some(), "{}", app.tree());
+    assert!(app.find("#github-composer-pr").is_none(), "no chat, no pill: {}", app.tree());
+    let of = |heard: &Heard, key: &str| heard.borrow().iter().filter(|(k, _)| k == key).map(|(_, v)| v.clone()).collect::<Vec<String>>();
+
+    // Its chat open: the pill, over the composer's left end.
+    app.click("#shell-sidebar >> role:button \"Fix the build\"");
+    assert!(app.wait_until(|app| app.find("#chat-composer >> #github-composer-pr >> \"PR #42 · Merged\"").is_some()), "{}", app.tree());
+    assert!(app.find("#chat-composer >> role:link \"Open pull request 42: Plugins: class targets\"").is_some(), "{}", app.tree());
+    let (pill, composer) = (app.bounds("#github-composer-pr"), app.bounds("#chat-composer"));
+    assert!((pill.x - composer.x).abs() < 1., "from the composer's left edge: {pill:?} {composer:?}");
+    assert!((pill.height - 30.).abs() < 0.5 && (composer.y - (pill.y + pill.height) - 6.).abs() < 1., "the deck's pill's place: {pill:?} {composer:?}");
+    // Its state's glyph, in its state's colour, as it's painted: what it
+    // draws, and its tint.
+    let glyph = |app: &mut TestApp| -> (String, [u8; 3]) {
+        let img = app.target("#github-composer-pr >> role:img").expect("its glyph");
+        app.frames(2);
+        let scene = app.ui.scene.borrow();
+        let mut under = vec![img];
+        let mut at = 0;
+        while at < under.len() {
+            under.extend(scene.children(under[at]).iter().copied());
+            at += 1;
+        }
+        let svg = scene.paint_items().filter(|item| under.contains(&item.id)).map(|item| format!("{:?}", item.kind)).find(|kind| kind.starts_with("Svg")).expect("its glyph painted");
+        let tint = svg.split("tint: Some(Color(").nth(1).expect("its tint").split(',').take(3).map(|c| c.trim().parse::<u8>().unwrap()).collect::<Vec<u8>>();
+        (svg.split("tint:").next().unwrap().to_owned(), [tint[0], tint[1], tint[2]])
+    };
+    let (merged, [r, g, b]) = glyph(&mut app);
+    assert!(b > r && r > g, "merged is violet: {r} {g} {b}");
+    // Under the pointer: its title.
+    assert!(app.find("role:dialog \"Tooltip\" >> \"Plugins: class targets\"").is_none(), "{}", app.tree());
+    app.hover("#github-composer-pr");
+    assert!(app.wait_until(|app| app.find("role:dialog \"Tooltip\" >> \"Plugins: class targets\"").is_some()), "{}", app.tree());
+    // A click: the pull request, in the chat's panel.
+    app.click("#github-composer-pr");
+    app.frames(5);
+    let tabs = of(&heard, "plugin.github.open_tab");
+    assert_eq!(tabs.len(), 1, "{tabs:?}");
+    let tab: serde_json::Value = serde_json::from_str(&tabs[0]).unwrap();
+    assert_eq!((tab["session"].as_str(), tab["kind"].as_str(), tab["data"]["number"].as_f64()), (Some("a1"), Some("github-pr"), Some(42.)), "{tab}");
+    assert_eq!(tab["title"].as_str(), Some("Plugins: class targets"));
+    assert!(super::surfaces::tab(&tab).is_ok(), "the host refuses it: {tab}");
+
+    // As it moves: the same pill, saying so, its glyph its new state's.
+    said["a1"]["state"] = json!("closed");
+    engine.set(json_value(&said));
+    assert!(app.wait_until(|app| app.find("#github-composer-pr >> \"PR #42 · Closed\"").is_some()), "{}", app.tree());
+    let (closed, [r, g, b]) = glyph(&mut app);
+    assert_ne!(closed, merged, "its glyph moved with its state");
+    assert!(r > g && r > b, "closed is the danger red: {r} {g} {b}");
+
+    // Another chat: its own, a draft on Origin; a click opens its page.
+    app.click("#shell-sidebar >> role:button \"Write the docs\"");
+    assert!(app.wait_until(|app| app.find("#github-composer-pr >> \"PR #7 · Draft\"").is_some()), "{}", app.tree());
+    assert!(!app.tree().contains("PR #42"), "{}", app.tree());
+    app.click("#github-composer-pr");
+    app.frames(5);
+    assert_eq!(of(&heard, "plugin.github.open_url"), ["\"https://cursor.com/codebase/acme/zeron/pull/7\""]);
+    assert_eq!(of(&heard, "plugin.github.open_tab").len(), 1, "the viewer can't read Origin's");
+
+    // A chat with no pull request: no pill, and gone with its pull request.
+    app.click("#shell-sidebar >> role:button \"Tidy the tests\"");
+    assert!(app.wait_until(|app| app.find("#github-composer-pr").is_none()), "{}", app.tree());
+    app.click("#shell-sidebar >> role:button \"Write the docs\"");
+    assert!(app.wait_until(|app| app.find("#github-composer-pr").is_some()), "{}", app.tree());
+    engine.set(json_value(&json!({})));
+    assert!(app.wait_until(|app| app.find("#github-composer-pr").is_none()), "{}", app.tree());
+    assert_eq!(app.error(), None);
+    let problems = of(&heard, "plugin.github.problem");
+    assert!(problems.is_empty(), "{problems:?}");
+}
+
 /// GitHub's watch at scale, measured (ignored: `cargo test --release
 /// github_scale -- --ignored --nocapture`; `GITHUB_SCALE_JSON=<path>` writes
 /// the numbers): 500 repositories on this Mac, 1,500 sessions in them

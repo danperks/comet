@@ -24,6 +24,9 @@ pub(crate) struct Ctx<'a> {
     /// Canvas area the current row's formulas take, in points² (reset per
     /// row): a row is one backing store, so its formulas share a budget.
     pub math_area: f32,
+    /// Every pull request a link in the prepared text names, for the
+    /// transcript to look up (`pr_marks`).
+    pub prs: Option<&'a mut Vec<zeron_proto::pr::PrRef>>,
 }
 
 /// Formulas zatex rejected, so preparing their rows again (a rebuild, a
@@ -274,9 +277,9 @@ pub(crate) struct PText {
     /// Spans painted as mention chips (the desktop's file badge: a soft pill
     /// with an icon well at its start), with each one's icon.
     pub badges: Vec<(usize, String)>,
-    /// Spans with a bare icon before their text (a provider's logo), no
-    /// pill: the span's start padding holds it.
-    pub marks: Vec<(usize, String)>,
+    /// Spans with a bare icon before their text (a provider's logo, a pull
+    /// request's state), no pill: the span's start padding holds it.
+    pub marks: Vec<(usize, String, ColorRole)>,
     /// Spans that are inline formulas (an inline box over one U+FFFC), with
     /// each one's layout.
     pub math: Vec<(usize, Arc<zatex::Formula>)>,
@@ -353,6 +356,12 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
     let mut paints = Vec::with_capacity(runs.len());
     let mut links: Vec<String> = Vec::new();
     let mut math = Vec::new();
+    let mut marks = Vec::new();
+    // A PR mark sized to the text, with a hair of space either side.
+    let pr_mark = ctx.typo.px(size * 0.85);
+    // The link the previous run belonged to, so a label split across runs
+    // (`[**#2335**](…)`) gets one mark.
+    let mut open_link: Option<String> = None;
     for run in runs {
         let s = &run.style;
         if s.task.is_some() {
@@ -368,6 +377,20 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
         if content.is_empty() {
             continue;
         }
+        let pr_state = match link.as_deref() {
+            Some(url) if open_link.as_deref() != Some(url) => zeron_proto::pr::parse_pr_url(url)
+                .and_then(|pr| {
+                    let state = super::pr_marks::state(&pr);
+                    if let Some(prs) = ctx.prs.as_deref_mut()
+                        && !prs.contains(&pr)
+                    {
+                        prs.push(pr);
+                    }
+                    state
+                }),
+            _ => None,
+        };
+        open_link = link.clone();
         let link = link.map(|url| {
             let ix = links.iter().position(|l| *l == url).unwrap_or_else(|| {
                 links.push(url);
@@ -381,6 +404,8 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
         // and all, so nothing is lost.
         let formula = if s.math { layout_math(ctx, &content, false, math_size) } else { None };
         let chip = s.code || (s.math && formula.is_none());
+        // Plain link text only: a chip or formula has no room before it.
+        let pr_state = pr_state.filter(|_| formula.is_none() && !chip);
         let style = if chip {
             code
         } else {
@@ -416,13 +441,26 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
                     text.push_str(&content);
                 }
                 Span {
-                    pad_start: if chip { pad } else { 0.0 },
+                    pad_start: if chip {
+                        pad
+                    } else if pr_state.is_some() {
+                        pr_mark + 4.0
+                    } else {
+                        0.0
+                    },
                     pad_end: if chip { pad } else { 0.0 },
                     ..Span::new(start..text.len(), style.id)
                 }
             }
         };
         spans.push(span);
+        if let Some(state) = pr_state {
+            marks.push((
+                spans.len() - 1,
+                super::pr_marks::ICON.to_owned(),
+                super::pr_marks::tint(state),
+            ));
+        }
         let color = if link.is_some() {
             ColorRole::Link
         } else if chip {
@@ -458,7 +496,7 @@ pub(crate) fn prepare_runs(ctx: &mut Ctx, runs: &[InlineRun], kind: TextKind, mu
         links,
         chip: ((lh - chip_h) / 2.0, chip_h),
         badges: Vec::new(),
-        marks: Vec::new(),
+        marks,
         math,
     }
 }
@@ -643,7 +681,7 @@ fn prepare_table(
     (PTable { cells, align: align.to_vec(), cols }, width * height)
 }
 
-fn syntax_color(kind: zeron_syntax::HighlightKind) -> ColorRole {
+pub(crate) fn syntax_color(kind: zeron_syntax::HighlightKind) -> ColorRole {
     use zeron_syntax::HighlightKind as K;
     match kind {
         K::Comment => ColorRole::SyntaxComment,
@@ -841,11 +879,14 @@ pub(crate) fn place_text(t: &PText, x: f32, y: f32, width: f32, out: Option<&mut
                 out.fill(x + f.x, text_top + t.chip.0, f.width, t.chip.1, 5.0, ColorRole::InlineCodeBackground);
             }
             if f.range.start == span.range.start
-                && let Some((_, icon)) = t.marks.iter().find(|(span, _)| *span == f.span)
+                && let Some((_, icon, color)) = t.marks.iter().find(|(span, ..)| *span == f.span)
             {
                 let size = (span.pad_start - 4.0).max(0.0);
                 out.widget(
-                    WidgetKind::Icon { name: icon.clone(), color: ColorRole::TextSecondary },
+                    WidgetKind::Icon {
+                        name: icon.clone(),
+                        color: *color,
+                    },
                     (x + f.x + 2.0, text_top + (t.lh - size) / 2.0, size, size),
                     None,
                 );

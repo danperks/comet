@@ -620,7 +620,10 @@ end
 -- (A list given as a table may name its rows and headings with messages,
 -- `ui.t`; one from a state or a function names them with strings, read
 -- from messages there: a state holds no message.)
-export type NavItem = { value: any?, label: (string | Message)?, icon: Icon.Name?, tile: { label: string, hue: string?, svg: string? }?, heading: (string | Message)?, class: string? }
+-- (Forge, the Machines page's rows: `note`, quiet words at a row's end, "This
+-- Mac" and "Offline"; `key`, what the row is made again for, where more
+-- than its value can change.)
+export type NavItem = { value: any?, label: (string | Message)?, icon: Icon.Name?, tile: { label: string, hue: string?, svg: string? }?, heading: (string | Message)?, class: string?, note: string?, key: string? }
 export type NavProps = {
 	value: State<any>,
 	-- (A state or a function for pages that come and go: each row stays its
@@ -639,6 +642,8 @@ export type NavProps = {
 	top: number?,
 	-- Standing in a card: no hairline at rest, only under the pointer at its edge.
 	card: boolean?,
+	-- (Forge: what the rows are, where they aren't settings' pages: "Machines".)
+	label: (string | Message)?,
 	-- Rows over `head`, always shown ("Back").
 	lead: { NavItem }?,
 	-- Over the rows, under the strip and `lead` (a search field).
@@ -710,6 +715,9 @@ function M.Nav(props: NavProps): Node
 					elseif item.icon then ui.div { shrink = 0, y = -0.5, Icon { name = item.icon, size = 16 } }
 					else nil,
 				ui.text { item.label or "", text_size = "$font.size.md" },
+				if item.note
+					then ui.text { item.note, class = "settings-nav-note", grow = 1, min_w = 0, align = "right", truncate = true, text_size = "$font.size.xs", color = "$text.tertiary" }
+					else nil,
 			}
 		end
 	end
@@ -732,7 +740,7 @@ function M.Nav(props: NavProps): Node
 				return row(item, false)
 			end, {
 				key = function(item: NavItem): any
-					return item.value or `heading:{item.heading}`
+					return item.key or item.value or `heading:{item.heading}`
 				end,
 				w_full = true,
 				gap = "$zeron.list.gap",
@@ -745,7 +753,7 @@ function M.Nav(props: NavProps): Node
 			w_full = true,
 			gap = "$zeron.list.gap",
 			role = "tablist",
-			label = locale.t("ds.settings.nav.pages"),
+			label = props.label or locale.t("ds.settings.nav.pages"),
 			focus_group = "vertical",
 			table.unpack(rows),
 		}

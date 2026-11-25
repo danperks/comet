@@ -302,7 +302,9 @@ local function run(r: any)
 	if r.kind == "open" then
 		local to = r.value
 		if to == "home" then
-			route.new_chat(nil)
+			-- (Forge, draft chats: the page as it stands; a plugin doesn't
+			-- park what's typed there.)
+			route.new_chat(nil, nil, true)
 		elseif type(to) == "table" and type(to.session) == "string" then
 			route.open_session(to.session)
 		elseif type(to) == "table" and type(to.settings) == "string" and to.settings ~= "account" then

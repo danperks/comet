@@ -10,8 +10,14 @@ use std::sync::{
 };
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
-use zeron_proto::voice::{VoicePhase, VoiceRejection, VoiceRole, VoiceWork, remote::Sdp};
-use zeron_voice_session::{VoiceMediaEndpoint, VoiceView};
+use zeron_proto::voice::{
+    VoicePhase, VoiceProviderId, VoiceRejection, VoiceRole, VoiceWork, remote::Sdp,
+};
+use zeron_voice_session::{VoiceMedia, VoiceMediaEndpoint, VoiceView, WebRtcMedia};
+
+/// The provider phone calls use. The platform's media is WebRTC, so only a
+/// provider with that transport fits without new platform media.
+const PROVIDER: VoiceProviderId = VoiceProviderId::Codex;
 
 #[derive(Clone, Copy, uniffi::Enum)]
 pub enum VoiceMediaOperation {
@@ -128,10 +134,11 @@ pub trait VoiceSessionListener: Send + Sync {
 pub fn voice_host_capability() -> String {
     zeron_proto::voice::remote::CAPABILITY.into()
 }
-/// Codex voice styles to offer before a host reports its own.
+/// Voice styles to offer before a host reports its own.
 #[uniffi::export]
 pub fn default_voice_styles() -> Vec<String> {
-    zeron_proto::voice::DEFAULT_VOICES
+    PROVIDER
+        .default_voices()
         .iter()
         .map(|voice| (*voice).to_owned())
         .collect()
@@ -227,23 +234,6 @@ impl VoiceMediaEndpoint for PlatformMedia {
             .await
             .map(|_| ())
     }
-    async fn offer(&self) -> Result<Sdp, VoiceRejection> {
-        Sdp::new(
-            self.request(VoiceMediaOperation::Offer, None, true)
-                .await?
-                .sdp
-                .ok_or(VoiceRejection::Protocol)?,
-        )
-    }
-    async fn apply_answer(&self, answer: Sdp) -> Result<(), VoiceRejection> {
-        self.request(
-            VoiceMediaOperation::ApplyAnswer,
-            Some(answer.expose().into()),
-            true,
-        )
-        .await
-        .map(|_| ())
-    }
     async fn set_muted(&self, muted: bool) -> Result<(), VoiceRejection> {
         self.request(VoiceMediaOperation::SetMuted, None, muted)
             .await
@@ -269,6 +259,26 @@ impl VoiceMediaEndpoint for PlatformMedia {
             sdp: None,
             muted: true,
         });
+    }
+}
+#[async_trait::async_trait]
+impl WebRtcMedia for PlatformMedia {
+    async fn offer(&self) -> Result<Sdp, VoiceRejection> {
+        Sdp::new(
+            self.request(VoiceMediaOperation::Offer, None, true)
+                .await?
+                .sdp
+                .ok_or(VoiceRejection::Protocol)?,
+        )
+    }
+    async fn apply_answer(&self, answer: Sdp) -> Result<(), VoiceRejection> {
+        self.request(
+            VoiceMediaOperation::ApplyAnswer,
+            Some(answer.expose().into()),
+            true,
+        )
+        .await
+        .map(|_| ())
     }
 }
 
@@ -397,7 +407,7 @@ impl CoreClient {
                     .await
                     .map_err(|_| VoiceRejection::RemoteHost)?;
                 let config = zeron_proto::ChatConfig {
-                    harness: zeron_proto::HarnessId::Codex,
+                    harness: PROVIDER.harness(),
                     model: None,
                     reasoning: None,
                     model_options: Default::default(),
@@ -407,7 +417,8 @@ impl CoreClient {
                 };
                 zeron_voice_session::run(
                     control,
-                    platform.clone(),
+                    PROVIDER,
+                    VoiceMedia::WebRtc(platform.clone()),
                     config,
                     voice,
                     cancel.clone(),

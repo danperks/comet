@@ -66,6 +66,8 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
 
     /// Embedded in the iPad split's main column (no sheet chrome).
     private let embedded: Bool
+    /// Seeded from an open chat. Closing it leaves the saved new-session draft alone.
+    private let isolated: Bool
     private var composerRest: NSLayoutConstraint?
     private var backgroundObserver: NSObjectProtocol?
 
@@ -76,16 +78,23 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     /// only when opened on purpose (not the launch page).
     var focusOnAppear: Bool
 
-    init(app: AppModel, prompt: String?, embedded: Bool = false, onCreated: @escaping (String, DraftHandoff?) -> Void) {
+    init(app: AppModel, prompt: String?, embedded: Bool = false, seed: NewSessionDraft? = nil, isolated: Bool = false, onCreated: @escaping (String, DraftHandoff?) -> Void) {
         self.app = app
         self.embedded = embedded
+        self.isolated = isolated
         self.focusOnAppear = !embedded
         self.onCreated = onCreated
-        self.draft = app.lastDraft
+        self.draft = seed ?? app.lastDraft
         super.init(nibName: nil, bundle: nil)
-        // Pick up where the page was left (closed without sending).
-        composer.text = prompt ?? app.newSessionText
-        composer.images = app.newSessionImages
+        // Pick up where the page was left (closed without sending). A chat
+        // opened from another session starts blank.
+        if isolated {
+            composer.text = prompt ?? ""
+            composer.images = []
+        } else {
+            composer.text = prompt ?? app.newSessionText
+            composer.images = app.newSessionImages
+        }
     }
 
     /// A session was created from this page: nothing to keep.
@@ -97,7 +106,7 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
     /// Closed (swipe down, ✕, or replaced in the iPad column) without
     /// sending: keep what was typed and picked for next time.
     private func rememberDraft() {
-        guard !created else { return }
+        guard !created, !isolated else { return }
         app.lastDraft = draft
         app.newSessionText = composer.text
         app.newSessionImages = composer.images
@@ -161,6 +170,9 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         composer.mentionSearch = { [weak self] q in
             guard let self, let p = self.project else { return [] }
             return await self.app.searchFiles(deviceId: p.device, spaceId: p.id, query: q)
+        }
+        composer.chatMentionSearch = { [weak self] q in
+            self.map { ChatMentions.candidates(app: $0.app, query: q, excluding: nil) } ?? []
         }
         composer.onSend = { [weak self] text, images, _ in
             self?.create(text: text, images: images) ?? false ? .sent : .kept
@@ -306,8 +318,15 @@ final class NewSessionViewController: UIViewController, UIGestureRecognizerDeleg
         view.endEditing(true)
     }
 
+    /// The composer and controls outside it (its `@` menu floats in this
+    /// view) keep their taps: dismissing first would hide the menu mid-tap.
     func gestureRecognizer(_ g: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
-        touch.view.map { !$0.isDescendant(of: composer) } ?? true
+        var v = touch.view
+        while let view = v, view !== self.view {
+            if view === composer || view is UIControl { return false }
+            v = view.superview
+        }
+        return true
     }
 
     private var project: ProjectOption? { app.projectOptions.first { $0.id == draft.projectId } }

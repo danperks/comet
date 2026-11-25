@@ -16,7 +16,12 @@ const STREAM_QUEUE_CAP: usize = 256;
 
 enum Pending {
     Call(oneshot::Sender<Result<serde_json::Value, RpcError>>),
-    Stream(mpsc::Sender<serde_json::Value>),
+    Stream {
+        items: mpsc::Sender<serde_json::Value>,
+        /// Drops with the entry, releasing a legacy stream's drop watcher
+        /// (and its sender clone) once the stream ends.
+        _ended: Option<oneshot::Sender<()>>,
+    },
     CheckedStream {
         items: mpsc::Sender<serde_json::Value>,
         ready: Option<oneshot::Sender<Result<(), RpcError>>>,
@@ -44,6 +49,9 @@ pub struct RpcClient {
     closed: tokio::sync::watch::Receiver<bool>,
     /// Why the transport failed, when it did; set before `closed` flips.
     close_reason: Arc<std::sync::OnceLock<String>>,
+    /// Callers may subscribe from a non-tokio executor (the UI's), so stream
+    /// drop watchers spawn on the runtime the client was built on.
+    runtime: tokio::runtime::Handle,
 }
 
 /// Owned stream receiver whose drop immediately cancels the server task.
@@ -128,7 +136,7 @@ impl RpcClient {
                     } => {
                         let _ = ready.send(Err(RpcError::Closed));
                     }
-                    Pending::Stream(_) | Pending::CheckedStream { ready: None, .. } => {}
+                    Pending::Stream { .. } | Pending::CheckedStream { ready: None, .. } => {}
                 }
                 // Stream item receivers end by sender drop.
             }
@@ -141,6 +149,7 @@ impl RpcClient {
             reader,
             closed,
             close_reason: Arc::default(),
+            runtime: tokio::runtime::Handle::current(),
         }
     }
 
@@ -194,8 +203,9 @@ impl RpcClient {
         serde_json::from_value(value).map_err(|e| RpcError::BadParams(e.to_string()))
     }
 
-    /// Legacy streaming request. Cancellation on receiver drop is only detected
-    /// when another item arrives. Prefer `subscribe_scoped` for owned streams.
+    /// Legacy streaming request. Dropping the receiver cancels the stream
+    /// server-side immediately — not on the next item, which an idle stream
+    /// never sends. Prefer `subscribe_scoped` for owned streams.
     pub async fn subscribe(
         &self,
         method: &str,
@@ -203,7 +213,14 @@ impl RpcClient {
     ) -> Result<mpsc::Receiver<serde_json::Value>, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
-        self.shared.lock().insert(id, Pending::Stream(tx));
+        let (ended_tx, ended_rx) = oneshot::channel::<()>();
+        self.shared.lock().insert(
+            id,
+            Pending::Stream {
+                items: tx.clone(),
+                _ended: Some(ended_tx),
+            },
+        );
         self.send(ClientFrame {
             id,
             method: Some(method.into()),
@@ -214,6 +231,30 @@ impl RpcClient {
         .inspect_err(|_| {
             self.shared.lock().remove(&id);
         })?;
+        // Weak: a dropped client drops the entry, which ends this watcher.
+        let shared = Arc::downgrade(&self.shared);
+        let out = self.out.clone();
+        self.runtime.spawn(async move {
+            tokio::select! {
+                () = tx.closed() => {}
+                _ = ended_rx => return,
+            }
+            drop(tx);
+            let Some(shared) = shared.upgrade() else {
+                return;
+            };
+            if shared.lock().remove(&id).is_none() {
+                return;
+            }
+            if let Ok(json) = serde_json::to_string(&ClientFrame {
+                id,
+                method: None,
+                params: serde_json::Value::Null,
+                cancel: true,
+            }) {
+                let _ = out.send(json).await;
+            }
+        });
         Ok(rx)
     }
 
@@ -226,7 +267,13 @@ impl RpcClient {
     ) -> Result<RpcSubscription, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::channel(STREAM_QUEUE_CAP);
-        self.shared.lock().insert(id, Pending::Stream(tx));
+        self.shared.lock().insert(
+            id,
+            Pending::Stream {
+                items: tx,
+                _ended: None,
+            },
+        );
         // Own cancellation before the send, including cancellation while the
         // outbound channel is backpressured.
         let subscription = RpcSubscription {
@@ -310,7 +357,9 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
             }) => {
                 let _ = ready.send(Err(error));
             }
-            Some(Pending::Stream(_)) | Some(Pending::CheckedStream { ready: None, .. }) | None => {
+            Some(Pending::Stream { .. })
+            | Some(Pending::CheckedStream { ready: None, .. })
+            | None => {
                 // Stream errored: the sender drop closes the receiver.
                 tracing::debug!(id, %error, "rpc: stream ended with error");
             }
@@ -341,7 +390,7 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
         // Clone the sender out of the lock: the bounded send must await
         // (backpressure) without holding `shared`.
         let tx = match shared.lock().get(&id) {
-            Some(Pending::Stream(tx)) => Some(tx.clone()),
+            Some(Pending::Stream { items, .. }) => Some(items.clone()),
             Some(Pending::CheckedStream { items, .. }) => Some(items.clone()),
             _ => None,
         };
@@ -349,9 +398,9 @@ async fn route_frame(shared: &Arc<Shared>, out: &mpsc::Sender<String>, frame: Se
             Some(tx) => tx.send(item).await.is_err(),
             None => false,
         };
-        if dead {
-            // Receiver was dropped — cancel server-side and forget the stream.
-            shared.lock().remove(&id);
+        // Receiver was dropped — cancel server-side and forget the stream,
+        // unless a drop watcher already did.
+        if dead && shared.lock().remove(&id).is_some() {
             if let Ok(json) = serde_json::to_string(&ClientFrame {
                 id,
                 method: None,

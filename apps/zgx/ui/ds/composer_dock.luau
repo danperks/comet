@@ -47,6 +47,7 @@ local control = require("@self/control")
 local cargo = require("@self/composer_cargo")
 local locale = require("@self/locale")
 local Grid = require("@self/grid")
+local QueueNow = require("@self/forge_queue_now")
 
 local M = {}
 
@@ -69,6 +70,9 @@ export type Queued = {
 	-- Targets a different provider, model, effort, or model option than the
 	-- chat's current turn: cannot steer mid-turn (Send now interrupts instead).
 	reconfigures: boolean?,
+	-- Forge (queue-send-now): its host sends it now on request, stopping the
+	-- turn (ds/forge_queue_now).
+	now: boolean?,
 }
 export type TodoState = "done" | "doing" | "pending"
 export type Todo = { id: string, text: string, state: TodoState }
@@ -131,6 +135,9 @@ export type Props = {
 	-- (Send now); with none running, it's simply next (Send next).
 	turn_running: (() -> boolean)?,
 	on_queue_send: ((id: string) -> ())?,
+	-- Forge (queue-send-now): a row sent now, stopping the turn that runs
+	-- (its "Send now (interrupt)", beside Edit, while one does).
+	on_queue_now: ((id: string) -> ())?,
 	on_queue_edit: ((id: string) -> ())?,
 	on_queue_remove: ((id: string) -> ())?,
 	on_queue_reorder: ((from: number, to: number) -> ())?,
@@ -968,6 +975,21 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 				gap = "$zeron.space.hair",
 				items = "center",
 				opacity = ui.tween(ui.computed(quiet_when), { duration = 120 }),
+				-- Forge (queue-send-now): the turn stopped for this one.
+				ui.show(function(): boolean
+					return props.on_queue_now ~= nil and props.live ~= nil and props.live() and QueueNow.sendable(now())
+				end, IconButton {
+					icon = "fast-tier",
+					label = locale.t("ds.composer_dock.forge_send_now"),
+					tooltip = locale.s("ds.composer_dock.forge_send_now"),
+					size = "sm",
+					tone = "quiet",
+					on_click = function()
+						if props.on_queue_now then
+							props.on_queue_now(q.id)
+						end
+					end,
+				}),
 				IconButton {
 					icon = "pen",
 					label = locale.t("ds.composer_dock.edit"),

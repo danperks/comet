@@ -1,7 +1,7 @@
 //! [`Client`] — the account-scoped root object.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::Duration;
 
@@ -26,11 +26,20 @@ use crate::session::{HostCapabilities, OutgoingAttachment, RoomState, SessionCor
 use crate::workspace::{SearchHit, WorkspaceSnapshot, WorkspaceStore};
 use crate::{lock, now_ms, read, write};
 
+pub mod agent_notify;
+pub mod host_bridge;
+
 /// Attachment read cache budget.
 const ATTACHMENT_CACHE_BYTES: usize = 48 * 1024 * 1024;
 /// Time-driven re-derivation cadence (staleness, presence, send grace).
 const TICK: Duration = Duration::from_secs(1);
-/// Detached sessions kept warm (doc + room) before the least recently used
+/// The workspace view is re-derived from the clock alone every this many
+/// ticks. Deriving walks every chat row; every other change (registry
+/// events, presence, send states) re-derives on its own event, so the
+/// timer only has to catch minute labels and the 45 s staleness flips.
+const REDERIVE_TICKS: u64 = 5;
+/// Detached sessions kept warm (doc in memory; the room closes on its own
+/// after [`crate::session::ROOM_LINGER_MS`]) before the least recently used
 /// is evicted. On-screen sessions, streaming ones and ones with unadopted
 /// sends are never evicted.
 pub const WARM_SESSION_CAP: usize = 6;
@@ -99,6 +108,8 @@ pub(crate) struct ClientInner {
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
     /// When the app last went to the background.
     backgrounded_at: Mutex<Option<std::time::Instant>>,
+    /// Timer ticks so far (see `REDERIVE_TICKS`).
+    ticks: AtomicU64,
 }
 
 impl Drop for ClientInner {
@@ -182,6 +193,12 @@ impl ClientInner {
     /// Live: registry rows/acks applied (or (re)joined).
     pub(crate) fn registry_changed(self: &Arc<Self>) {
         let Some(live) = self.live() else { return };
+        // A cold chat the server un-archived: its session row is still on
+        // disk; load it so the row derives with its status.
+        let warm = self.workspace.mutate(|doc| doc.take_warm_requests());
+        if !warm.is_empty() {
+            self.workspace.warm_chats(&warm);
+        }
         let posture = live.registry_posture();
         if posture.synced {
             self.synced.store(true, Ordering::Release);
@@ -204,10 +221,32 @@ impl ClientInner {
         self.recompute_workspace();
         self.reconcile_change_request_watches();
         // New rows may flip a chat's roomGen / host: attach rooms.
+        self.reconcile_rooms();
+        // Hosts publish each room's head on the chat row: anything that
+        // moved past the local copy is fetched as a small tail.
+        live.catchup.schedule();
+    }
+
+    /// Open the rooms sessions want and close the ones nobody needs (view
+    /// gone past the linger, sends acked, backgrounded). Rooms are the only
+    /// per-chat sockets; everything else rides the registry.
+    pub(crate) fn reconcile_rooms(self: &Arc<Self>) {
+        if self.live().is_none() {
+            return;
+        }
+        let now = now_ms();
         for core in self.cores() {
-            core.ensure_room(self);
+            core.reconcile_room(self, now);
             core.refresh_relay(self);
         }
+    }
+
+    /// Rooms with own writes still awaiting the server's ack.
+    pub(crate) fn rooms_with_pending_pushes(&self) -> usize {
+        self.cores()
+            .iter()
+            .filter(|core| core.room().is_some_and(|room| room.has_pending_pushes()))
+            .count()
     }
 
     /// What a connect waits on before it dials: see [`crate::live::path_gate`].
@@ -226,10 +265,24 @@ impl ClientInner {
     /// Live: a presence beat arrived (or the local beat ticked).
     pub(crate) fn presence_changed(self: &Arc<Self>) {
         let Some(live) = self.live() else { return };
+        let mut flipped = false;
         if let Some(presence) = live.presence() {
+            let before = self.workspace.presence();
+            let now = now_ms();
+            let fresh = |at: i64| now - at < crate::connectivity::PRESENCE_FRESH_MS;
+            flipped = presence.len() != before.len()
+                || presence
+                    .iter()
+                    .any(|(device, at)| before.get(device).is_none_or(|b| fresh(*b) != fresh(*at)));
             self.adopt_presence(live, presence);
         }
-        self.recompute_workspace();
+        // A beat that keeps every device as fresh as before changes nothing
+        // the view shows; the periodic tick still catches devices going
+        // stale. Deriving walks every chat row, and each device beats every
+        // 15 s.
+        if flipped {
+            self.recompute_workspace();
+        }
     }
 
     /// Store new presence, and wake whatever waits on a device that's back. Every
@@ -249,6 +302,13 @@ impl ClientInner {
         self.recompute_connectivity();
     }
 
+    /// A host's liveness beat moved `updatedAt` on some session rows in the
+    /// replica (memory only — not a registry change: nothing to persist or
+    /// push). Re-derive so the staleness gate keeps "Working" lit.
+    pub(crate) fn liveness_changed(self: &Arc<Self>) {
+        self.recompute_workspace();
+    }
+
     /// PR-status streams for every active chat with a branch (per
     /// `(device, repo root, branch)`), only while foregrounded.
     pub(crate) fn reconcile_change_request_watches(self: &Arc<Self>) {
@@ -258,10 +318,14 @@ impl ClientInner {
             return;
         }
         let (state, _) = self.workspace.state();
+        // Only chats active in the last 48 hours: watching every chat kept
+        // each one's git inspection running on its host forever.
+        let since = chrono::Utc::now() - chrono::Duration::hours(48);
         let targets = state
             .chats
             .iter()
             .filter(|c| !c.archived && c.parent_chat_id.is_none())
+            .filter(|c| c.last_message_at.unwrap_or(c.created_at) >= since)
             .filter_map(|c| {
                 let source = c.source_context.as_ref()?;
                 let branch = source.branch.trim();
@@ -306,6 +370,7 @@ impl ClientInner {
     }
 
     pub(crate) fn mark_seen(self: &Arc<Self>, chat_id: &str) {
+        self.workspace.warm_chats(&[chat_id.to_owned()]);
         let _ = self.registry_write(|doc| doc.set_chat_seen(chat_id, Utc::now()));
     }
 
@@ -412,7 +477,14 @@ impl ClientInner {
         let Some(device) = workspace.device(device_id) else {
             return HostCapabilities::default();
         };
-        let has = |cap: &str| device.capabilities.iter().any(|c| c == cap);
+        let has = |cap: &str| {
+            device.capabilities.iter().any(|c| c == cap)
+                || zeron_proto::forge_host::implied_capability(
+                    device.version.as_deref(),
+                    &device.capabilities,
+                    cap,
+                )
+        };
         let mid_turn_steering = harness.and_then(|harness| {
             lock(&self.harness_catalogs)
                 .get(device_id)
@@ -432,6 +504,7 @@ impl ClientInner {
                 .is_some_and(|v| v >= QUEUED_ATTACHMENTS_MIN),
             mid_turn_steering,
             provider_switch: has(capability::PROVIDER_SWITCH_V1),
+            next_turn_config: has(capability::NEXT_TURN_CONFIG_V1),
             attachment_store: has(capability::ATTACHMENT_STORE_V1),
         }
     }
@@ -558,7 +631,9 @@ impl ClientInner {
         }
     }
 
-    fn tick(self: &Arc<Self>) {
+    /// `periodic`: the 1 Hz timer, which re-derives the workspace only
+    /// every `REDERIVE_TICKS`; a foreground return always re-derives.
+    fn tick(self: &Arc<Self>, periodic: bool) {
         if let Some(live) = self.live() {
             if let Some(presence) = live.presence() {
                 self.adopt_presence(live, presence);
@@ -572,17 +647,20 @@ impl ClientInner {
             live.check_registry_liveness(peers_known);
         }
         self.recompute_connectivity();
-        self.recompute_workspace();
+        if !periodic || self.ticks.fetch_add(1, Ordering::AcqRel) % REDERIVE_TICKS == 0 {
+            self.recompute_workspace();
+        }
         for core in self.cores() {
             if core.has_pending_sends() {
                 core.refresh();
             }
-            core.refresh_relay(self);
             // An empty transcript's patience runs out with no event to say so.
             if core.view_attached() {
                 core.recompute_composer(self);
             }
         }
+        // Lingers expire and sends get acked on no event of their own.
+        self.reconcile_rooms();
         self.follow_cloud_stages();
     }
 
@@ -768,10 +846,10 @@ impl Client {
             (registry, None)
         } else {
             let (store, registry) = LiveBackend::open(&config.data_dir, &config.device_id)?;
-            (registry, Some(store))
+            (registry, Some(Arc::new(store)))
         };
         let inner = Arc::new(ClientInner {
-            workspace: WorkspaceStore::new(registry),
+            workspace: WorkspaceStore::new(registry, store.clone()),
             events: events.clone(),
             tokens,
             attachment_cache: AttachmentCache::new(ATTACHMENT_CACHE_BYTES),
@@ -798,6 +876,7 @@ impl Client {
             remote_terminals: Default::default(),
             terminals_wake: Arc::new(tokio::sync::Notify::new()),
             backgrounded_at: Mutex::new(None),
+            ticks: AtomicU64::new(0),
             credentials: credentials.clone(),
             config,
         });
@@ -845,7 +924,7 @@ impl Client {
                     return;
                 };
                 if inner.foreground.load(Ordering::Acquire) {
-                    inner.tick();
+                    inner.tick(true);
                 }
             }
         });
@@ -894,6 +973,21 @@ impl Client {
 
     // ── workspace reads ────────────────────────────────────────────────────
 
+    /// Bring archived chats into the derived workspace. Their rows stay on
+    /// disk until a screen needs them (the archive list, a search over
+    /// everything); afterwards [`Self::workspace`] carries them like any
+    /// other row. Cheap once warm.
+    pub fn warm_archive(&self) {
+        if self.inner.workspace.warm_archived() {
+            self.inner.recompute_workspace();
+        }
+    }
+
+    /// Whether archived chats are still cold ([`Self::warm_archive`]).
+    pub fn has_cold_archive(&self) -> bool {
+        self.inner.workspace.has_cold()
+    }
+
     /// O(1): the current derived workspace.
     pub fn workspace(&self) -> Arc<WorkspaceSnapshot> {
         self.inner.workspace.snapshot()
@@ -908,8 +1002,23 @@ impl Client {
         self.inner.workspace.chat(chat_id).and_then(|c| c.config)
     }
 
+    /// Search every chat, archived ones included (they are warmed first).
     pub fn search(&self, query: &str, limit: usize) -> Vec<SearchHit> {
+        if !query.trim().is_empty() {
+            self.warm_archive();
+        }
         self.workspace().search(query, limit)
+    }
+
+    /// Bring one cold chat into the derived workspace (an archived chat
+    /// reached by id). `true` when it was cold and is now warm.
+    pub fn warm_chat(&self, chat_id: &str) -> bool {
+        if self.inner.workspace.warm_chats(&[chat_id.to_owned()]) {
+            self.inner.recompute_workspace();
+            true
+        } else {
+            false
+        }
     }
 
     // ── workspace writes ───────────────────────────────────────────────────
@@ -968,7 +1077,9 @@ impl Client {
             checkout_id: None,
             source_context: None,
             config: new.config,
+            next_config: None,
             last_message_preview: None,
+            last_message_author: None,
             last_message_at: None,
             created_at: now,
             harness_session_id: None,
@@ -1057,6 +1168,9 @@ impl Client {
         chat_id: &str,
         f: impl FnOnce(&mut RegistryDoc) -> std::result::Result<bool, zeron_doc::DocError>,
     ) -> Result<()> {
+        // A cold (archived) chat's row comes into memory first, so the
+        // write shows in the overlay at once (unarchive, rename, …).
+        self.inner.workspace.warm_chats(&[chat_id.to_owned()]);
         if self.inner.registry_write(f)? {
             Ok(())
         } else {
@@ -1064,12 +1178,17 @@ impl Client {
         }
     }
 
+    /// Archive a chat. An Agent's coordinator takes the Agent with it, in
+    /// the same write (the rule the engine's `SetChatArchived` applies).
     pub fn archive_session(&self, chat_id: &str) -> Result<()> {
-        self.chat_write(chat_id, |doc| doc.set_chat_archived(chat_id, true))
+        self.chat_write(chat_id, |doc| doc.set_chat_archived_with_agent(chat_id, true))
     }
 
+    /// Restore a chat; an Agent's coordinator restores the Agent (Active).
     pub fn unarchive_session(&self, chat_id: &str) -> Result<()> {
-        self.chat_write(chat_id, |doc| doc.set_chat_archived(chat_id, false))
+        self.chat_write(chat_id, |doc| {
+            doc.set_chat_archived_with_agent(chat_id, false)
+        })
     }
 
     /// Put a chat to sleep until `until_ms` (Unix ms; the Activity view's
@@ -1108,8 +1227,18 @@ impl Client {
         Ok(reply["stopped"].as_bool().unwrap_or(false))
     }
 
+    /// Rename a chat. An Agent and its coordinator chat share one name, so
+    /// a coordinator renames its Agent in the same write (the rule the
+    /// engine's `RenameChat` applies) and must be a valid Agent name. This
+    /// is also how a device that does not host the Agent renames it: a
+    /// registry write of its own, which the host need not be online for.
     pub fn rename_session(&self, chat_id: &str, title: &str) -> Result<()> {
-        self.chat_write(chat_id, |doc| doc.rename_chat(chat_id, title.trim()))
+        let title = title.trim();
+        let workspace = &self.inner.workspace;
+        if workspace.agents().iter().any(|a| a.chat_id == chat_id) {
+            zeron_proto::agents::validate_name(title).map_err(ClientError::InvalidArgument)?;
+        }
+        self.chat_write(chat_id, |doc| doc.rename_chat_with_agent(chat_id, title))
     }
 
     pub fn mark_seen(&self, chat_id: &str) {
@@ -1117,8 +1246,46 @@ impl Client {
     }
 
     pub fn set_session_config(&self, chat_id: &str, config: &ChatConfig) -> Result<()> {
-        // A provider change needs a host that switches: an older one would
-        // resume the chat's stored session under the new provider.
+        self.check_provider_switch(chat_id, config)?;
+        // The user's latest pick: a provider or model parked for the next
+        // turn no longer applies.
+        self.chat_write(chat_id, |doc| {
+            let found = doc.set_chat_config(chat_id, config)?;
+            doc.set_chat_next_config(chat_id, None)?;
+            Ok(found)
+        })
+    }
+
+    /// Park `config` for the chat's next turn: the running turn stays on its
+    /// provider and model, and the host starts the next user turn on this
+    /// pick. `None` withdraws a parked pick. Needs a host that applies
+    /// `nextConfig` ([`HostCapabilities::next_turn_config`]); an older one
+    /// would leave the pick waiting forever.
+    pub fn set_session_next_config(&self, chat_id: &str, config: Option<&ChatConfig>) -> Result<()> {
+        if let Some(config) = config {
+            self.check_provider_switch(chat_id, config)?;
+            let host = self
+                .inner
+                .workspace
+                .chat(chat_id)
+                .map(|chat| self.inner.host_capabilities(&chat.device_id, None));
+            if !host.is_some_and(|caps| caps.next_turn_config) {
+                return Err(ClientError::Unsupported(
+                    "This chat's computer needs a newer Zeron to switch provider mid-turn.".into(),
+                ));
+            }
+        }
+        self.chat_write(chat_id, |doc| doc.set_chat_next_config(chat_id, config))
+    }
+
+    /// The pick parked for the chat's next turn, if any.
+    pub fn session_next_config(&self, chat_id: &str) -> Option<ChatConfig> {
+        self.inner.workspace.chat(chat_id).and_then(|c| c.next_config)
+    }
+
+    /// A provider change needs a host that switches: an older one would
+    /// resume the chat's stored session under the new provider.
+    fn check_provider_switch(&self, chat_id: &str, config: &ChatConfig) -> Result<()> {
         if let Some(chat) = self.inner.workspace.chat(chat_id)
             && chat
                 .config
@@ -1133,7 +1300,7 @@ impl Client {
                 "This chat's computer needs a newer Zeron to switch provider.".into(),
             ));
         }
-        self.chat_write(chat_id, |doc| doc.set_chat_config(chat_id, config))
+        Ok(())
     }
 
     /// Remove the chat row (the doc itself stays on the edge).
@@ -1423,6 +1590,8 @@ impl Client {
 
     /// Delete a project and cascade its chats' rows.
     pub fn delete_project(&self, space_id: &str) -> Result<()> {
+        // The cascade reads every chat row; archived ones are cold.
+        self.warm_archive();
         let mut cloud_chats = Vec::new();
         let deleted = self.inner.registry_write(|doc| {
             cloud_chats = doc
@@ -1456,15 +1625,15 @@ impl Client {
             return Err(ClientError::NotFound(chat_id.to_owned()));
         }
         let mut journaled = 0;
-        let (doc, cursor, hydrated) = match self.inner.backend() {
-            Backend::Demo(demo) => (demo.session_doc(chat_id)?, 0, true),
+        let (doc, persisted, hydrated) = match self.inner.backend() {
+            Backend::Demo(demo) => (demo.session_doc(chat_id)?, Default::default(), true),
             Backend::Live(live) => {
                 let local = crate::live::room::load_local(&live.store, chat_id);
                 journaled = local.journaled;
-                (local.doc, local.cursor, local.had_content)
+                (local.doc, local.persisted, local.had_content)
             }
         };
-        let core = SessionCore::new(chat_id, &self.inner, doc, cursor);
+        let core = SessionCore::new(chat_id, &self.inner, doc, persisted);
         core.set_journaled(journaled);
         let core = {
             let mut sessions = lock(&self.inner.sessions);
@@ -1476,9 +1645,12 @@ impl Client {
         if hydrated {
             core.set_hydrated();
         }
-        core.ensure_room(&self.inner);
         core.touch();
         core.refresh();
+        // No room until a view attaches or a send needs one (sends restored
+        // from the ledger count). Until then the registry's head marker
+        // keeps the local copy current.
+        core.reconcile_room(&self.inner, now_ms());
         let on_cloud = self
             .inner
             .workspace
@@ -1514,8 +1686,9 @@ impl Client {
             .map(|core| SessionHandle { core })
     }
 
-    /// The view closed. The session stays warm (streaming continues) until
-    /// the eviction policy reclaims it.
+    /// The view closed. The session's doc stays warm until the eviction
+    /// policy reclaims it; its room closes once the linger passes (sooner
+    /// if nothing is in flight — see [`crate::session::ROOM_LINGER_MS`]).
     pub fn close_session(&self, chat_id: &str) {
         if let Some(handle) = self.session(chat_id) {
             handle.set_view_attached(false);
@@ -1939,6 +2112,9 @@ impl Client {
         }
         self.inner.terminals_wake.notify_waiters();
         if let Some(live) = self.inner.live() {
+            // One registry socket back (a fresh join when the background
+            // closed it), rooms for attached views, stale-only catch-up.
+            live.foreground(&self.inner);
             live.kick();
             live.probe_health();
             self.kick_rooms();
@@ -1956,11 +2132,12 @@ impl Client {
             live.relay.clear_unsupported();
             self.inner.reconcile_change_request_watches();
         }
-        self.inner.tick();
+        self.inner.tick(false);
     }
 
     /// App is backgrounding: persist registry + docs now; pause time-driven
-    /// work and PR streams.
+    /// work and PR streams; close every socket once writes in flight have
+    /// drained (bounded — see [`crate::live::BACKGROUND_DRAIN`]).
     pub fn on_background(&self) {
         self.inner.foreground.store(false, Ordering::Release);
         *lock(&self.inner.backgrounded_at) = Some(std::time::Instant::now());
@@ -1973,6 +2150,9 @@ impl Client {
                 // radio up until the OS suspends us: stop now.
                 core.refresh_relay(&self.inner);
             }
+            // Forge closes every socket here, once writes in flight have
+            // drained: iOS can keep the process running in the background.
+            live.background(&self.inner);
         }
     }
 
@@ -2002,9 +2182,11 @@ impl Client {
         }
     }
 
-    /// Warm the most relevant sessions (front page order: pinned, sections,
-    /// recent), up to [`PRELOAD_CAP`]. Opening is instant (local snapshot);
-    /// live rooms dial behind the client's dial cap.
+    /// Warm the most relevant sessions' docs (front page order: pinned,
+    /// sections, recent), up to [`PRELOAD_CAP`], so their first open
+    /// renders from memory. Opening is instant (local snapshot) and dials
+    /// nothing: rooms open when a view attaches; until then the registry's
+    /// head markers keep the copies current.
     pub fn preload_sessions(&self) {
         let workspace = self.workspace();
         let front = &workspace.front;

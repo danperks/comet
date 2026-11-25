@@ -194,7 +194,10 @@ impl Zeron {
             bail!("engine connection closed");
         };
         // The agent-scoped token only: this server speaks for an agent.
-        let client = connect_ipc_as_agent(port, self.data_dir.as_deref())
+        // Boxed: the connect future is ~5 KB and sits twice in every call
+        // future; inline it makes each tool future (and, in debug builds, the
+        // stack frame of every `match` over tools) ten times the size.
+        let client = Box::pin(connect_ipc_as_agent(port, self.data_dir.as_deref()))
             .await
             .map_err(|e| {
                 anyhow!(
@@ -210,9 +213,22 @@ impl Zeron {
         self.rpc.lock().await.take();
     }
 
+    /// This server dials with the agent-scoped token, which reaches only
+    /// `zeron_rpc::agent_allowed` methods. Under test, a call to any other
+    /// fails here, so a tool can't ship calling a method the engine refuses.
+    fn open_to_agents(method: &str) {
+        #[cfg(test)]
+        assert!(
+            zeron_rpc::agent_allowed(method),
+            "{method} is not in zeron_rpc::agent_allowed: the engine refuses it from `zeron mcp`"
+        );
+        let _ = method;
+    }
+
     /// Unary call with one reconnect on a closed socket (the engine
     /// restarted underneath a long-lived agent session).
     pub async fn call(&self, method: &str, params: Value) -> anyhow::Result<Value> {
+        Self::open_to_agents(method);
         let client = self.client().await?;
         match client.call(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -229,6 +245,7 @@ impl Zeron {
 
     /// Open a watch stream (reconnecting once if the socket is gone).
     pub async fn subscribe(&self, method: &str, params: Value) -> anyhow::Result<RpcSubscription> {
+        Self::open_to_agents(method);
         let client = self.client().await?;
         match client.subscribe_scoped(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -247,6 +264,7 @@ impl Zeron {
     /// a `Failed` message in its own words (no method prefix) and tell an
     /// engine that lacks the method apart.
     pub async fn call_rpc(&self, method: &str, params: Value) -> Result<Value, RpcError> {
+        Self::open_to_agents(method);
         let client = self.client().await.map_err(transport)?;
         match client.call(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -266,6 +284,7 @@ impl Zeron {
         method: &str,
         params: Value,
     ) -> Result<RpcSubscription, RpcError> {
+        Self::open_to_agents(method);
         let client = self.client().await.map_err(transport)?;
         match client.subscribe_checked(method, params.clone()).await {
             Err(RpcError::Closed) => {
@@ -1092,7 +1111,9 @@ mod tests {
             checkout_id: None,
             source_context: None,
             config: None,
+            next_config: None,
             last_message_preview: None,
+            last_message_author: None,
             last_message_at: None,
             created_at: Utc::now(),
             harness_session_id: None,

@@ -76,7 +76,10 @@ final class RowView: UIView {
             let e = UIAccessibilityElement(accessibilityContainer: self)
             let url = URL(string: l.url)
             // A caption over a message between chats opens the other chat.
-            e.accessibilityLabel = url?.scheme == "zeron-chat" ? "Open chat" : url?.host() ?? l.url
+            e.accessibilityLabel = switch url?.scheme {
+            case "zeron-chat": "Open chat"
+            default: TranscriptFileLink(l.url)?.name ?? url?.host() ?? l.url
+            }
             e.accessibilityValue = l.url
             e.accessibilityTraits = .link
             e.accessibilityIdentifier = "transcript-link"
@@ -103,7 +106,8 @@ final class RowView: UIView {
     var uploadProgress: Double? {
         didSet { if uploadProgress != oldValue { uploadRings.forEach { $0.progress = uploadProgress } } }
     }
-    /// Pooled rows stay in the list, hidden: their visuals pause.
+    /// Pooled rows stay in the list, hidden: their visuals, spinners,
+    /// shimmer and the working indicator's second-hand pause.
     override var isHidden: Bool {
         didSet { if isHidden != oldValue { updateVisuals() } }
     }
@@ -112,6 +116,10 @@ final class RowView: UIView {
         for case let visual as VisualView in widgetViews where visual.superview === self {
             visual.active = !isHidden
         }
+        for case let working as WorkingIndicatorView in subviews {
+            working.visibilityChanged()
+        }
+        IndicatorClock.setPaused(isHidden, under: self)
     }
 
     var key: UInt64 { model?.display.key ?? 0 }
@@ -302,21 +310,27 @@ final class RowView: UIView {
                 }, for: .touchUpInside)
                 view = b
             case let .action(action, label):
+                // An ask card's answers are choices, not a fix for an error.
+                let answer = action.hasPrefix("agent-answer")
                 var c = UIButton.Configuration.filled()
                 c.title = label
-                c.cornerStyle = .capsule
-                c.baseBackgroundColor = Palette.color(.dangerSoft)
-                c.baseForegroundColor = Palette.background
+                c.cornerStyle = answer ? .medium : .capsule
+                c.baseBackgroundColor = answer ? Palette.elevated : Palette.color(.dangerSoft)
+                c.baseForegroundColor = answer ? (action == "agent-answer" ? Palette.text : Palette.secondary) : Palette.background
+                c.titleLineBreakMode = .byTruncatingTail
                 c.contentInsets = NSDirectionalEdgeInsets(top: 0, leading: 12, bottom: 0, trailing: 12)
                 c.titleTextAttributesTransformer = UIConfigurationTextAttributesTransformer { a in
                     var a = a
-                    a.font = Fonts.ui(.sansSemibold, 14)
+                    a.font = Fonts.ui(answer ? .sansMedium : .sansSemibold, answer ? 15 : 14)
                     return a
                 }
+                // Actions that carry something say so after a colon.
+                let payload = action == "resend" || answer ? w.payload : nil
                 let b = UIButton(configuration: c, primaryAction: UIAction { [weak self] _ in
                     guard let self else { return }
                     UIImpactFeedbackGenerator(style: .light).impactOccurred()
-                    self.delegate?.rowView(self, perform: action)
+                    let fired = payload.map { "\(action):\($0)" } ?? action
+                    self.delegate?.rowView(self, perform: fired)
                 })
                 b.accessibilityIdentifier = "transcript-action-\(action)"
                 view = b
@@ -345,6 +359,7 @@ final class RowView: UIView {
             host.addSubview(view)
             widgetViews.append(view)
         }
+        if isHidden { IndicatorClock.setPaused(true, under: self) }
     }
 
     private static var assets: [String: UIImage?] = [:]
@@ -358,7 +373,13 @@ final class RowView: UIView {
             assets[name] = image
             return image
         }
-        let image = (name.hasPrefix("tool-") || name.hasPrefix("fileicon-")) ? UIImage(named: name) : nil
+        // A pull-request link's state mark: tinted by the layout's colour.
+        if name == "pr-glyph" {
+            let image = PRIcon.image(side: 32)
+            assets[name] = image
+            return image
+        }
+        let image = (name.hasPrefix("tool-") || name.hasPrefix("fileicon-") || name.hasPrefix("agent-")) ? UIImage(named: name) : nil
         assets[name] = image
         return image
     }
@@ -370,6 +391,11 @@ final class RowView: UIView {
 
     /// Link at a point in row coordinates.
     func link(at point: CGPoint) -> URL? {
+        linkTarget(at: point).flatMap { URL(string: $0) }
+    }
+
+    /// The raw target of the link at a point: a file path may not parse as a URL.
+    func linkTarget(at point: CGPoint) -> String? {
         guard let d = model?.display else { return nil }
         for l in d.links {
             var p = point
@@ -378,7 +404,7 @@ final class RowView: UIView {
                 p = CGPoint(x: point.x - sv.frame.minX + sv.contentOffset.x, y: point.y - sv.frame.minY)
             }
             let r = CGRect(x: CGFloat(l.x), y: CGFloat(l.y), width: CGFloat(l.w), height: CGFloat(l.h)).insetBy(dx: -4, dy: -2)
-            if r.contains(p) { return URL(string: l.url) }
+            if r.contains(p) { return l.url }
         }
         return nil
     }
@@ -475,17 +501,22 @@ final class WorkingIndicatorView: UIView {
     private let label = UILabel()
     private let since: Date?
     private let word: String
-    private var timer: Timer?
+    /// The elapsed second-hand; nothing to tick without a start time.
+    private var timer: ForegroundTimer?
+    var isTicking: Bool { timer?.isRunning == true }
 
     init(since: Date?, streaming: Bool) {
         self.since = since
         self.word = streaming ? "Writing" : "Working"
         super.init(frame: .zero)
         isUserInteractionEnabled = false
-        label.font = Fonts.ui(.sansMedium, UIFontMetrics(forTextStyle: .body).scaledValue(for: 13.5))
+        label.font = Fonts.exact(.sansMedium, UIFontMetrics(forTextStyle: .body).scaledValue(for: 13.5))
         label.textColor = Palette.secondary
         addSubview(grid)
         addSubview(label)
+        if since != nil {
+            timer = ForegroundTimer(interval: 1, tolerance: 0.2) { [weak self] in self?.tick() }
+        }
         tick()
     }
 
@@ -502,12 +533,21 @@ final class WorkingIndicatorView: UIView {
         setNeedsLayout()
     }
 
+    /// Ticks only while on screen. A pooled row stays in the window hidden,
+    /// so the row tells its indicator when that flips (`RowView.isHidden`).
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        timer?.invalidate()
-        guard window != nil else { return }
-        tick()
-        timer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.tick() }
+        visibilityChanged()
+    }
+
+    func visibilityChanged() {
+        guard let timer else { return }
+        if window != nil, superview?.isHidden != true {
+            tick()
+            timer.start()
+        } else {
+            timer.stop()
+        }
     }
 
     override func layoutSubviews() {
@@ -570,6 +610,6 @@ final class UploadRingView: UIView {
         track.path = path
         arc.path = path
         label.frame = r
-        label.font = Fonts.ui(.sansSemibold, d < 30 ? 9 : 10.5)
+        label.font = Fonts.exact(.sansSemibold, d < 30 ? 9 : 10.5)
     }
 }

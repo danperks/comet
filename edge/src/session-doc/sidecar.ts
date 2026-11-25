@@ -10,6 +10,8 @@ import type { SessionMessageEntry } from "./messages";
  * paints this in ~50–150ms while the full doc syncs behind it (same message
  * ids → the mirror replaces the tail render without flicker). */
 export interface SessionTail {
+  /** 2 = the bounded, display-only preview (zeron-doc `materialize_preview`); absent = legacy full tail. */
+  readonly previewVersion?: number;
   readonly chatId: string;
   readonly schemaVersion: number;
   /** Last {@link TAIL_MESSAGE_COUNT} entries, continuations already joined. */
@@ -17,6 +19,8 @@ export interface SessionTail {
   /** Total entries in the doc, so the client can show "N earlier messages". */
   readonly totalMessages: number;
   readonly updatedAt: number;
+  /** Preview only: earlier messages were left out. */
+  readonly truncated?: boolean;
 }
 
 /** File summary mirrored from today's checkout-diff pipeline. */

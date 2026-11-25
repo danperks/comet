@@ -272,6 +272,13 @@ struct WsBinConnector {
     url: Arc<dyn UrlProvider>,
 }
 
+/// The room a dial URL names, without its query (`?token=…&device=…`):
+/// safe for logs. A dial failure that only said "404 Not Found" left seven
+/// levels of `registry1.pre-chat2…` clients indistinguishable (2026-11-06).
+pub(crate) fn room_of(url: &str) -> &str {
+    url.split('?').next().unwrap_or(url)
+}
+
 impl BinConnector for WsBinConnector {
     fn connect(&self) -> BoxFuture<'static, Result<BinPipe, SyncError>> {
         let provider = self.url.clone();
@@ -285,7 +292,7 @@ impl BinConnector for WsBinConnector {
             tracing::debug!("chat2 dial: connecting");
             let ws = crate::dial::connect_ws(&url).await.map_err(|e| {
                 crate::budget::shared().observe_error(&e);
-                SyncError::WebSocket(e.to_string())
+                SyncError::WebSocket(format!("{}: {e}", room_of(&url)))
             })?;
             drop(dial_permit);
             tracing::debug!("chat2 dial: connected");
@@ -360,6 +367,10 @@ struct Shared {
     needs_checkpoint: bool,
     /// Prevent an overlapping HTTP/socket catch-up from clearing a newer gap.
     causal_gap_generation: u64,
+    /// Whether this socket wants live row relays ([`ChatClient::set_attached`]).
+    /// `false` = the room keeps our membership but relays nothing until we
+    /// attach again (and ask for a backfill). Sent in every hello.
+    detached: bool,
     /// This session's room has the relay layer, so a row can depend on ops that
     /// were only ever relayed. No checkpoint or row can fill that gap; a peer can.
     relay_session: bool,
@@ -541,6 +552,7 @@ pub struct ChatClient {
     probe: mpsc::Sender<()>,
     redial: mpsc::Sender<()>,
     presence_out: mpsc::Sender<(i64, Vec<u8>)>,
+    attach_out: mpsc::Sender<bool>,
     flags: Arc<Flags>,
     task: Option<tokio::task::JoinHandle<()>>,
     offline_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
@@ -726,6 +738,7 @@ impl ChatClient {
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let (redial_tx, redial_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
+        let (attach_tx, attach_rx) = mpsc::channel(4);
         let shared = Arc::new(Mutex::new(Shared {
             cursor: initial_cursor,
             pending: sink
@@ -756,12 +769,14 @@ impl ChatClient {
             probe_rx,
             redial_rx,
             presence_rx,
+            attach_rx,
             flags: flags.clone(),
             resumed: false,
             cursor_amnesty_done: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             transport,
             offline_task: offline_task.clone(),
             sync_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gates: Arc::default(),
             checkpoint_gate: Arc::new(tokio::sync::Mutex::new(())),
             relay: relay.clone(),
         };
@@ -778,6 +793,7 @@ impl ChatClient {
             probe: probe_tx,
             redial: redial_tx,
             presence_out: presence_tx,
+            attach_out: attach_tx,
             flags,
             task: Some(task),
             offline_task,
@@ -911,6 +927,32 @@ impl ChatClient {
     /// positions etc. — relayed verbatim, never stored).
     pub fn send_presence(&self, at: i64, payload: Vec<u8>) {
         let _ = self.presence_out.try_send((at, payload));
+    }
+
+    /// Whether this socket wants live row relays. Detached (a chat nobody
+    /// is looking at and that has nothing to send) keeps the membership —
+    /// pushes, acks, presence — but the room relays no rows to it, so a
+    /// busy chat in the background costs the phone nothing per commit.
+    /// Attaching again asks for a backfill from the cursor, which is how
+    /// the gap closes; the room does not replay what it skipped.
+    pub fn set_attached(&self, attached: bool) {
+        let mut shared = lock(&self.shared);
+        if shared.detached == !attached {
+            return;
+        }
+        shared.detached = !attached;
+        if attached {
+            shared.refresh_requested += 1;
+        }
+        drop(shared);
+        let _ = self.attach_out.try_send(attached);
+        if attached {
+            let _ = self.probe.try_send(());
+        }
+    }
+
+    pub fn attached(&self) -> bool {
+        !lock(&self.shared).detached
     }
 
     /// Liveness hint: probe the room now (deadline-checked).
@@ -1062,6 +1104,7 @@ struct Actor {
     probe_rx: mpsc::Receiver<()>,
     redial_rx: mpsc::Receiver<()>,
     presence_rx: mpsc::Receiver<(i64, Vec<u8>)>,
+    attach_rx: mpsc::Receiver<bool>,
     flags: Arc<Flags>,
     /// Once-per-actor cursor amnesty (see run_session): a cursor above the
     /// room's checkpoint is re-verified by refetching the rows above it.
@@ -1071,6 +1114,7 @@ struct Actor {
     offline_task: Arc<Mutex<Option<tokio::task::JoinHandle<()>>>>,
     /// One offline sync in flight at a time.
     sync_busy: Arc<std::sync::atomic::AtomicBool>,
+    gates: Arc<crate::endpoint_gate::ChatGates>,
     /// One checkpoint download at a time, held until it's imported: the bootstrap
     /// pull and the first socket both find the same checkpoint missing.
     checkpoint_gate: Arc<tokio::sync::Mutex<()>>,
@@ -1155,6 +1199,8 @@ impl Actor {
                         let _ = ready.send(Err(err));
                         return; // first join failed: caller owns the retry
                     }
+                    // `err` names the room (see `room_of`); the actor itself
+                    // never learns its chat id.
                     tracing::warn!(error = %err, attempt, "chat2 dial failed; backing off");
                     self.flags.failed_dials.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     self.spawn_offline_sync();
@@ -1229,6 +1275,9 @@ impl Actor {
                     }
                     tracing::info!(joined, backoff_ms = backoff.as_millis() as u64, "chat2 session ended; reconnecting");
                     self.spawn_offline_sync();
+                    if self.gates.checkpoint.hold(&mut self.shutdown).await {
+                        return;
+                    }
                     match self.wait_backoff(&mut wake, &mut online, backoff).await {
                         Waited::Shutdown => return,
                         Waited::Woke => backoff = BACKOFF_BASE,
@@ -1289,13 +1338,21 @@ impl Actor {
             shared.replaying_gap = false;
             shared.rows_req_outstanding = false;
         }
-        let cursor = lock(&self.shared).cursor;
+        let (cursor, attached) = {
+            let shared = lock(&self.shared);
+            (shared.cursor, !shared.detached)
+        };
+        // A stale attach toggle from before this dial is superseded by the
+        // hello's `attached`.
+        while self.attach_rx.try_recv().is_ok() {}
         let (gen_hint, relaying_hint) = self.relay.as_ref().map_or((None, None), |relay| relay.hello());
         let hello = wire::encode(
             frame_type::HELLO,
             &wire::HelloHeader {
                 cursor,
                 device: &self.device_id,
+                caps: wire::CLIENT_CAPS,
+                attached,
                 relay: self.relay.is_some().then_some(1),
                 room_gen: gen_hint,
                 relaying: relaying_hint,
@@ -1429,6 +1486,19 @@ impl Actor {
             }
         }
         let plan = plan_catch_up(cursor, &state, contained || deferred);
+        let plan = match plan {
+            // The same checkpoint already failed to close the gap.
+            CatchUpPlan::CheckpointThenRows { .. } if self.gates.checkpoint.is_futile(&state) => {
+                CatchUpPlan::RowsOnly {
+                    after: if cursor > state.head_seq { 0 } else { cursor },
+                }
+            }
+            plan => plan,
+        };
+        let fetches_checkpoint = matches!(plan, CatchUpPlan::CheckpointThenRows { .. });
+        if fetches_checkpoint && self.gates.checkpoint.skip(&state) {
+            return SessionEnd::Reconnect;
+        }
         let after = match plan {
             CatchUpPlan::RowsOnly { after } => after,
             CatchUpPlan::CheckpointThenRows { after } => after,
@@ -1534,9 +1604,11 @@ impl Actor {
                 && let Err(err) = self.sink.apply_checkpoint(&bytes, state.checkpoint_seq)
             {
                 tracing::warn!(error = %err, "chat2: checkpoint import failed");
+                self.gates.checkpoint.failed(&state);
                 return SessionEnd::Reconnect;
             }
             drop(gate);
+            self.gates.checkpoint.imported();
             let mut shared = lock(&self.shared);
             shared.cursor = shared.cursor.max(state.checkpoint_seq);
             // A row still parked after this can't be helped by reading it again.
@@ -1616,6 +1688,9 @@ impl Actor {
             }
         };
         self.resumed = true;
+        if fetches_checkpoint && lock(&self.shared).needs_checkpoint {
+            self.gates.checkpoint.left_gap(&state);
+        }
         if let Some(ready) = ready.take() {
             let _ = ready.send(Ok(()));
         }
@@ -1789,6 +1864,21 @@ impl Actor {
                         }
                     }
                 }
+                toggled = self.attach_rx.recv() => {
+                    if toggled.is_some() {
+                        // A burst of toggles collapses to the current state.
+                        while self.attach_rx.try_recv().is_ok() {}
+                        let attached = !lock(&self.shared).detached;
+                        let frame = wire::encode(
+                            frame_type::ATTACH,
+                            &wire::AttachHeader { attached },
+                            &[],
+                        );
+                        if pipe.tx.send(frame).await.is_err() {
+                            return SessionEnd::Reconnect;
+                        }
+                    }
+                }
                 _ = self.probe_rx.recv() => {
                     if !self.send_probe(&mut pipe, &mut probe_deadline).await {
                         return SessionEnd::Reconnect;
@@ -1897,6 +1987,7 @@ impl Actor {
         let events = self.events.clone();
         let busy = self.sync_busy.clone();
         let amnesty = self.cursor_amnesty_done.clone();
+        let gates = self.gates.clone();
         let failed_dials = self.flags.failed_dials.load(Relaxed);
         let failing_for = {
             let mut since = lock(&self.flags.failing_since);
@@ -1928,11 +2019,15 @@ impl Actor {
                 lock(&shared).pending.iter().cloned().collect()
             };
             for push in batches {
+                if !gates.push.open() {
+                    break;
+                }
                 if !ensure_durable(&shared, sink.as_ref(), &push) {
                     break;
                 }
                 match transport.push(push.batch_id, push.bytes).await {
                     Ok(ack) => {
+                        gates.push.reset();
                         if let Ok(v) = serde_json::from_str::<serde_json::Value>(&ack) {
                             if let (Some(b), Some(seq)) = (v["batchId"].as_str(), v["seq"].as_u64())
                             {
@@ -1957,9 +2052,14 @@ impl Actor {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "chat2: http push failed; will retry");
+                        gates.push.note(&err);
                         break;
                     }
                 }
+            }
+            if !gates.pull.open() {
+                busy.store(false, Relaxed);
+                return;
             }
             let (cursor, replay_epoch, mut was_live, refresh_ticket, gap_generation) = {
                 let mut sh = lock(&shared);
@@ -1987,12 +2087,14 @@ impl Actor {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "chat2: http pull failed; will retry");
+                    gates.pull.note(&err);
                     let mut sh = lock(&shared);
                     sh.http_replay_epoch = sh.http_replay_epoch.wrapping_add(1);
                     busy.store(false, Relaxed);
                     return;
                 }
             };
+            gates.pull.reset();
             // u32-LE length-prefixed frames: state first, rows, rowsDone.
             let mut frames: Vec<wire::WireFrame> = Vec::new();
             let mut off = 0usize;
@@ -2014,10 +2116,13 @@ impl Actor {
                 busy.store(false, Relaxed);
                 return;
             };
+            let mut fetched_checkpoint = false;
+            let mut fetched_state: Option<wire::StateHeader> = None;
             if state_frame.kind == frame_type::STATE {
                 if let Ok(state) =
                     serde_json::from_value::<wire::StateHeader>(state_frame.header.clone())
                 {
+                    fetched_state = Some(state);
                     lock(&shared).server = Some(state);
                     apply_cursor_amnesty(&shared, sink.as_ref(), &state, &amnesty);
                     let repaired_cursor = lock(&shared).cursor;
@@ -2042,7 +2147,17 @@ impl Actor {
                             sh.room_frontier = state_frame.payload.to_vec();
                         }
                     }
-                    let plan = plan_catch_up(cursor, &state, contained || deferred);
+                    let plan = match plan_catch_up(cursor, &state, contained || deferred) {
+                        CatchUpPlan::CheckpointThenRows { .. }
+                            if gates.checkpoint.is_futile(&state) =>
+                        {
+                            CatchUpPlan::RowsOnly {
+                                after: if cursor > state.head_seq { 0 } else { cursor },
+                            }
+                        }
+                        plan => plan,
+                    };
+                    fetched_checkpoint = matches!(plan, CatchUpPlan::CheckpointThenRows { .. });
                     if repair_causal_history || cursor > state.head_seq {
                         was_live = false;
                     }
@@ -2051,6 +2166,10 @@ impl Actor {
                     }
                     if let CatchUpPlan::CheckpointThenRows { .. } = plan {
                         was_live = false;
+                        if gates.checkpoint.skip(&state) {
+                            busy.store(false, Relaxed);
+                            return;
+                        }
                         let fetched = tokio::time::timeout(
                             CHECKPOINT_FETCH_DEADLINE,
                             fetch_once(
@@ -2067,9 +2186,11 @@ impl Actor {
                                 if let Some(bytes) = bytes
                                     && sink.apply_checkpoint(&bytes, state.checkpoint_seq).is_err()
                                 {
+                                    gates.checkpoint.failed(&state);
                                     busy.store(false, Relaxed);
                                     return;
                                 }
+                                gates.checkpoint.imported();
                                 if relay_client {
                                     let mut sh = lock(&shared);
                                     sh.room_frontier = state_frame.payload.to_vec();
@@ -2142,6 +2263,12 @@ impl Actor {
                     }
                     _ => {}
                 }
+            }
+            if fetched_checkpoint
+                && lock(&shared).needs_checkpoint
+                && let Some(state) = &fetched_state
+            {
+                gates.checkpoint.left_gap(state);
             }
             if applied {
                 let _ = events.send(ChatEvent::Applied);
@@ -2268,6 +2395,23 @@ impl Actor {
                     row.seq,
                     replay,
                 );
+                let _ = self.events.send(ChatEvent::Applied);
+            }
+            frame_type::ROWS => {
+                // Several relayed rows the room batched into one frame
+                // (seq-ascending). Each applies exactly like a `row`; one
+                // event for the lot, so a reader re-derives once.
+                let Ok(rows) = serde_json::from_value::<wire::RowsHeader>(frame.header) else {
+                    return false;
+                };
+                let Some(split) = rows.split(&frame.payload) else {
+                    tracing::warn!("chat2: rows frame lengths do not match payload");
+                    return false;
+                };
+                let replay = replay || lock(&self.shared).replaying_gap;
+                for (entry, bytes) in split {
+                    apply_remote_row(&self.shared, self.sink.as_ref(), bytes, entry.seq, replay);
+                }
                 let _ = self.events.send(ChatEvent::Applied);
             }
             frame_type::ACK => {

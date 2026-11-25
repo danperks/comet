@@ -38,6 +38,11 @@ return function(zeron: any, watch: any)
 		end
 		local function open()
 			local now = pr()
+			-- (Not GitHub's: its page, where your links open.)
+			if now and now.url and not watch.on_github(now.url) then
+				zeron.open_url(now.url)
+				return
+			end
 			if now and panel then
 				panel.open_tab {
 					kind = "github-pr",

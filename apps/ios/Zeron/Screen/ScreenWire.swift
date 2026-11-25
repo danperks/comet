@@ -1,0 +1,660 @@
+import Foundation
+
+/// Hand-mirror of `crates/screen-wire` — Zeron's binary screen-share wire
+/// protocol. Every layout here must match the Rust side byte for byte; when
+/// one changes, change both.
+///
+/// Datagrams (unreliable, latest-wins): video fragments, input batches, and
+/// 1 Hz feedback. Control messages (reliable stream): config, keyframe
+/// requests, goodbye/error. All integers big-endian.
+enum ScreenWire {
+    /// Whole-datagram budget, header included, so fragments never exceed the
+    /// QUIC minimum MTU.
+    static let maxDatagramLength = 1150
+    /// Upper bound for one reassembled access unit; anything larger is corrupt.
+    static let maxFrameLength = 8 * 1024 * 1024
+
+    static let tagVideoFragment: UInt8 = 1
+    static let tagInputBatch: UInt8 = 2
+    static let tagFeedback: UInt8 = 3
+    static let tagPing: UInt8 = 4
+    static let tagPong: UInt8 = 5
+    static let tagConfigAck: UInt8 = 6
+    static let tagInputAck: UInt8 = 7
+    static let tagKeyframeAck: UInt8 = 8
+    static let tagCursorPosition: UInt8 = 9
+
+    enum Codec: UInt8 {
+        case h264 = 1
+        case hevc = 2
+    }
+
+    // MARK: - Video fragments (host → viewer)
+
+    /// Tag + frameId + pts + flags + index + count.
+    static let videoFragmentHeaderLength = 1 + 8 + 8 + 1 + 2 + 2
+
+    struct VideoFragment {
+        var frameId: UInt64
+        var ptsMicros: UInt64
+        var keyframe: Bool
+        var fragmentIndex: UInt16
+        var fragmentCount: UInt16
+        var payload: Data
+
+        func encode() -> Data {
+            var out = Data(capacity: ScreenWire.videoFragmentHeaderLength + payload.count)
+            out.append(ScreenWire.tagVideoFragment)
+            out.appendBigEndian(frameId)
+            out.appendBigEndian(ptsMicros)
+            out.append(keyframe ? 1 : 0)
+            out.appendBigEndian(fragmentIndex)
+            out.appendBigEndian(fragmentCount)
+            out.append(payload)
+            return out
+        }
+
+        static func decode(_ data: Data) -> VideoFragment? {
+            var reader = WireReader(data)
+            guard reader.u8() == ScreenWire.tagVideoFragment,
+                  let frameId = reader.u64(),
+                  let ptsMicros = reader.u64(),
+                  let flags = reader.u8(),
+                  let index = reader.u16(),
+                  let count = reader.u16(),
+                  count > 0, index < count
+            else { return nil }
+            return VideoFragment(
+                frameId: frameId,
+                ptsMicros: ptsMicros,
+                keyframe: flags & 1 != 0,
+                fragmentIndex: index,
+                fragmentCount: count,
+                payload: reader.rest()
+            )
+        }
+    }
+
+    /// Host → viewer: the authoritative pointer in encoded-frame pixels. A
+    /// latest-wins datagram (tag 9) so a 60 Hz pointer never queues behind a
+    /// keyframe on the control stream, and so viewers that predate it drop
+    /// the unknown tag instead of closing the session.
+    struct CursorPosition: Equatable {
+        var x: UInt32
+        var y: UInt32
+        var visible: Bool
+
+        func encode() -> Data {
+            var out = Data(capacity: 10)
+            out.append(ScreenWire.tagCursorPosition)
+            out.appendBigEndian(x)
+            out.appendBigEndian(y)
+            out.append(visible ? 1 : 0)
+            return out
+        }
+
+        static func decode(_ data: Data) -> CursorPosition? {
+            var reader = WireReader(data)
+            guard reader.u8() == ScreenWire.tagCursorPosition,
+                  let x = reader.u32(), let y = reader.u32(),
+                  let visible = reader.u8(), reader.isEmpty
+            else { return nil }
+            return CursorPosition(x: x, y: y, visible: visible != 0)
+        }
+    }
+
+    /// A frame rebuilt from its fragments.
+    struct AssembledFrame {
+        var frameId: UInt64
+        var ptsMicros: UInt64
+        var keyframe: Bool
+        var data: Data
+    }
+
+    /// Latest-wins reassembly: holds at most one partial frame. A fragment
+    /// for a newer frame abandons the partial one — over lossy datagrams the
+    /// next complete picture matters, never the backlog.
+    final class Reassembler {
+        private struct Partial {
+            var frameId: UInt64
+            var ptsMicros: UInt64
+            var keyframe: Bool
+            var slots: [Data?]
+            var filled = 0
+        }
+
+        private var partial: Partial?
+        /// Newest frameId ever completed or abandoned; older fragments are stale.
+        private var horizon: UInt64?
+        private(set) var framesComplete: UInt64 = 0
+        private(set) var framesDropped: UInt64 = 0
+        private(set) var staleFragments: UInt64 = 0
+        private var awaitingKeyframe = true
+        private var keyframeRequestPending = false
+        private var lastCompletedKeyframeId: UInt64?
+        private var keyframeAckPending: UInt64?
+        var inflightFrames: UInt32 { partial == nil ? 0 : 1 }
+
+        func abandonInflight() -> Bool {
+            guard let partial else { return false }
+            self.partial = nil
+            horizon = max(horizon ?? partial.frameId, partial.frameId)
+            framesDropped &+= 1
+            awaitingKeyframe = true
+            keyframeRequestPending = true
+            return true
+        }
+
+        func takeKeyframeRequest() -> Bool {
+            defer { keyframeRequestPending = false }
+            return keyframeRequestPending
+        }
+
+        func takeKeyframeAck() -> UInt64? {
+            defer { keyframeAckPending = nil }
+            return keyframeAckPending
+        }
+
+        func accept(_ fragment: VideoFragment) -> AssembledFrame? {
+            let worstCase = Int(fragment.fragmentCount) * ScreenWire.maxDatagramLength
+            guard worstCase <= ScreenWire.maxFrameLength else { return nil }
+            if let horizon, fragment.frameId <= horizon {
+                if fragment.keyframe, lastCompletedKeyframeId == fragment.frameId {
+                    keyframeAckPending = fragment.frameId
+                }
+                staleFragments += 1
+                return nil
+            }
+            let startNew: Bool
+            if let current = partial {
+                if current.frameId == fragment.frameId {
+                    startNew = false
+                } else if current.frameId > fragment.frameId {
+                    staleFragments += 1
+                    return nil
+                } else {
+                    framesDropped &+= 1
+                    horizon = max(horizon ?? current.frameId, current.frameId)
+                    partial = nil
+                    awaitingKeyframe = true
+                    keyframeRequestPending = true
+                    startNew = true
+                }
+            } else {
+                startNew = true
+            }
+            if startNew {
+                if let horizon,
+                   fragment.frameId > horizon,
+                   fragment.frameId - horizon > 1 {
+                    framesDropped &+= fragment.frameId - horizon - 1
+                    awaitingKeyframe = true
+                    keyframeRequestPending = true
+                }
+                if awaitingKeyframe, !fragment.keyframe {
+                    horizon = fragment.frameId
+                    framesDropped &+= 1
+                    keyframeRequestPending = true
+                    return nil
+                }
+                if fragment.keyframe {
+                    awaitingKeyframe = false
+                    keyframeRequestPending = false
+                }
+                partial = Partial(
+                    frameId: fragment.frameId,
+                    ptsMicros: fragment.ptsMicros,
+                    keyframe: fragment.keyframe,
+                    slots: Array(repeating: nil, count: Int(fragment.fragmentCount))
+                )
+            }
+            guard var current = partial,
+                  current.slots.count == Int(fragment.fragmentCount)
+            else {
+                partial = nil
+                return nil
+            }
+            let index = Int(fragment.fragmentIndex)
+            if current.slots[index] == nil {
+                current.slots[index] = fragment.payload
+                current.filled += 1
+            }
+            partial = current
+            guard current.filled == current.slots.count else { return nil }
+            partial = nil
+            horizon = current.frameId
+            framesComplete += 1
+            if current.keyframe {
+                lastCompletedKeyframeId = current.frameId
+                keyframeAckPending = current.frameId
+            }
+            var data = Data(capacity: current.slots.reduce(0) { $0 + ($1?.count ?? 0) })
+            for slot in current.slots {
+                data.append(slot ?? Data())
+            }
+            return AssembledFrame(
+                frameId: current.frameId,
+                ptsMicros: current.ptsMicros,
+                keyframe: current.keyframe,
+                data: data
+            )
+        }
+    }
+
+    // MARK: - Feedback (viewer → host, ~1 Hz)
+
+    struct ViewerPressure: Equatable, Sendable {
+        var decodeDropped: UInt32 = 0
+        var renderDropped: UInt32 = 0
+        var queueDropped: UInt32 = 0
+        var decodeLatencyMicros: UInt32 = 0
+    }
+
+    struct Feedback {
+        static let extensionVersion: UInt8 = 1
+
+        var intervalMillis: UInt32
+        var framesComplete: UInt32
+        var framesDropped: UInt32
+        var staleFragments: UInt32
+        var keyframesSeen: UInt32
+        var reportId: UInt64 = 0
+        var inflightFrames: UInt32 = 0
+        var decodeDropped: UInt32 = 0
+        var renderDropped: UInt32 = 0
+        var queueDropped: UInt32 = 0
+        var decodeLatencyMicros: UInt32 = 0
+        var rttMicros: UInt32? = nil
+
+        func encode() -> Data {
+            var out = Data(capacity: 54)
+            out.append(ScreenWire.tagFeedback)
+            out.appendBigEndian(intervalMillis)
+            out.appendBigEndian(framesComplete)
+            out.appendBigEndian(framesDropped)
+            out.appendBigEndian(staleFragments)
+            out.appendBigEndian(keyframesSeen)
+            out.append(Self.extensionVersion)
+            out.appendBigEndian(reportId)
+            out.appendBigEndian(inflightFrames)
+            out.appendBigEndian(decodeDropped)
+            out.appendBigEndian(renderDropped)
+            out.appendBigEndian(queueDropped)
+            out.appendBigEndian(decodeLatencyMicros)
+            out.appendBigEndian(rttMicros ?? 0)
+            return out
+        }
+
+        static func decode(_ data: Data) -> Feedback? {
+            var reader = WireReader(data)
+            guard reader.u8() == ScreenWire.tagFeedback,
+                  let interval = reader.u32(),
+                  let complete = reader.u32(),
+                  let dropped = reader.u32(),
+                  let stale = reader.u32(),
+                  let keyframes = reader.u32()
+            else { return nil }
+            var feedback = Feedback(
+                intervalMillis: interval,
+                framesComplete: complete,
+                framesDropped: dropped,
+                staleFragments: stale,
+                keyframesSeen: keyframes
+            )
+            guard !reader.isEmpty else { return feedback }
+            guard let version = reader.u8() else { return nil }
+            guard version == Self.extensionVersion else { return feedback }
+            guard let reportId = reader.u64(),
+                  let inflight = reader.u32(),
+                  let decodeDropped = reader.u32(),
+                  let renderDropped = reader.u32(),
+                  let queueDropped = reader.u32(),
+                  let decodeLatency = reader.u32(),
+                  let rtt = reader.u32()
+            else { return nil }
+            feedback.reportId = reportId
+            feedback.inflightFrames = inflight
+            feedback.decodeDropped = decodeDropped
+            feedback.renderDropped = renderDropped
+            feedback.queueDropped = queueDropped
+            feedback.decodeLatencyMicros = decodeLatency
+            feedback.rttMicros = rtt == 0 ? nil : rtt
+            return feedback
+        }
+    }
+
+    enum Probe: Equatable {
+        case ping(UInt64)
+        case pong(UInt64)
+        case configAck
+        case inputAck(UInt64)
+        case keyframeAck(UInt64)
+
+        func encode() -> Data {
+            var out = Data(capacity: 9)
+            switch self {
+            case let .ping(nonce):
+                out.append(ScreenWire.tagPing)
+                out.appendBigEndian(nonce)
+            case let .pong(nonce):
+                out.append(ScreenWire.tagPong)
+                out.appendBigEndian(nonce)
+            case .configAck:
+                out.append(ScreenWire.tagConfigAck)
+            case let .inputAck(sequence):
+                out.append(ScreenWire.tagInputAck)
+                out.appendBigEndian(sequence)
+            case let .keyframeAck(frameId):
+                out.append(ScreenWire.tagKeyframeAck)
+                out.appendBigEndian(frameId)
+            }
+            return out
+        }
+
+        static func decode(_ data: Data) -> Probe? {
+            var reader = WireReader(data)
+            guard let tag = reader.u8() else { return nil }
+            if tag == ScreenWire.tagConfigAck {
+                return reader.isEmpty ? .configAck : nil
+            }
+            guard let nonce = reader.u64(), reader.isEmpty else { return nil }
+            switch tag {
+            case ScreenWire.tagPing: return .ping(nonce)
+            case ScreenWire.tagPong: return .pong(nonce)
+            case ScreenWire.tagInputAck: return .inputAck(nonce)
+            case ScreenWire.tagKeyframeAck: return .keyframeAck(nonce)
+            default: return nil
+            }
+        }
+    }
+
+    // MARK: - Input (viewer → host)
+
+    enum PointerButton: UInt8 {
+        case left = 1
+        case right = 2
+        case middle = 3
+    }
+
+    /// Modifier bits, mirroring the macOS event flags the host sets.
+    struct Modifiers: OptionSet {
+        let rawValue: UInt16
+        static let shift = Modifiers(rawValue: 1 << 0)
+        static let control = Modifiers(rawValue: 1 << 1)
+        static let option = Modifiers(rawValue: 1 << 2)
+        static let command = Modifiers(rawValue: 1 << 3)
+        static let capsLock = Modifiers(rawValue: 1 << 4)
+        static let function = Modifiers(rawValue: 1 << 5)
+    }
+
+    /// Coordinates are normalized `0...1` against the shared frame, origin
+    /// top-left. `keycode` is a macOS virtual keycode (kVK_*). Scroll deltas
+    /// are in lines; positive dy scrolls content up.
+    enum InputEvent {
+        case pointerMove(x: Float, y: Float)
+        case pointerButton(button: PointerButton, pressed: Bool, x: Float, y: Float)
+        case scroll(dx: Float, dy: Float, x: Float, y: Float)
+        case key(keycode: UInt16, pressed: Bool, modifiers: Modifiers)
+
+        var encodedLength: Int {
+            switch self {
+            case .pointerMove: 9
+            case .pointerButton: 11
+            case .scroll: 17
+            case .key: 6
+            }
+        }
+
+        fileprivate func encode(into out: inout Data) {
+            switch self {
+            case let .pointerMove(x, y):
+                out.append(1)
+                out.appendBigEndian(x.bitPattern)
+                out.appendBigEndian(y.bitPattern)
+            case let .pointerButton(button, pressed, x, y):
+                out.append(2)
+                out.append(button.rawValue)
+                out.append(pressed ? 1 : 0)
+                out.appendBigEndian(x.bitPattern)
+                out.appendBigEndian(y.bitPattern)
+            case let .scroll(dx, dy, x, y):
+                out.append(3)
+                out.appendBigEndian(dx.bitPattern)
+                out.appendBigEndian(dy.bitPattern)
+                out.appendBigEndian(x.bitPattern)
+                out.appendBigEndian(y.bitPattern)
+            case let .key(keycode, pressed, modifiers):
+                out.append(4)
+                out.appendBigEndian(keycode)
+                out.append(pressed ? 1 : 0)
+                out.appendBigEndian(modifiers.rawValue)
+            }
+        }
+
+        fileprivate static func decode(from reader: inout WireReader) -> InputEvent? {
+            switch reader.u8() {
+            case 1:
+                guard let x = reader.f32(), let y = reader.f32() else { return nil }
+                return .pointerMove(x: x, y: y)
+            case 2:
+                guard let rawButton = reader.u8(),
+                      let button = PointerButton(rawValue: rawButton),
+                      let pressed = reader.u8(),
+                      let x = reader.f32(), let y = reader.f32()
+                else { return nil }
+                return .pointerButton(button: button, pressed: pressed != 0, x: x, y: y)
+            case 3:
+                guard let dx = reader.f32(), let dy = reader.f32(),
+                      let x = reader.f32(), let y = reader.f32()
+                else { return nil }
+                return .scroll(dx: dx, dy: dy, x: x, y: y)
+            case 4:
+                guard let keycode = reader.u16(),
+                      let pressed = reader.u8(),
+                      let rawModifiers = reader.u16()
+                else { return nil }
+                return .key(
+                    keycode: keycode,
+                    pressed: pressed != 0,
+                    modifiers: Modifiers(rawValue: rawModifiers)
+                )
+            default:
+                return nil
+            }
+        }
+    }
+
+    /// A coalesced burst of input. `sequence` numbers batches monotonically;
+    /// the host drops batches at or below the last applied sequence so
+    /// duplicated or reordered datagrams cannot replay input.
+    struct InputBatch {
+        var sequence: UInt64
+        var events: [InputEvent]
+
+        var containsRelease: Bool {
+            events.contains { event in
+                switch event {
+                case let .pointerButton(_, pressed, _, _),
+                     let .key(_, pressed, _):
+                    return !pressed
+                case .pointerMove, .scroll:
+                    return false
+                }
+            }
+        }
+
+        func encode() -> Data {
+            var out = Data(capacity: 10 + events.count * 17)
+            out.append(ScreenWire.tagInputBatch)
+            out.appendBigEndian(sequence)
+            let count = min(events.count, Int(UInt8.max))
+            out.append(UInt8(count))
+            for event in events.prefix(count) {
+                event.encode(into: &out)
+            }
+            return out
+        }
+
+        static func decode(_ data: Data) -> InputBatch? {
+            var reader = WireReader(data)
+            guard reader.u8() == ScreenWire.tagInputBatch,
+                  let sequence = reader.u64(),
+                  let count = reader.u8()
+            else { return nil }
+            var events: [InputEvent] = []
+            events.reserveCapacity(Int(count))
+            for _ in 0..<count {
+                guard let event = InputEvent.decode(from: &reader) else { return nil }
+                events.append(event)
+            }
+            guard reader.isEmpty else { return nil }
+            return InputBatch(sequence: sequence, events: events)
+        }
+    }
+
+    // MARK: - Control messages (reliable stream)
+
+    /// Decoder bootstrap: codec, dimensions, and out-of-band parameter sets
+    /// (SPS/PPS for H.264, VPS/SPS/PPS for HEVC), each without start codes.
+    struct Config {
+        var codec: Codec
+        var width: UInt32
+        var height: UInt32
+        var fps: UInt16
+        var parameterSets: [Data]
+    }
+
+    enum ControlMessage {
+        case config(Config)
+        case goodbye
+        case error(String)
+        /// Viewer asks the host to force an IDR — sent on attach and after a
+        /// stretch of undecodable frames.
+        case keyframeRequest
+
+        func encode() -> Data {
+            switch self {
+            case let .config(config):
+                var out = Data(capacity: 16)
+                out.append(1)
+                out.append(config.codec.rawValue)
+                out.appendBigEndian(config.width)
+                out.appendBigEndian(config.height)
+                out.appendBigEndian(config.fps)
+                let count = min(config.parameterSets.count, Int(UInt8.max))
+                out.append(UInt8(count))
+                for set in config.parameterSets.prefix(count) {
+                    let length = UInt16(min(set.count, Int(UInt16.max)))
+                    out.appendBigEndian(length)
+                    out.append(set.prefix(Int(length)))
+                }
+                return out
+            case .goodbye:
+                return Data([2])
+            case let .error(text):
+                var out = Data(capacity: 1 + text.utf8.count)
+                out.append(3)
+                out.append(contentsOf: Array(text.utf8))
+                return out
+            case .keyframeRequest:
+                return Data([4])
+            }
+        }
+
+        static func decode(_ data: Data) -> ControlMessage? {
+            var reader = WireReader(data)
+            switch reader.u8() {
+            case 1:
+                guard let rawCodec = reader.u8(),
+                      let codec = Codec(rawValue: rawCodec),
+                      let width = reader.u32(),
+                      let height = reader.u32(),
+                      let fps = reader.u16(),
+                      let count = reader.u8()
+                else { return nil }
+                var parameterSets: [Data] = []
+                parameterSets.reserveCapacity(Int(count))
+                for _ in 0..<count {
+                    guard let length = reader.u16(),
+                          let set = reader.take(Int(length))
+                    else { return nil }
+                    parameterSets.append(set)
+                }
+                guard reader.isEmpty else { return nil }
+                return .config(Config(
+                    codec: codec,
+                    width: width,
+                    height: height,
+                    fps: fps,
+                    parameterSets: parameterSets
+                ))
+            case 2:
+                return .goodbye
+            case 3:
+                return .error(String(decoding: reader.rest(), as: UTF8.self))
+            case 4:
+                return .keyframeRequest
+            default:
+                return nil
+            }
+        }
+    }
+}
+
+// MARK: - Byte cursor
+
+/// Big-endian byte cursor over a `Data`, index-base safe for slices.
+struct WireReader {
+    private let data: Data
+    private var at: Data.Index
+
+    init(_ data: Data) {
+        self.data = data
+        self.at = data.startIndex
+    }
+
+    var isEmpty: Bool { at == data.endIndex }
+
+    mutating func take(_ n: Int) -> Data? {
+        guard let end = data.index(at, offsetBy: n, limitedBy: data.endIndex) else { return nil }
+        let slice = data.subdata(in: at..<end)
+        at = end
+        return slice
+    }
+
+    mutating func u8() -> UInt8? {
+        take(1)?.first
+    }
+
+    mutating func u16() -> UInt16? {
+        guard let bytes = take(2) else { return nil }
+        return bytes.reduce(UInt16(0)) { ($0 << 8) | UInt16($1) }
+    }
+
+    mutating func u32() -> UInt32? {
+        guard let bytes = take(4) else { return nil }
+        return bytes.reduce(UInt32(0)) { ($0 << 8) | UInt32($1) }
+    }
+
+    mutating func u64() -> UInt64? {
+        guard let bytes = take(8) else { return nil }
+        return bytes.reduce(UInt64(0)) { ($0 << 8) | UInt64($1) }
+    }
+
+    mutating func f32() -> Float? {
+        guard let bits = u32() else { return nil }
+        return Float(bitPattern: bits)
+    }
+
+    mutating func rest() -> Data {
+        let slice = data.subdata(in: at..<data.endIndex)
+        at = data.endIndex
+        return slice
+    }
+}
+
+private extension Data {
+    mutating func appendBigEndian<T: FixedWidthInteger>(_ value: T) {
+        Swift.withUnsafeBytes(of: value.bigEndian) { append(contentsOf: $0) }
+    }
+}

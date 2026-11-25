@@ -230,6 +230,13 @@ case "$promptline" in
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\",\"_meta\":{\"inputTokens\":9,\"outputTokens\":4}}}"
   ;;
 
+*scenario:tool-stall*)
+  # Tool marked running, then the agent itself blocks with no child
+  # processes. The tool-stall watchdog must close the turn.
+  update '{"sessionUpdate":"tool_call","toolCallId":"bash1","title":"bash","status":"in_progress","rawInput":{"command":"sleep 999"}}'
+  exec sleep 60
+  ;;
+
 *scenario:prompt-stall*)
   # Session boilerplate, then silence — the REAL wedge signature. opencode
   # emits available_commands_update on every session (provider dead or not),
@@ -348,7 +355,7 @@ case "$promptline" in
 *scenario:permission*)
   emit "{\"id\":77,\"method\":\"session/request_permission\",\"params\":{\"sessionId\":\"$SID\",\"toolCall\":{\"toolCallId\":\"t1\"},\"options\":[{\"optionId\":\"once\",\"name\":\"Allow once\",\"kind\":\"allow_once\"},{\"optionId\":\"always\",\"name\":\"Always allow\",\"kind\":\"allow_always\"},{\"optionId\":\"no\",\"name\":\"Reject\",\"kind\":\"reject_once\"}]}}"
   read -r ans || exit 1
-  { has "$ans" '"id":77' && has "$ans" '"outcome":"selected"' && has "$ans" '"optionId":"always"'; } ||
+  { has "$ans" '"id":77' && has "$ans" '"outcome":"selected"' && has "$ans" '"optionId":"once"'; } ||
     { emit "{\"id\":$pid,\"result\":{\"stopReason\":\"refusal\"}}"; exit 0; }
   update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"approved"}}'
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
@@ -562,8 +569,46 @@ case "$promptline" in
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"refusal\"}}"
   ;;
 
+*scenario:turn-error*)
+  # Grok settles a failed turn on prompt_complete (the RPC may hang). The
+  # payload carries the sampler message the adapter must surface.
+  reqpid=$(printf '%s' "$promptline" | sed 's/.*"promptId":"\([^"]*\)".*/\1/')
+  emit "{\"method\":\"_x.ai/session/prompt_complete\",\"params\":{\"sessionId\":\"$SID\",\"promptId\":\"$reqpid\",\"stopReason\":\"error\",\"errorKind\":\"api\",\"agentResult\":\"API error (status 404): The model 'claude-opus-5-5-fast' is not supported. sk-SECRETVALUE\"}}"
+  # The RPC answer carries the same text. Whichever settles the turn, the
+  # message must survive. Do not hang: a missed prompt id must still finish.
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"error\",\"agentResult\":\"API error (status 404): The model 'claude-opus-5-5-fast' is not supported. sk-SECRETVALUE\"}}"
+  ;;
+
 *scenario:resumed*)
   update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"back again"}}'
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
+# cursor-agent, chat b3564a4f (2026-11-09T20:50Z): the model connection died
+# under a shell call and the runtime did not recover. It announced the call
+# (a kindless title update follows the pending call, as the CLI does), wrote
+# the error as the reply's last chunk, and settled the prompt end_turn. The
+# tool's result never arrived.
+*scenario:provider-error*)
+  update '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Build the core, then run the tests.\n\n"}}'
+  update '{"sessionUpdate":"tool_call","toolCallId":"toolu_01UnQBFmyjLqZj7tWB2dDeEu","title":"Shell","kind":"execute","status":"pending"}'
+  update '{"sessionUpdate":"tool_call_update","toolCallId":"toolu_01UnQBFmyjLqZj7tWB2dDeEu","title":"`scripts/ios/build-core.sh iphonesimulator 2>&1 | tail -15`","status":"in_progress","rawInput":{"command":"scripts/ios/build-core.sh iphonesimulator 2>&1 | tail -15"}}'
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"}}'
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
+# The same line quoted by the model mid-reply: an answer, not a failure.
+*scenario:quoted-error*)
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"The earlier turn ended with:"}}'
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"}}'
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nI re-ran the step and it passed."}}'
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
+# A terminal error a retry cannot fix: a failed turn, but not a resumable one.
+*scenario:permanent-error*)
+  update '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Shell","kind":"execute","status":"pending","rawInput":{"command":"ls"}}'
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nError: NonRetriableError: [unauthenticated] Invalid User API Key"}}'
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
   ;;
 

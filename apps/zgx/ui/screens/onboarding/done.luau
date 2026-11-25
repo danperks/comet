@@ -1,7 +1,8 @@
 -- Setup's ending. Signed in: the organization is ready, and what was set up
 -- in a few lines (the organization and your place in it, who was invited
 -- in this run, where its chats live), and the way into it. Without an
--- account: the chats stay on this Mac, and the way into Zeron. Not a
+-- account: the chats stay on this Mac, and the way into Zeron. On a
+-- self-hosted server with no sign-in: they sync through it. Not a
 -- numbered step, so no dots. The gallery's All set is the design.
 --
 -- Not wired yet: the shell doesn't exist in this app, so the way in
@@ -12,6 +13,7 @@ local people_ds = require("@ds/people")
 local Onboarding = ds.Onboarding
 local state = require("./state")
 local actions = require("./actions")
+local auth = require("@account/auth")
 
 export type Props = { on_back: () -> () }
 
@@ -73,6 +75,14 @@ return function(props: Props): Node
 		table.insert(rows, ds.Settings.Row {
 			label = ui.t("onboarding.done.synced.label"),
 			description = ui.t("onboarding.done.synced.description"),
+			lead = tick(),
+		})
+	elseif state.path:peek() == "self_hosted" then
+		-- A self-hosted server: chats sync through it, and it's named.
+		table.insert(rows, ds.Settings.Row {
+			label = ui.t("onboarding.done.self_hosted.label"),
+			description = auth.edge:peek() or "",
+			truncate = true,
 			lead = tick(),
 		})
 	else

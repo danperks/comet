@@ -24,7 +24,7 @@ placeholder and uses the existing 2–15 second retry ladder.
 ```sh
 cargo test -p zeron-proto -p zeron-doc
 cargo test -p zeron-engine generated_image
-cargo test -p zeron-engine --test e2e --test device_routing --test workspace_sync
+cargo test -p zeron-engine --test it -- e2e:: device_routing:: workspace_sync::
 cargo test -p zeron-harness codex
 cargo test -p zeron-harness --test codex
 cargo test -p zeron-ui transcript
@@ -53,7 +53,7 @@ installation and a model/account provisioned for image generation.
 
 ```sh
 cargo test -p zeron-harness --test codex real_image_generation_smoke -- --ignored
-cargo test -p zeron-engine --test e2e real_image_generation_profile_smoke -- --ignored
+cargo test -p zeron-engine --test it e2e::real_image_generation_profile_smoke -- --ignored
 ```
 
 The harness smoke checks that the real provider returns an existing saved file;

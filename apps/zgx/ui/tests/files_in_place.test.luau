@@ -238,6 +238,30 @@ test("another session in the folder keeps the tree; another folder shows its own
 	expect(app:wait('role:treeitem "a01.txt"', { timeout_ms = 15000 })).to_be(true)
 end)
 
+-- The host holds an update it would install by itself (the app restarting
+-- with nobody there, src/about.rs) for as long as a file has unsaved edits:
+-- it's told when the first appear and when the last are saved.
+test("the host is told while a file has unsaved edits, and once they're saved", function()
+	local app = open_pane()
+	open_long(app)
+	expect(calls(app)).never.to_contain("unsaved:true")
+	type_in(app, "x")
+	expect(eventually(app, function(): boolean
+		return string.find(calls(app), "unsaved:true", 1, true) ~= nil
+	end)).to_be(true)
+	-- (Typing on says nothing more: it's said as it changes.)
+	app:type(EDITOR, "y")
+	app:frames(30)
+	local _, said = string.gsub(calls(app), "unsaved:true", "")
+	expect(said).to_be(1)
+	app:key("cmd+s")
+	expect(eventually(app, function(): boolean
+		local all = calls(app)
+		local saved = string.find(all, "write:long.txt", 1, true)
+		return saved ~= nil and string.find(all, "unsaved:false", saved, true) ~= nil
+	end)).to_be(true)
+end)
+
 test("unsaved edits outlive a visit to another folder", function()
 	local app = open_pane()
 	open_long(app)

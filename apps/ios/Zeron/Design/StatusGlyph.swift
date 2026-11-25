@@ -17,9 +17,10 @@ enum StatusTone {
 /// - `.trailer`: the transcript's 3×3 gradient spinner (pastel rows).
 /// - `.dot`: a static 6 pt circle (every non-working state).
 /// - `.check`: completed-and-unseen.
-/// Animations are Core Animation keyframes — render-server driven, no
-/// main-thread work per frame.
-final class StatusGlyph: UIView {
+/// The spinners step on the shared `IndicatorClock` (8 frames a second, one
+/// cell of the ring per frame) rather than run a repeating Core Animation,
+/// which would hold the display at its full rate while one is on screen.
+final class StatusGlyph: UIView, IndicatorClockClient {
     enum Kind: Equatable {
         case none
         case spinner
@@ -31,6 +32,13 @@ final class StatusGlyph: UIView {
     }
 
     var kind: Kind { didSet { if kind != oldValue { rebuild() } } }
+    /// Frames in one 750 ms turn of a spinner.
+    static let frames = 6
+    let ticksPerFrame = Int(IndicatorClock.rate * 0.75) / StatusGlyph.frames
+    var isClockPaused = false { didSet { if isClockPaused != oldValue { updateClock() } } }
+    override var isHidden: Bool { didSet { if isHidden != oldValue { updateClock() } } }
+    /// A loader faded out stays in its screen at alpha 0.
+    override var alpha: CGFloat { didSet { if (alpha > 0) != (oldValue > 0) { updateClock() } } }
     private var cells: [CALayer] = []
     private let checkLayer = CAShapeLayer()
     private let symbolView = UIImageView()
@@ -142,11 +150,35 @@ final class StatusGlyph: UIView {
 
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        if window != nil { restyle() }
+        if window != nil { restyle() } else { updateClock() }
+    }
+
+    /// Whether this glyph is asking the clock for frames: a spinner that is
+    /// in a window and not hidden, faded out or paused (and motion is allowed).
+    var isSpinning: Bool {
+        (kind == .spinner || kind == .trailer) && window != nil && !isHidden && alpha > 0 && !isClockPaused
+            && !UIAccessibility.isReduceMotionEnabled
+    }
+
+    private func updateClock() {
+        if isSpinning { IndicatorClock.shared.add(self) } else { IndicatorClock.shared.remove(self) }
+    }
+
+    /// Where each cell sits in the turn, 0..<1.
+    private func phase(_ i: Int) -> Double {
+        kind == .spinner ? Double(Self.ring[i / 2][i % 2]) / 6 : Double(2 - i / 3 + abs(i % 3 - 1)) / 4
+    }
+
+    func show(tick: Int) {
+        guard kind == .spinner || kind == .trailer else { return }
+        let turn = Double(tick / ticksPerFrame % Self.frames) / Double(Self.frames)
+        for (i, cell) in cells.enumerated() {
+            cell.opacity = Float(Self.opacity(phase(i) + turn))
+        }
     }
 
     private func restyle() {
-        let reduce = UIAccessibility.isReduceMotionEnabled
+        defer { updateClock() }
         switch kind {
         case .none:
             break
@@ -158,24 +190,18 @@ final class StatusGlyph: UIView {
             symbolView.tintColor = color
         case .spinner, .trailer:
             let spinner = kind == .spinner
+            CATransaction.begin()
+            CATransaction.setDisableActions(true)
             for (i, cell) in cells.enumerated() {
                 let row = spinner ? i / 2 : i / 3
-                let col = spinner ? i % 2 : i % 3
                 let tint = spinner ? Self.glyphTints[row] : Self.trailerTints[row]
                 cell.backgroundColor = tint.resolvedColor(with: traitCollection).cgColor
-                let phase = spinner ? Double(Self.ring[row][col]) / 6 : Double(2 - row + abs(col - 1)) / 4
-                cell.removeAllAnimations()
-                cell.opacity = Float(Self.opacity(phase))
-                guard !reduce else { continue }
-                let a = CAKeyframeAnimation(keyPath: "opacity")
-                a.values = [1, 0.1, 0.1, 1]
-                a.keyTimes = [0, 0.45, 0.92, 1]
-                a.duration = 0.75
-                a.repeatCount = .infinity
-                a.timeOffset = phase * 0.75
-                a.isRemovedOnCompletion = false
-                cell.add(a, forKey: "spin")
+                // The resting frame (reduced motion keeps it); the clock
+                // takes over from the frame it is on.
+                cell.opacity = Float(Self.opacity(phase(i)))
             }
+            if isSpinning { show(tick: IndicatorClock.shared.tick) }
+            CATransaction.commit()
         }
     }
 }
@@ -213,7 +239,7 @@ final class PRBadgeView: UIView {
         backgroundColor = tone.withAlphaComponent(0.08)
         icon.image = PRIcon.image(side: size)
         icon.tintColor = tone.withAlphaComponent(0.85)
-        label.font = Fonts.ui(.monoMedium, size)
+        label.font = Fonts.exact(.monoMedium, size)
         label.textColor = tone.withAlphaComponent(0.85)
         label.text = "\(number)"
         let word = switch state { case .open: "open"; case .merged: "merged"; case .closed: "closed"; case .draft: "draft" }

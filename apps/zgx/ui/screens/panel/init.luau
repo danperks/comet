@@ -66,6 +66,8 @@ local ContextMenu = require("@ds/context_menu")
 local IconButton = require("@ds/icon_button").IconButton
 
 local state = require("@app/screens/panel/state")
+-- Forge: the Screen tab (the `screen-share` patch).
+local ForgeScreen = require("@app/screens/panel/forge_screen_pane")
 -- Tab groups. A panel's tabs can be split into groups laid out side
 -- by side and above one another (the tree of screens/shell/split), each
 -- with a strip of its own and the tab it shows; the focused one lifted,
@@ -139,6 +141,22 @@ do
 	end
 end
 
+-- Forge: a Zeron Agent's pane (screens/panel/forge_agent_pane), loaded the
+-- same way: a tab of its coordinator chat's panel, kept as a plugin's tab
+-- is (screens/panel/state) and drawn here.
+type ForgeAgentModule = { title: (tab: any) -> string?, tab: (tab: any) -> Node?, opener: any }
+local ForgeAgent: ForgeAgentModule? = nil
+do
+	local ok, found = pcall(function(): ForgeAgentModule
+		return (require :: any)("@app/screens/panel/forge_agent_pane")
+	end)
+	if ok then
+		ForgeAgent = found
+	else
+		print(`zeron-zgx: the panel's Agent pane didn't load: {found}`)
+	end
+end
+
 -- A browser tab's view (screens/panel/browser), loaded the same way.
 type BrowserModule = {
 	title: (tab: state.Tab) -> string?,
@@ -175,6 +193,19 @@ do
 	end
 end
 
+-- (Forge: `plan-view`.) The Plan tab (screens/panel/plan), loaded the same way.
+local Plan: { Tab: (props: { session: string? }) -> Node }? = nil
+do
+	local ok, found = pcall(function(): any
+		return (require :: any)("@app/screens/panel/plan")
+	end)
+	if ok then
+		Plan = found
+	else
+		print(`zeron-zgx: the panel's plan tab didn't load: {found}`)
+	end
+end
+
 type Tab = state.Tab
 
 local M = {}
@@ -200,6 +231,23 @@ local claimed = false
 local closer: ((id: string) -> ())? = nil
 local shown_key: (() -> string?)? = nil
 local is_shown: (() -> boolean)? = nil
+
+-- The key that closes a tab, as its menu and its × say it: the app's Close
+-- (⇧⌘W in Forge, where ⌘W archives the session open), wherever Settings →
+-- Shortcuts has it; nil with none.
+local function close_combo(): string?
+	local keys = (require :: any)("@app/screens/shell/keys")
+	local combo = keys.combo("shell.close")
+	return if combo ~= "" then combo else nil
+end
+-- Its ×'s tooltip: "Close Tab ⇧⌘W", the key left out with none.
+local function close_tip(): string
+	local combo = close_combo()
+	if combo then
+		return ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text(combo) }):get()
+	end
+	return ui.t("panel.tab.close"):get()
+end
 
 -- Whether the active tab's terminal has the keyboard (a terminal's focus
 -- is its own: its node may not say).
@@ -422,6 +470,23 @@ function M.model_in_lane(): boolean
 	return Lanes.open_model(tab)
 end
 
+-- Whether the panel showing has the keyboard: the last focus was inside
+-- it, or its terminal or its page has its own. The shell asks as the
+-- window comes back (screens/shell/activation_focus: the composer takes
+-- the keys only from nothing).
+function M.has_keyboard(): boolean
+	local k = if shown_key then shown_key() else nil
+	if not k or (is_shown and not is_shown()) then
+		return false
+	end
+	if focus_in == k or terminal_focused(k) then
+		return true
+	end
+	local s = state.of(k)
+	local tab = if s.active then state.find(k, s.active) else nil
+	return tab ~= nil and tab.kind == "browser" and Browser ~= nil and Browser.has_keyboard(tab)
+end
+
 -- Close the visible panel's active tab regardless of keyboard focus. The
 -- shell keeps the panel mounted while hidden, so its layout supplies visibility.
 function M.close_active_tab(): boolean
@@ -595,6 +660,10 @@ function M.open_plugin_tab(session: any, tab: { [string]: any })
 	end
 end
 
+if ForgeAgent then
+	ForgeAgent.opener = M.open_plugin_tab
+end
+
 -- A lane (a side chat, a subagent) as a tab of `session`'s panel: the one
 -- already showing it, else a new one, and the panel open.
 function M.open_lane_tab(session: string, lane: { kind: string, id: string, title: string, data: any? })
@@ -642,7 +711,12 @@ local function title_of(tab: Tab): (string, boolean)
 		return Lanes.title(tab), false
 	end
 	if tab.kind == "plugin" then
-		return tab.title or ui.t("panel.tab.plugin"):get(), false
+		-- (Forge: an Agent's pane, by its Agent's name as it's called now.)
+		local forge = if ForgeAgent then ForgeAgent.title(tab) else nil
+		return forge or tab.title or ui.t("panel.tab.plugin"):get(), false
+	end
+	if tab.kind == "plan" then
+		return ui.t("panel.tab.plan"):get(), false
 	end
 	if tab.kind == "browser" then
 		local t = if Browser then Browser.title(tab) else nil
@@ -850,6 +924,7 @@ M.Panel = ui.component(function(props: Props): Node
 					return ui.image { src = path, w = 14, h = 14, fit = "contain", rounded = "$radius.sm" }
 				end)
 			elseif tab.kind == "plugin" then Icon { name = (tab.icon or "widget") :: any, size = 14 }
+			elseif tab.kind == "plan" then Icon { name = "checklist", size = 14 }
 			elseif (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then Icon { name = Lanes.icon(tab) :: any, size = 14 }
 			else ui.presence(function(): string
 				-- (A file tab's file by its name; none yet, "": by the file,
@@ -917,7 +992,7 @@ M.Panel = ui.component(function(props: Props): Node
 			items = function(): { any }
 				local entries: { any } = {
 					-- (Strings: the menu types ahead through them.)
-					{ label = ui.t("panel.tab.close"):get(), icon = "close-thin", shortcut = "cmd+w", on_select = function()
+					{ label = ui.t("panel.tab.close"):get(), icon = "close-thin", shortcut = close_combo(), on_select = function()
 						close(id)
 					end },
 					{ label = ui.t("panel.tab.close_others"):get(), on_select = function()
@@ -1066,7 +1141,7 @@ M.Panel = ui.component(function(props: Props): Node
 							return IconButton {
 								label = ui.t("panel.tab.close"),
 								-- zgx-lint: allow(untracked-get)
-								tooltip = ui.t("panel.tab.close_tooltip", { key = ui.shortcut_text("cmd+w") }):get(),
+								tooltip = close_tip(),
 								tooltip_side = "bottom",
 								size = "sm",
 								tone = "quiet",
@@ -1376,7 +1451,20 @@ M.Panel = ui.component(function(props: Props): Node
 		if (tab.kind == "side_chat" or tab.kind == "subagent") and Lanes then
 			return Lanes.Tab { tab = tab }
 		end
+		if tab.kind == "plan" then
+			local chat = if string.sub(k, 1, 5) == "chat:" then string.sub(k, 6) else nil
+			return if Plan then Plan.Tab { session = chat } else ui.column { grow = 1 }
+		end
+		-- Forge: the chat's host's screen (screens/panel/forge_screen_pane).
+		if tab.kind == "plugin" and tab.plugin == ForgeScreen.PLUGIN then
+			return ForgeScreen.Tab { panel = k, tab = tab }
+		end
 		if tab.kind == "plugin" then
+			-- (Forge: an Agent's pane is the app's own to draw.)
+			local forge = if ForgeAgent then ForgeAgent.tab(tab) else nil
+			if forge then
+				return forge
+			end
 			-- What its plugin fills, by selector (`.plugin-tab`): until then,
 			-- or with its plugin off, a quiet word. What's around it gives
 			-- the tab, so the plugin's node reads it in its place.

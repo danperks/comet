@@ -23,6 +23,7 @@ use crate::commands::{SessionCommandEntry, SessionCommandStatus};
 use crate::constants::{SESSION_SCHEMA_VERSION, TAIL_MESSAGE_COUNT};
 use crate::parts::{MessagePart, MessageStatus, SubagentStatus};
 
+mod forge_compat;
 /// The plugins' sends a chat keeps a record of (`SessionDoc::sent_by`).
 pub const SENT_BY_KEPT: usize = 200;
 
@@ -951,7 +952,7 @@ impl SessionDoc {
             .get_deep_value()
             .to_json_value();
         let raw: Vec<serde_json::Value> = serde_json::from_value(messages)?;
-        Ok(raw
+        let mut entries: Vec<SessionMessageEntry> = raw
             .into_iter()
             .filter_map(|v| match entry_from_json(v) {
                 Ok(entry) => Some(entry),
@@ -964,7 +965,9 @@ impl SessionDoc {
                     None
                 }
             })
-            .collect())
+            .collect();
+        forge_compat::stamp_child_status(&self.doc, &mut entries);
+        Ok(entries)
     }
 
     /// [`Self::read_entries`], paying only for the entries `changed` names
@@ -1143,6 +1146,7 @@ impl SessionDoc {
             }
         }
         entries.reverse();
+        forge_compat::stamp_child_status(&self.doc, &mut entries);
         // Preserve the joined id even when the first included segment's root
         // is outside the window, so its text rows survive the full reset.
         if let Some(first) = entries.first_mut()
@@ -1728,6 +1732,7 @@ fn entry_from_json(v: serde_json::Value) -> Result<SessionMessageEntry, DocError
         #[serde(default)]
         duration_ms: Option<i64>,
     }
+    let v = forge_compat::normalize_entry(v);
     match serde_json::from_value::<RawEntry>(v.clone()) {
         Ok(raw) => Ok(SessionMessageEntry {
             id: raw.id,
@@ -2703,7 +2708,7 @@ mod tests {
         for n in 0..3 {
             doc.queue_command(&SessionCommandEntry {
                 id: format!("c{n}"),
-                payload: SessionCommandPayload::Steer { prompt: "focus".into(), message_id: None },
+                payload: SessionCommandPayload::Steer { prompt: "focus".into(), message_id: None, interrupt: false },
                 issued_by: "dev".into(),
                 issued_at: n,
                 based_on: None,
@@ -3768,6 +3773,7 @@ mod tests {
             payload: SessionCommandPayload::Steer {
                 prompt: "focus".into(),
                 message_id: None,
+                interrupt: false,
             },
             issued_by: "dev-b".into(),
             issued_at: 10,
@@ -3783,6 +3789,19 @@ mod tests {
         assert_eq!(commands.len(), 1);
         assert_eq!(commands[0].status, SessionCommandStatus::Applied);
         assert_eq!(commands[0].payload, entry.payload);
+
+        // An interrupting steer keeps its flag through the doc.
+        let urgent = SessionCommandEntry {
+            id: "c2".into(),
+            payload: SessionCommandPayload::Steer {
+                prompt: "stop that".into(),
+                message_id: Some("m2".into()),
+                interrupt: true,
+            },
+            ..entry
+        };
+        doc.queue_command(&urgent).unwrap();
+        assert_eq!(doc.read_commands().unwrap()[1].payload, urgent.payload);
     }
 
     #[test]

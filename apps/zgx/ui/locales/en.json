@@ -449,6 +449,7 @@
       "session_name": "Session name",
       "archive": "Archive",
       "unarchive": "Unarchive",
+      "discard_draft": "Discard draft",
       "session_actions": "Session actions",
       "projects": "Projects",
       "devices": "Devices",
@@ -494,7 +495,22 @@
         "projects_first": "Projects first",
         "empty_projects": "Empty projects",
         "activity": "Activity",
+        "forge_status": "Status",
+        "forge_workspace": "Workspace",
+        "forge_machine": "Machine",
+        "forge_activity": "Last active",
+        "forge_status_dot": "Status dot",
         "activity_settings": "Activity settings…"
+      },
+      "forge_buckets": {
+        "today": "Today",
+        "yesterday": "Yesterday",
+        "last_7_days": "Last 7 days",
+        "older": "Older",
+        "needs_attention": "Needs attention",
+        "working": "Working",
+        "unread": "Unread",
+        "done": "Done"
       },
       "empty": "No sessions yet",
       "resize": "Resize sidebar",
@@ -636,6 +652,9 @@
       "stop_dictating": "Stop dictating",
       "dictate": "Dictate",
       "queue_message": "Queue message",
+      "forge_queue_tip": "{key} queues this. On the empty box, {key} again sends the next queued message now.",
+      "forge_queue_tip_mod": "{key} queues this.",
+      "forge_stop_tip": "Stop. {key} sends the next queued message now.",
       "send_message": "Send message",
       "send_auto_unavailable": "Auto isn't available for this agent. Choose another access mode to send.",
       "stop": "Stop",
@@ -747,7 +766,13 @@
       "copy_message": "Copy message",
       "switched": "Switched from {from} to {to}",
       "message_from": "Message from",
+      "reply_from": "Reply from",
+      "message_from_agent": "Message from Agent",
+      "show_message": "Show the message",
+      "hide_message": "Hide the message",
       "not_delivered": "Not delivered — send again",
+      "forge_not_sent": "Not sent: stopped before it ran",
+      "forge_send_again": "Send again",
       "reply": "Reply",
       "you": "You",
       "agent": "Agent",
@@ -844,6 +869,7 @@
       "steer": "Steer",
       "send_next": "Send next",
       "send_now_hint": "Send now, interrupting the turn",
+      "forge_send_now": "Send now (interrupt)",
       "steer_hint": "Steer: a word to the agent mid-turn",
       "send_next_hint": "Send at the next turn",
       "hint_last": "{what} · {key}",
@@ -1168,6 +1194,11 @@
         "description": "Otherwise it stays open on its home.",
         "terms": "right panel tabs close empty side"
       },
+      "link_previews": {
+        "label": "Link previews",
+        "description": "Show pasted links as page titles. Fetches each page; Slack links read through a connected Slack MCP server.",
+        "terms": "url links unfurl page title chip paste fetch slack"
+      },
       "privacy": "Privacy",
       "hide_emails": {
         "label": "Hide email addresses",
@@ -1193,6 +1224,16 @@
         "session_agent": "Session agent",
         "auto": "Each thread is named by its own agent.",
         "model": "A small model keeps titles fast and cheap."
+      },
+      "title_frequency": {
+        "label": "Rename threads",
+        "terms": "titles rename retitle frequency every turn",
+        "newChat": "New chats only",
+        "everyTurn": "Every turn",
+        "everyFewTurns": "Every few turns",
+        "newChat_description": "A thread keeps the first title it gets.",
+        "everyTurn_description": "Titles follow the thread after every reply.",
+        "everyFewTurns_description": "Titles catch up every few replies."
       },
       "git": "Git",
       "git_description": "On this computer.",
@@ -1244,10 +1285,23 @@
       "description": "How Zeron looks on this computer.",
       "motion": "Motion",
       "fonts": "Fonts and layout",
+      "transcript": "Transcript",
       "new_chat": "New chat",
       "new_chat_description": "What a new chat opens on.",
       "pt": "{n} pt",
       "pt_default": "{n} pt (default)",
+      "density": {
+        "label": "Tool calls and thinking",
+        "terms": "collapse thinking tools transcript dense density compact summary in progress full expanded detail",
+        "summary": "Summary",
+        "in_progress": "In progress",
+        "full": "Full",
+        "expanded": "Expanded",
+        "summary_description": "Each turn's work folds into one summary line.",
+        "in_progress_description": "Groups stay closed, and a trailing group shows its live or last tool.",
+        "full_description": "Tools fold into groups, and the latest one stays open.",
+        "expanded_description": "Every group opens, with thinking and tool output expanded."
+      },
       "scheme": {
         "label": "Mode",
         "terms": "color scheme system light dark mode",
@@ -1420,6 +1474,16 @@
         "terms": "failure offline audio sound",
         "name": "Errors and disconnections sound"
       },
+      "forge_cuelume": {
+        "label": "Cuelume sounds",
+        "terms": "audio chime pack theme",
+        "description": "Play the Cuelume versions of the session sounds."
+      },
+      "forge_interface": {
+        "label": "Interface sounds",
+        "terms": "audio click hover tick button switch menu feedback",
+        "description": "Soft cues for menus, buttons, switches and new sessions."
+      },
       "unread": {
         "title": "Couldn't read this computer's notification settings",
         "body": "Banners follow what Zeron last saved. Try again in a moment."
@@ -1531,6 +1595,34 @@
       "title": "Providers",
       "terms": "harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse install enable disable accounts sign in login",
       "agent_settings": "Agent settings",
+      "forge_cursor": {
+        "source": {
+          "section": "Source",
+          "label": "Run new chats with",
+          "terms": "cursor sdk cli cursor-agent source",
+          "sdk": "Cursor SDK",
+          "cli": "cursor-agent CLI",
+          "sdk_note": "The pinned Cursor SDK. Chats started on the CLI still resume there.",
+          "cli_note": "Your installed cursor-agent. Chats started on the SDK still resume there.",
+          "overridden": "Set by ZERON_CURSOR_SOURCE on {device}. Unset it there to choose here."
+        },
+        "cli": {
+          "section": "CLI sign-in",
+          "terms": "cursor-agent cli sign in login",
+          "not_installed": "cursor-agent isn't installed on {device}.",
+          "signed_in": "Signed in.",
+          "signed_in_badge": "Signed in",
+          "starting": "Starting the sign-in…",
+          "waiting": "Finish signing in in your browser.",
+          "signed_out": "Not signed in. Chats on the CLI source fail until it is.",
+          "sign_in": "Sign in",
+          "sign_in_again": "Sign in again",
+          "reopen": "Reopen link",
+          "failed": "Couldn't start the sign-in.",
+          "no_link": "cursor-agent didn't give a sign-in link. Try again.",
+          "offline": "{device} can't be reached."
+        }
+      },
       "agents": {
         "label": "Your agents",
         "terms": "accounts sign in usage plan switch remove"
@@ -2378,6 +2470,173 @@
         "description": "Parakeet v3 · {total} MB",
         "remove": "Remove"
       }
+    },
+    "mcp": {
+      "title": "MCP servers",
+      "terms": "mcp model context protocol servers tools stdio http sse oauth remote local command bearer token headers environment",
+      "description": "Handed to ACP agents (Devin, Grok, Hermes, Pi, Antigravity) on their next session, along with a project's own .cursor/mcp.json, .mcp.json or .codex/config.toml. Claude Code, Codex, Cursor and opencode use their own MCP config. Tokens and env values stay on this device.",
+      "yours": {
+        "label": "Your MCP servers",
+        "terms": "list status connected tools refresh edit turn off enable disable sign in sign out remove delete"
+      },
+      "add_one": {
+        "label": "Add an MCP server",
+        "terms": "new local command stdio network url http sse oauth login"
+      },
+      "import_one": {
+        "label": "Import MCP servers",
+        "terms": "copy cursor claude mcp.json claude.json"
+      },
+      "add": "Add server",
+      "import": "Import",
+      "empty_title": "No MCP servers yet",
+      "empty_body": "Add a local command, a network URL, or an OAuth remote.",
+      "offline_title": "Can't show your MCP servers",
+      "status": {
+        "off": "Off",
+        "connecting": "Connecting",
+        "connected": "Connected",
+        "error": "Error",
+        "needs_auth": "Sign in",
+        "refreshing": "Refreshing"
+      },
+      "kind": {
+        "local": "Local",
+        "network": "Network",
+        "oauth": "OAuth"
+      },
+      "blurb": {
+        "local": "A command on this machine (stdio).",
+        "network": "A remote HTTP, SSE, or streamable URL.",
+        "oauth": "A remote server that requires login."
+      },
+      "tools": "{n, plural, one {# tool} other {# tools}}",
+      "more_for": "More for {name}",
+      "use": "Use {name}",
+      "refresh": "Refresh",
+      "refreshing": "Refreshing…",
+      "sign_in": "Sign in",
+      "sign_in_to": "Sign in to {name}",
+      "waiting": "Waiting…",
+      "sign_out": "Sign out",
+      "remove": "Remove…",
+      "remove_title": "Remove “{name}”?",
+      "remove_body": "Agents stop getting it from their next session. Its saved tokens, env values and sign-in are deleted from this device.",
+      "remove_confirm": "Remove server",
+      "signed_in": "Signed in",
+      "signed_out": "Signed out",
+      "imported": "{n, plural, one {Imported # server} other {Imported # servers}}",
+      "nothing_new": "Nothing new in ~/.cursor/mcp.json or ~/.claude.json",
+      "timed_out": "Timed out waiting for browser sign-in",
+      "sign_in_failed": "OAuth failed",
+      "couldnt": "Couldn't do that",
+      "try_later": "Try again in a moment.",
+      "new": {
+        "title": "New server",
+        "description": "Where the server runs, and how Zeron reaches it."
+      },
+      "editor": {
+        "new_title": "{kind, select, local {New Local server} network {New Network server} other {New OAuth server}}",
+        "edit_title": "{kind, select, local {Edit Local server} network {Edit Network server} other {Edit OAuth server}}",
+        "name": "Name",
+        "name_placeholder": "Display name",
+        "command": "Command",
+        "command_hint": "The program to run, without its arguments.",
+        "args": "Arguments",
+        "args_hint": "One per line.",
+        "args_placeholder": "one argument per line",
+        "cwd": "Working directory",
+        "cwd_hint": "Optional.",
+        "cwd_placeholder": "optional",
+        "env": "Environment",
+        "env_hint": "NAME=value per line. Blank keeps the saved values.",
+        "url": "URL",
+        "transport": "Transport",
+        "transport_http": "Streamable HTTP",
+        "transport_sse": "SSE",
+        "headers": "Headers",
+        "headers_hint": "Name: value per line. Blank keeps the saved values.",
+        "bearer": "Bearer token",
+        "bearer_hint": "Optional. Blank keeps the saved one.",
+        "bearer_placeholder": "optional token",
+        "saved": "saved",
+        "saved_names": "saved: {names}",
+        "couldnt_save": "Couldn't save the server",
+        "url_invalid": "The URL must start with http:// or https:// and name a host.",
+        "url_https": "An OAuth server's URL must be https. http is only allowed on localhost.",
+        "invalid": "Check the fields and try again."
+      },
+      "section": "Servers"
+    },
+    "transcript_import": {
+      "title": "Import",
+      "terms": "cursor claude code codex chats transcripts history migrate import",
+      "page_title": "Import chats",
+      "description": "Brings in the chats other tools keep on this computer. Pick how far back a source goes, then Scan and Import it. Clear imported removes the chats this page created; importing again brings them back.",
+      "row_terms": "scan import clear imported window chats transcripts history",
+      "provider": {
+        "cursor": "Cursor",
+        "anthropic": "Anthropic",
+        "openai": "OpenAI"
+      },
+      "source": {
+        "cursor_ide": "Cursor IDE",
+        "cursor_glass": "Cursor Glass",
+        "cursor_cli": "Cursor CLI",
+        "claude_code": "Claude Code",
+        "codex": "Codex"
+      },
+      "window": {
+        "name": "Import window for {source}",
+        "hours24": "Last 24 hours",
+        "days7": "Last 7 days",
+        "days30": "Last 30 days",
+        "days90": "Last 90 days",
+        "all": "All time"
+      },
+      "scan": "Scan",
+      "scan_for": "Scan {source}",
+      "import": "Import",
+      "import_for": "Import {source}",
+      "clear": "Clear imported",
+      "clear_for": "Clear imported {source} chats",
+      "status": {
+        "not_scanned": "Not scanned",
+        "scanning": "Scanning…",
+        "not_found": "Not found",
+        "chats": "{n, plural, one {# chat} other {# chats}}",
+        "last": "last active {ago}",
+        "importing": "Importing…",
+        "clearing": "Clearing…",
+        "imported": "imported {imported} · skipped {skipped} · failed {failed}",
+        "cleared": "cleared {n}"
+      },
+      "try_later": "Try again in a moment."
+    },
+    "pairing": {
+      "title": "Pair a phone",
+      "body": "In the Zeron iPhone app, choose Self-hosted server and scan this code. Anyone with it has full access to this workspace.",
+      "loopback": "This computer reaches the server at {origin}, which a phone can't. Set PUBLIC_ORIGIN on the server to an address your phone can reach (a LAN IP or tailnet name), then open this page again.",
+      "copy": "Copy URL",
+      "copied": "Server URL copied",
+      "code": "Pairing code",
+      "failed": "Couldn't reach the server to build a pairing code."
+    },
+    "self_hosted": {
+      "terms": "self-hosted server edge address url user organization identity",
+      "description": "This Zeron syncs through your own server.",
+      "note": "This server has no sign-in. Every device that can reach it works as this user, in this organization.",
+      "server": {
+        "label": "Server",
+        "terms": "address url edge origin host"
+      },
+      "user": {
+        "label": "User",
+        "terms": "identity who organization"
+      },
+      "org": {
+        "label": "Organization"
+      }
     }
   },
   "common": {
@@ -2759,6 +3018,16 @@
       "stop_waiting": "Stop waiting",
       "stop_waiting_failed": "Couldn't stop waiting",
       "wake_failed": "Couldn't wake this chat"
+    },
+    "archive_undo": {
+      "archived": "Archived “{title}”",
+      "untitled": "New session",
+      "undo": "Undo"
+    },
+    "forge_draft_chats": {
+      "attachments": "Attachments",
+      "open": "Open draft",
+      "discard": "Discard draft"
     }
   },
   "onboarding": {
@@ -2805,7 +3074,10 @@
       "title": "You're all set",
       "body": "Here's what was set up.",
       "body_owner": "You're its owner. Here's what was set up.",
-      "body_member": "You're a member. Here's what was set up."
+      "body_member": "You're a member. Here's what was set up.",
+      "self_hosted": {
+        "label": "Chats sync through your server"
+      }
     },
     "github": {
       "title": "Connect GitHub",
@@ -2880,6 +3152,33 @@
     "get_started": "Get started"
   },
   "chat": {
+    "forge_opus_lock": {
+      "why": "Safety filter fallback — this chat is locked to {model}"
+    },
+    "forge_sign_in": {
+      "title": "Sign in to {name}",
+      "needs": "This chat needs a {name} login on {place}.",
+      "waiting": "Finish signing in in your browser…",
+      "done": "Signed in to {name} on {place}. Send again to carry on.",
+      "failed": "The sign-in failed.",
+      "failed_start": "Couldn't start the sign-in.",
+      "failed_lost": "Lost track of the sign-in.",
+      "failed_offline": "Couldn't reach {place} to sign in.",
+      "failed_timeout": "The sign-in wasn't finished in time.",
+      "code": "Check the page shows this code:",
+      "sign_in": "Sign in",
+      "open_again": "Open again",
+      "cancel": "Cancel",
+      "try_again": "Try again",
+      "this_device": "this device",
+      "cloud": "Cloud",
+      "its_machine": "its machine"
+    },
+    "forge_slack": {
+      "thread": "Slack thread",
+      "open": "Open Slack thread",
+      "open_in": "Open Slack thread in {channel}"
+    },
     "init": {
       "couldnt_show": "{what} couldn't be shown",
       "home": "The new chat page",
@@ -2930,7 +3229,8 @@
       "files": "Zeron: open project files",
       "terminal": "Zeron: open a terminal",
       "rename": "Zeron: rename this conversation",
-      "stop": "Zeron: stop the active run"
+      "stop": "Zeron: stop the active run",
+      "space": "Zeron: start this conversation in another project"
     },
     "find": {
       "no_results": "No results",
@@ -2991,6 +3291,11 @@
         "cloud_needs_project": "Cloud chats work in a project. Pick one Cloud can open."
       }
     },
+    "forge_turn": {
+      "handed_back": "No reply came back, so your message is in the box again.",
+      "stopped": "Stopped.",
+      "continue": "Continue"
+    },
     "composer": {
       "account_not_switched": "Couldn't switch accounts",
       "placeholder": "Ask anything, @ to mention…",
@@ -3030,6 +3335,12 @@
       "no_speech": "No speech recognized. Your draft is unchanged.",
       "transcribing": "Transcribing…",
       "starting": "Starting…"
+    },
+    "forge_running": {
+      "heading": "{n, plural, one {# running} other {# running}}",
+      "under_minute": "<1m",
+      "starting": "Starting…",
+      "open": "Open running chat {title}"
     },
     "cloud_machine": {
       "specs": "{vcpu} vCPU · {memory} GB memory · {disk} GB disk",
@@ -3104,6 +3415,7 @@
     },
     "turn_state": {
       "interrupted": "Interrupted",
+      "waiting_subagents": "{n, plural, one {Waiting for # subagent…} other {Waiting for # subagents…}}",
       "waking": "Waking its Cloud machine…",
       "updating": "Updating its Cloud machine…",
       "expired": "Interrupted — its Cloud machine's files are gone",
@@ -3122,6 +3434,51 @@
       "setup_summary": "Set up the Cloud machine",
       "woke_summary": "Woke the Cloud machine",
       "unreachable": "Interrupted — can't reach {host}"
+    },
+    "agent_tools": {
+      "secure_input": {
+        "note": "Zeron will {actions}. The agent never sees the value.",
+        "note_plain": "The agent never sees the value.",
+        "field": "Value for {name}",
+        "provide": "Provide",
+        "decline": "Decline",
+        "requested": "{label} requested",
+        "too_long": "That value is too long: 64 KB at most.",
+        "gone": "This request is no longer waiting.",
+        "offline": "Couldn't reach the chat's device. Try again.",
+        "failed": "Couldn't send it. Try again."
+      },
+      "sleep": {
+        "sleeping": "Sleeping · wakes in {gap}",
+        "waking": "Waking up…",
+        "wake_now": "Wake now",
+        "wake_failed": "Couldn't wake it. Try again.",
+        "gap": {
+          "seconds": "{n, plural, one {# second} other {# seconds}}",
+          "minutes": "{n, plural, one {# minute} other {# minutes}}",
+          "hours": "{n, plural, one {# hour} other {# hours}}",
+          "days": "{n, plural, one {# day} other {# days}}",
+          "hours_minutes": "{hours} {minutes}"
+        }
+      },
+      "computer_use": {
+        "requested": "Computer use requested",
+        "review": "Review…",
+        "deny": "Deny",
+        "approved": "Computer use approved",
+        "revoke": "Revoke",
+        "not_here": "This request is no longer waiting, or this window can't reach its engine.",
+        "revoke_failed": "Couldn't revoke it: this window can't reach its engine.",
+        "consent": {
+          "title": "Allow this chat to control your Mac?",
+          "untitled": "Untitled chat",
+          "asks": "Why it's asking",
+          "can": "What it will be able to do",
+          "can_body": "The agent and its subagents will be able to take screenshots, move the pointer, click and type until you revoke it. Prefer tests, scripts and APIs where they can do the job.",
+          "approve": "Approve computer use",
+          "nothing": "Nothing is waiting for an answer."
+        }
+      }
     }
   },
   "panel": {
@@ -3130,6 +3487,7 @@
       "browser": "Browser",
       "files": "Files",
       "terminal": "Terminal {n}",
+      "plan": "Plan",
       "actions": "Tab actions",
       "close": "Close Tab",
       "close_tooltip": "Close Tab  {key}",
@@ -3150,7 +3508,8 @@
       "terminal": "Terminal",
       "title": "Open a tab",
       "side_chat": "Side chat",
-      "fork": "Fork chat"
+      "fork": "Fork chat",
+      "plan": "Plan"
     },
     "plugin_off": "Its plugin isn't on right now.",
     "broken": {
@@ -3279,6 +3638,14 @@
       "scheme": "Only http and https addresses are supported.",
       "credentials": "Use an address without an embedded username or password."
     },
+    "plan": {
+      "build": "Build",
+      "couldnt_build": "Couldn't start the build",
+      "none": {
+        "title": "No plan yet",
+        "body": "When the agent writes one it shows up here."
+      }
+    },
     "home": {
       "label": "Session home",
       "open": "Open",
@@ -3380,6 +3747,87 @@
       "not_deleted": "{name} couldn't be deleted",
       "not_revealed": "{name} couldn't be shown in Finder",
       "not_opened": "{name} couldn't be opened"
+    }
+  },
+  "screen": {
+    "sharing": {
+      "this_device": "This device",
+      "label": "Allow screen sharing from my other devices",
+      "description": "Lets your other signed-in devices view this screen and control its mouse and keyboard. Off by default.",
+      "terms": "screen share sharing remote control view mirror display mouse keyboard allow"
+    },
+    "tab": {
+      "open": "Screen",
+      "title": "Screen",
+      "live": "Live",
+      "go_live": "Go live",
+      "stop_live": "Stop live"
+    },
+    "note": {
+      "grabbing": "Grabbing a frame…",
+      "offline": "This host is offline",
+      "linking": "Opening peer link…",
+      "keyframe": "Waiting for a keyframe",
+      "none": "No picture",
+      "stream_ended": "The stream ended",
+      "permission": "Allow Screen Recording",
+      "timed_out": "The screen grab timed out",
+      "unavailable": "This screen is unavailable",
+      "outdated": "This host's Zeron cannot share its screen",
+      "permission_host": "Allow Screen Recording on this host",
+      "no_display": "This host has no display to share",
+      "sharing_off": "Screen sharing is off on this host. Turn on “Allow screen sharing from my other devices” in its Settings → Devices.",
+      "starting": "Zeron is still starting"
+    },
+    "remote": {
+      "title": "Remote control",
+      "open": "Remote control",
+      "palette": "Remote control…",
+      "search": "Search computers…",
+      "computers": "Computers",
+      "terms": "screen desktop display mirror share control remote",
+      "forget": "Forget display",
+      "forget_hint": "Remote control asks again: mirror or new display",
+      "couldnt_open": "Couldn't open remote control",
+      "couldnt_forget": "Couldn't forget the display",
+      "mirror": "Mirror",
+      "new_display": "New display",
+      "next_display": "Next display",
+      "reconnect": "Reconnect",
+      "capture_keys": "Capture keys",
+      "capture_keys_hint": "Send shortcuts like ⌘W and ⌘Q to the remote desktop",
+      "full_screen": "Full screen",
+      "exit_full_screen": "Exit full screen",
+      "disconnect": "Disconnect",
+      "status": {
+        "listing": "Asking for its displays…",
+        "choosing": "Choose a display",
+        "unavailable": "Unavailable",
+        "ended": "Disconnected",
+        "connecting": "Connecting…",
+        "failed": "Failed",
+        "view_only": "View only (no QUIC route)",
+        "live": "Live",
+        "good": "Good",
+        "fair": "Fair",
+        "poor": "Poor"
+      },
+      "note": {
+        "listing": "Asking the host for its displays…",
+        "ended": "The remote desktop ended the session.",
+        "connecting": "Connecting…"
+      },
+      "prompt": {
+        "title": "Choose a display",
+        "mirror": "Mirror the current display",
+        "mirror_detail": "See and control what's on its screen now.",
+        "newDisplay": "New display",
+        "newDisplay_detail": "A separate desktop the size of this window.",
+        "remember": "Remember for this device",
+        "mirrorFitted": "Mirror, fitted to this window",
+        "mirrorFitted_detail": "Its own desktop, resized to this window. Its monitor shows it letterboxed meanwhile."
+      },
+      "mirror_fitted": "Mirror, fitted"
     }
   },
   "engine": {
@@ -3956,6 +4404,258 @@
       "skipped": "Some of its themes didn't import: {names}",
       "imported_toast": "{count, plural, one {Theme imported} other {# themes imported}}",
       "imported_body": "It's under Yours."
+    }
+  },
+  "forge": {
+    "agents": {
+      "title": "Agents",
+      "offline": "Not connected.",
+      "refresh": {
+        "label": "Refresh",
+        "tooltip": "Refresh: keeps memory and tasks, reads the previous chat, and replaces this session",
+        "failed": "Couldn't refresh the Agent",
+        "agent": "Refresh agent"
+      },
+      "rename": {
+        "field": "Agent name",
+        "long": "An Agent's name can be at most {max} characters",
+        "invalid": "That name can't be an Agent's",
+        "failed": "Couldn't rename the Agent"
+      },
+      "status": {
+        "needs_you": "Needs you",
+        "working": "Working",
+        "working_with": "{n, plural, one {Working · # worker} other {Working · # workers}}",
+        "unread": "New reply",
+        "paused": "Paused",
+        "failed": "Error",
+        "idle": "Idle"
+      },
+      "row": {
+        "actions": "Agent actions",
+        "open": "Open Agent {name}"
+      },
+      "worker": {
+        "open": "Open {title}"
+      },
+      "ask": {
+        "other": "Other…",
+        "placeholder": "Your answer…",
+        "send": "Send",
+        "sending": "Sending…",
+        "answered": "You answered: {answer}",
+        "closed": "No longer open.",
+        "closed_message": "Closed: you replied in the chat instead.",
+        "closed_question": "Closed: replaced by a newer question.",
+        "unreachable": "Can't reach the Agent's device to check this question.",
+        "failed": "Couldn't send your answer."
+      },
+      "started": {
+        "worker": "Started worker",
+        "chat": "Started chat",
+        "worker_failed": "Couldn't start worker",
+        "chat_failed": "Couldn't start chat",
+        "untitled": "Untitled"
+      },
+      "look": {
+        "title": "Icon and colour",
+        "tint": "Colour",
+        "icons": "Icon",
+        "no_tint": "No colour",
+        "no_icon": "No icon",
+        "icon": "Icon {name}"
+      },
+      "autonomy": {
+        "cautious": "Cautious",
+        "pragmatic": "Pragmatic",
+        "autonomous": "Autonomous",
+        "hint": {
+          "cautious": "Asks before starting each task and before anything outward.",
+          "pragmatic": "Runs its own workers; asks before merging or posting.",
+          "autonomous": "Also marks PRs ready and posts updates; still asks to merge."
+        }
+      },
+      "new": {
+        "title": "New Agent",
+        "body": "A long-running coordinator that plans the work and runs each task in its own worker chat.",
+        "name": "Name",
+        "projects": "Projects",
+        "no_projects": "No projects yet. The Agent can still run without one.",
+        "coordinator": "Coordinator",
+        "harness": "Harness",
+        "no_harness": "No harness is set up on this device.",
+        "harness_failed": "Couldn't list harnesses: {why}",
+        "harness_loading": "Loading harnesses…",
+        "model": "Model",
+        "default_model": "Default model",
+        "models_failed": "Couldn't list models: {why}",
+        "models_loading": "Loading models…",
+        "autonomy": "Autonomy",
+        "directive": "First directive",
+        "directive_placeholder": "What should it work on first? (optional)",
+        "create": "Create Agent",
+        "creating": "Creating…",
+        "failed": "Couldn't create the Agent.",
+        "problem": {
+          "empty": "Name the Agent.",
+          "long": "The name is longer than {max} characters.",
+          "harness": "Pick a harness for the coordinator."
+        }
+      },
+      "pane": {
+        "open": "Agent board",
+        "open_tooltip": "Agent: board, memory and settings",
+        "open_board": "Open Board",
+        "open_settings": "Agent Settings",
+        "choice": "Agent",
+        "gone": "This Agent is no longer here.",
+        "update_failed": "Couldn't change the Agent",
+        "subtitle": "{autonomy} · on {device}",
+        "subtitle_paused": "{says} · Paused",
+        "unreachable": "Couldn't reach {device}.",
+        "views": "Agent views",
+        "view": {
+          "board": "Board",
+          "memory": "Memory",
+          "settings": "Settings"
+        },
+        "board": {
+          "empty": "No tasks yet. The coordinator adds them as it plans.",
+          "worker": "Worker",
+          "attempt": "Attempt {n} of {of}",
+          "status": {
+            "verifying": "Verifying",
+            "review": "Review"
+          },
+          "cancel": "Cancel task {id}",
+          "cancel_failed": "Couldn't cancel the task",
+          "check_passed": "Check passed",
+          "check_failed": "Check failed",
+          "live": "live",
+          "column": {
+            "running": "Running",
+            "checking": "Verifying / Review",
+            "pending": "Pending",
+            "blocked": "Blocked",
+            "done": "Done",
+            "cancelled": "Cancelled"
+          }
+        },
+        "memory": {
+          "empty": "No memory files yet.",
+          "failed": "Couldn't read it: {why}",
+          "blank": "Empty."
+        },
+        "settings": {
+          "limits": "Limits",
+          "width": "Workers at once",
+          "attempts": "Attempts per task",
+          "state": "State",
+          "pause": "Pause",
+          "resume": "Resume",
+          "archive": "Archive Agent…",
+          "home": "Home: {home}",
+          "archive_title": "Archive this Agent?",
+          "archive_body": "Its coordinator chat is archived too; memory and the ledger stay on the host."
+        }
+      }
+    },
+    "machines": {
+      "title": "Machines",
+      "this": {
+        "mac": "This Mac",
+        "pc": "This PC",
+        "device": "This device"
+      },
+      "offline": "Offline",
+      "unknown_platform": "Unknown platform",
+      "up": "up {time}",
+      "last_seen": "last seen {ago}",
+      "away": "This machine is offline",
+      "away_since": "Offline, last seen {ago}",
+      "away_body": "Its sessions and projects are as they were when it was last connected. Vitals, its screen, files and terminals come back when it does.",
+      "none": {
+        "title": "No machines yet",
+        "body": "Sign in to Zeron on a computer or a server and it shows up here."
+      },
+      "vitals": {
+        "title": "Vitals",
+        "range": "Chart range",
+        "cpu": "CPU",
+        "memory": "Memory",
+        "storage": "Storage",
+        "network": "Network",
+        "load": "Load",
+        "uptime": "Uptime",
+        "download": "Download",
+        "upload": "Upload",
+        "unsupported": "This machine's Zeron doesn't report vitals yet. Update it to see them.",
+        "unreachable": "Couldn't reach this machine.",
+        "sampling": "Waiting for the first reading…",
+        "more_samples": "Collecting readings…",
+        "of": "{used} of {total}",
+        "cores": "{n, plural, one {# core} other {# cores}}",
+        "cpu_split": "{user} user · {system} system",
+        "free": "{free} free",
+        "projects_free": "Projects volume: {free} free",
+        "since": "Since {at}",
+        "processes": "{n, plural, one {# process} other {# processes}}"
+      },
+      "sessions": {
+        "title": "Sessions",
+        "title_n": "Sessions · {n}",
+        "title_live": "Sessions · {live} live of {n}",
+        "working": "Working",
+        "awaiting": "Needs you",
+        "errored": "Failed",
+        "completed": "Completed",
+        "idle": "Idle",
+        "untitled": "New chat",
+        "none": "No sessions on this machine yet."
+      },
+      "agents": {
+        "title": "Agents",
+        "none": "No sessions yet."
+      },
+      "host": {
+        "title": "Host",
+        "os": "System",
+        "arch": "Architecture",
+        "cores": "Cores",
+        "version": "Zeron",
+        "hostname": "Hostname"
+      },
+      "projects": {
+        "title": "Projects",
+        "title_n": "Projects · {n}",
+        "sessions": "{n, plural, =0 {no sessions} one {# session} other {# sessions}}",
+        "none": "No projects on this machine yet."
+      },
+      "tools": {
+        "label": "Machine tools",
+        "screen": "Screen",
+        "files": "Files",
+        "terminal": "Terminal",
+        "show": "Show tools",
+        "hide": "Hide tools",
+        "open_screen": "Open this machine's screen",
+        "live_in_tab": "Live in the Screen tab",
+        "files_project": "Project",
+        "no_projects": "No projects here",
+        "no_projects_body": "Add a project on this machine to browse its files.",
+        "terminals": "Terminals",
+        "terminal_n": "Terminal {n}",
+        "close_terminal": "Close terminal",
+        "new_terminal": "New terminal",
+        "no_terminals": "No terminal open on this machine."
+      }
+    },
+    "projects_rail": {
+      "projects": "Projects",
+      "search": "Search projects",
+      "offline": "offline",
+      "open_machine": "Open {name} in Machines",
+      "more": "{n} more on {name}"
     }
   }
 }

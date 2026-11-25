@@ -90,7 +90,10 @@ final class SignInViewController: UIViewController {
         top.alignment = .center
         top.spacing = 12
         top.setCustomSpacing(26, after: mark)
-        for v in [top, start] {
+        let buttons = UIStackView(arrangedSubviews: [start, SelfHostSignIn.button(presentingFrom: self, app: app)])
+        buttons.axis = .vertical
+        buttons.spacing = 12
+        for v in [top, buttons] {
             v.translatesAutoresizingMaskIntoConstraints = false
             view.addSubview(v)
         }
@@ -99,9 +102,9 @@ final class SignInViewController: UIViewController {
             top.centerXAnchor.constraint(equalTo: guide.centerXAnchor),
             top.centerYAnchor.constraint(equalTo: guide.centerYAnchor, constant: -40),
             top.leadingAnchor.constraint(greaterThanOrEqualTo: guide.leadingAnchor, constant: 32),
-            start.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 24),
-            start.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
-            start.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -16),
+            buttons.leadingAnchor.constraint(equalTo: guide.leadingAnchor, constant: 24),
+            buttons.trailingAnchor.constraint(equalTo: guide.trailingAnchor, constant: -24),
+            buttons.bottomAnchor.constraint(equalTo: guide.bottomAnchor, constant: -16),
         ])
     }
 

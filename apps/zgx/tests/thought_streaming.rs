@@ -85,12 +85,11 @@ fn a_thought_being_written_fades_its_words_in() {
     // And settles in the thought's own ink.
     assert!(settles(&mut app, "Then the host.", ink), "the new words never settled: {:?}", pieces(&mut app, "Then the host."));
 
-    // Written: its group folds shut, and opened, its row holds the words the
-    // draft has let go.
+    // Written: its row holds the words the draft has let go. (Forge,
+    // transcript-density: at Full the conversation's latest group stays open
+    // as it settles; it folded shut, and was opened again here.)
     assert!(app.host.run_command("thought_written"));
     app.frames(30);
     assert_eq!(app.error(), None);
-    app.click("role:button ~\"Thought process\"");
-    app.frames(30);
     assert!(app.find("~\"Then the host.\"").is_some(), "the row keeps the words:\n{}", app.tree());
 }

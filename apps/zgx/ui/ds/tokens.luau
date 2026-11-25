@@ -378,8 +378,9 @@ function M.setup()
 				max = "#d9845a",
 			},
 			-- A pull request's badge, by its state (its glyph and number in it,
-			-- on a wash of it).
-			pr = { open = "{success}", merged = "{accent}", closed = "{danger}", draft = "{text.tertiary}" },
+			-- on a wash of it). Merged is violet whatever the accent: an
+			-- orange accent made every merged pull request orange.
+			pr = { open = "{success}", merged = "{palette.violet.500}", closed = "{danger}", draft = "{text.tertiary}" },
 			-- A file's git status: its name's ink and its letter in a tree, and
 			-- a folder's dot for the most pressing inside it. Each theme picks
 			-- its own steps.

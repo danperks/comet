@@ -449,6 +449,7 @@
       "session_name": "会话名称",
       "archive": "归档",
       "unarchive": "取消归档",
+      "discard_draft": "舍弃草稿",
       "session_actions": "会话操作",
       "projects": "项目",
       "devices": "设备",
@@ -494,7 +495,22 @@
         "projects_first": "项目优先",
         "empty_projects": "空项目",
         "activity": "动态",
+        "forge_status": "状态",
+        "forge_workspace": "工作区",
+        "forge_machine": "设备",
+        "forge_activity": "上次活动时间",
+        "forge_status_dot": "状态圆点",
         "activity_settings": "动态设置…"
+      },
+      "forge_buckets": {
+        "today": "今天",
+        "yesterday": "昨天",
+        "last_7_days": "过去 7 天",
+        "older": "更早",
+        "needs_attention": "需要处理",
+        "working": "进行中",
+        "unread": "未读",
+        "done": "已完成"
       },
       "empty": "暂无会话",
       "resize": "调整侧边栏大小",
@@ -636,6 +652,9 @@
       "stop_dictating": "停止听写",
       "dictate": "听写",
       "queue_message": "将消息加入队列",
+      "forge_queue_tip": "{key} 将其加入队列。输入框为空时再按 {key}，立即发送队列中的下一条消息。",
+      "forge_queue_tip_mod": "{key} 将其加入队列。",
+      "forge_stop_tip": "停止。{key} 立即发送队列中的下一条消息。",
       "send_message": "发送消息",
       "send_auto_unavailable": "此智能体不支持自动模式。请选择其他访问模式后再发送。",
       "stop": "停止",
@@ -747,7 +766,13 @@
       "copy_message": "拷贝消息",
       "switched": "已从 {from} 切换到 {to}",
       "message_from": "消息来自",
+      "reply_from": "回复来自",
+      "message_from_agent": "消息来自 Agent",
+      "show_message": "显示消息",
+      "hide_message": "隐藏消息",
       "not_delivered": "未送达——重新发送",
+      "forge_not_sent": "未发送：运行前已停止",
+      "forge_send_again": "重新发送",
       "reply": "回复",
       "you": "你",
       "agent": "智能体",
@@ -844,6 +869,7 @@
       "steer": "引导",
       "send_next": "下次发送",
       "send_now_hint": "立即发送，打断当前轮次",
+      "forge_send_now": "立即发送（打断）",
       "steer_hint": "引导：在当前轮次中向智能体传话",
       "send_next_hint": "在下一轮发送",
       "hint_last": "{what} · {key}",
@@ -1168,6 +1194,11 @@
         "description": "否则面板会保持打开并显示主页。",
         "terms": "右侧 面板 标签页 关闭 空"
       },
+      "link_previews": {
+        "label": "链接预览",
+        "description": "将粘贴的链接显示为页面标题。会抓取每个页面；Slack 链接通过已连接的 Slack MCP 服务器读取。",
+        "terms": "链接 网址 预览 页面 标题 粘贴 抓取 url links unfurl page title chip paste fetch slack"
+      },
       "privacy": "隐私",
       "hide_emails": {
         "label": "隐藏电子邮件地址",
@@ -1193,6 +1224,16 @@
         "session_agent": "会话智能体",
         "auto": "每个对话由其智能体命名。",
         "model": "使用小型模型快速、低成本地生成标题。"
+      },
+      "title_frequency": {
+        "label": "重命名对话",
+        "terms": "标题 重命名 频率 titles rename retitle frequency every turn",
+        "newChat": "仅新对话",
+        "everyTurn": "每轮",
+        "everyFewTurns": "每隔几轮",
+        "newChat_description": "对话保留它得到的第一个标题。",
+        "everyTurn_description": "每次回复后，标题随对话更新。",
+        "everyFewTurns_description": "每隔几次回复，标题跟上对话。"
       },
       "git": "Git",
       "git_description": "在此电脑上。",
@@ -1244,10 +1285,23 @@
       "description": "此电脑上 Zeron 的外观。",
       "motion": "动态效果",
       "fonts": "字体与布局",
+      "transcript": "对话记录",
       "new_chat": "新建对话",
       "new_chat_description": "新建对话时显示的内容。",
       "pt": "{n} 磅",
       "pt_default": "{n} 磅（默认）",
+      "density": {
+        "label": "工具调用和思考",
+        "terms": "折叠 思考 工具 对话记录 紧凑 密度 摘要 进行中 完整 展开 详细 collapse thinking tools transcript dense density compact summary in progress full expanded detail",
+        "summary": "摘要",
+        "in_progress": "进行中",
+        "full": "完整",
+        "expanded": "展开",
+        "summary_description": "每轮的工作折叠为一行摘要。",
+        "in_progress_description": "分组保持折叠，末尾的分组显示正在运行或最后运行的工具。",
+        "full_description": "工具折叠成组，最新的一组保持展开。",
+        "expanded_description": "每个分组都展开，思考过程和工具输出也一并展开。"
+      },
       "scheme": {
         "label": "模式",
         "terms": "配色方案 系统 浅色 深色 模式 color scheme system light dark mode",
@@ -1420,6 +1474,16 @@
         "terms": "失败 离线 音频 声音 failure offline audio sound",
         "name": "错误和断开连接提示音"
       },
+      "forge_cuelume": {
+        "label": "Cuelume 声音",
+        "terms": "音频 提示音 音效包 audio chime pack theme",
+        "description": "会话声音使用 Cuelume 版本。"
+      },
+      "forge_interface": {
+        "label": "界面声音",
+        "terms": "音频 点击 悬停 按钮 开关 菜单 反馈 audio click hover tick button switch menu feedback",
+        "description": "菜单、按钮、开关和新会话的轻柔提示音。"
+      },
       "unread": {
         "title": "无法读取此电脑的通知设置",
         "body": "横幅使用 Zeron 上次保存的设置。请稍后重试。"
@@ -1531,6 +1595,34 @@
       "title": "提供方",
       "terms": "提供方 智能体 命令行 安装 启用 停用 账户 登录 harnesses agents cli claude code codex cursor devin grok hermes pi opencode antigravity muse install enable disable accounts sign in login",
       "agent_settings": "智能体设置",
+      "forge_cursor": {
+        "source": {
+          "section": "来源",
+          "label": "新对话运行于",
+          "terms": "cursor sdk cli cursor-agent source 来源",
+          "sdk": "Cursor SDK",
+          "cli": "cursor-agent CLI",
+          "sdk_note": "固定版本的 Cursor SDK。在 CLI 上开始的对话仍在 CLI 上继续。",
+          "cli_note": "你安装的 cursor-agent。在 SDK 上开始的对话仍在 SDK 上继续。",
+          "overridden": "由{device}上的 ZERON_CURSOR_SOURCE 设定。在那里取消设置后才能在此选择。"
+        },
+        "cli": {
+          "section": "CLI 登录",
+          "terms": "cursor-agent cli sign in login 登录",
+          "not_installed": "{device}上未安装 cursor-agent。",
+          "signed_in": "已登录。",
+          "signed_in_badge": "已登录",
+          "starting": "正在开始登录…",
+          "waiting": "请在浏览器中完成登录。",
+          "signed_out": "未登录。登录前，使用 CLI 来源的对话会失败。",
+          "sign_in": "登录",
+          "sign_in_again": "重新登录",
+          "reopen": "重新打开链接",
+          "failed": "无法开始登录。",
+          "no_link": "cursor-agent 没有给出登录链接。请重试。",
+          "offline": "无法连接{device}。"
+        }
+      },
       "agents": {
         "label": "你的智能体",
         "terms": "账户 登录 用量 套餐 切换 移除 accounts sign in usage plan switch remove"
@@ -2378,6 +2470,173 @@
         "description": "Parakeet v3 · {total} MB",
         "remove": "移除"
       }
+    },
+    "mcp": {
+      "title": "MCP 服务器",
+      "terms": "MCP 模型上下文协议 服务器 工具 远程 本地 命令 令牌 请求头 环境变量 mcp model context protocol servers tools stdio http sse oauth remote local command bearer token headers environment",
+      "description": "会在下一次会话时交给 ACP 智能体（Devin、Grok、Hermes、Pi、Antigravity），连同项目自己的 .cursor/mcp.json、.mcp.json 或 .codex/config.toml。Claude Code、Codex、Cursor 和 opencode 使用各自的 MCP 配置。令牌和环境变量的值只保存在此设备上。",
+      "yours": {
+        "label": "你的 MCP 服务器",
+        "terms": "列表 状态 已连接 工具 刷新 编辑 关闭 启用 停用 登录 退出登录 移除 删除 list status connected tools refresh edit turn off enable disable sign in sign out remove delete"
+      },
+      "add_one": {
+        "label": "添加 MCP 服务器",
+        "terms": "新建 本地 命令 网络 登录 new local command stdio network url http sse oauth login"
+      },
+      "import_one": {
+        "label": "导入 MCP 服务器",
+        "terms": "拷贝 导入 copy cursor claude mcp.json claude.json"
+      },
+      "add": "添加服务器",
+      "import": "导入",
+      "empty_title": "暂无 MCP 服务器",
+      "empty_body": "添加本地命令、网络 URL 或 OAuth 远程服务器。",
+      "offline_title": "无法显示你的 MCP 服务器",
+      "status": {
+        "off": "已关闭",
+        "connecting": "正在连接",
+        "connected": "已连接",
+        "error": "错误",
+        "needs_auth": "需要登录",
+        "refreshing": "正在刷新"
+      },
+      "kind": {
+        "local": "本地",
+        "network": "网络",
+        "oauth": "OAuth"
+      },
+      "blurb": {
+        "local": "此电脑上的命令（stdio）。",
+        "network": "远程 HTTP、SSE 或 streamable URL。",
+        "oauth": "需要登录的远程服务器。"
+      },
+      "tools": "{n, plural, other {# 个工具}}",
+      "more_for": "{name}的更多选项",
+      "use": "使用{name}",
+      "refresh": "刷新",
+      "refreshing": "正在刷新…",
+      "sign_in": "登录",
+      "sign_in_to": "登录{name}",
+      "waiting": "等待中…",
+      "sign_out": "退出登录",
+      "remove": "移除…",
+      "remove_title": "移除“{name}”？",
+      "remove_body": "智能体从下一次会话起不再获得它。它保存的令牌、环境变量的值和登录信息会从此设备上删除。",
+      "remove_confirm": "移除服务器",
+      "signed_in": "已登录",
+      "signed_out": "已退出登录",
+      "imported": "{n, plural, other {已导入 # 个服务器}}",
+      "nothing_new": "~/.cursor/mcp.json 和 ~/.claude.json 中没有新内容",
+      "timed_out": "等待浏览器登录超时",
+      "sign_in_failed": "OAuth 失败",
+      "couldnt": "无法完成",
+      "try_later": "请稍后重试。",
+      "new": {
+        "title": "新建服务器",
+        "description": "服务器在哪里运行，以及 Zeron 如何连接它。"
+      },
+      "editor": {
+        "new_title": "{kind, select, local {新建本地服务器} network {新建网络服务器} other {新建 OAuth 服务器}}",
+        "edit_title": "{kind, select, local {编辑本地服务器} network {编辑网络服务器} other {编辑 OAuth 服务器}}",
+        "name": "名称",
+        "name_placeholder": "显示名称",
+        "command": "命令",
+        "command_hint": "要运行的程序，不含参数。",
+        "args": "参数",
+        "args_hint": "每行一个。",
+        "args_placeholder": "每行一个参数",
+        "cwd": "工作目录",
+        "cwd_hint": "可选。",
+        "cwd_placeholder": "可选",
+        "env": "环境变量",
+        "env_hint": "每行一个 NAME=value。留空则保留已保存的值。",
+        "url": "URL",
+        "transport": "传输方式",
+        "transport_http": "Streamable HTTP",
+        "transport_sse": "SSE",
+        "headers": "请求头",
+        "headers_hint": "每行一个 Name: value。留空则保留已保存的值。",
+        "bearer": "Bearer 令牌",
+        "bearer_hint": "可选。留空则保留已保存的令牌。",
+        "bearer_placeholder": "可选的令牌",
+        "saved": "已保存",
+        "saved_names": "已保存：{names}",
+        "couldnt_save": "无法保存服务器",
+        "url_invalid": "URL 必须以 http:// 或 https:// 开头，并包含主机名。",
+        "url_https": "OAuth 服务器的 URL 必须是 https。只有 localhost 可以使用 http。",
+        "invalid": "请检查各项后重试。"
+      },
+      "section": "服务器"
+    },
+    "transcript_import": {
+      "title": "导入",
+      "terms": "cursor claude code codex chats transcripts history migrate import 导入 对话 记录 历史 迁移",
+      "page_title": "导入对话",
+      "description": "把其他工具保存在这台电脑上的对话带进来。先选择每个来源回溯多久，再扫描并导入。“清除已导入”会移除此页面创建的对话；再次导入即可将它们带回。",
+      "row_terms": "scan import clear imported window chats transcripts history 扫描 导入 清除 范围 对话 历史",
+      "provider": {
+        "cursor": "Cursor",
+        "anthropic": "Anthropic",
+        "openai": "OpenAI"
+      },
+      "source": {
+        "cursor_ide": "Cursor IDE",
+        "cursor_glass": "Cursor Glass",
+        "cursor_cli": "Cursor CLI",
+        "claude_code": "Claude Code",
+        "codex": "Codex"
+      },
+      "window": {
+        "name": "{source} 的导入范围",
+        "hours24": "过去 24 小时",
+        "days7": "过去 7 天",
+        "days30": "过去 30 天",
+        "days90": "过去 90 天",
+        "all": "全部时间"
+      },
+      "scan": "扫描",
+      "scan_for": "扫描 {source}",
+      "import": "导入",
+      "import_for": "导入 {source}",
+      "clear": "清除已导入",
+      "clear_for": "清除已导入的 {source} 对话",
+      "status": {
+        "not_scanned": "未扫描",
+        "scanning": "正在扫描…",
+        "not_found": "未找到",
+        "chats": "{n, plural, other {# 个对话}}",
+        "last": "最近活动：{ago}",
+        "importing": "正在导入…",
+        "clearing": "正在清除…",
+        "imported": "已导入 {imported} · 已跳过 {skipped} · 失败 {failed}",
+        "cleared": "已清除 {n}"
+      },
+      "try_later": "请稍后重试。"
+    },
+    "pairing": {
+      "title": "配对手机",
+      "body": "在 Zeron iPhone 应用中选择“自托管服务器”，然后扫描此二维码。任何拿到它的人都能完全访问此工作区。",
+      "loopback": "这台电脑通过 {origin} 连接服务器，但手机无法访问该地址。请在服务器上将 PUBLIC_ORIGIN 设为手机可以访问的地址（局域网 IP 或 tailnet 名称），然后重新打开此页面。",
+      "copy": "复制 URL",
+      "copied": "已复制服务器 URL",
+      "code": "配对二维码",
+      "failed": "无法连接服务器以生成配对二维码。"
+    },
+    "self_hosted": {
+      "terms": "自托管 服务器 地址 用户 组织 self-hosted server edge address url user organization identity",
+      "description": "此 Zeron 通过你自己的服务器同步。",
+      "note": "此服务器无需登录。任何能访问它的设备都以此用户的身份在此组织中工作。",
+      "server": {
+        "label": "服务器",
+        "terms": "地址 网址 address url edge origin host"
+      },
+      "user": {
+        "label": "用户",
+        "terms": "身份 组织 identity who organization"
+      },
+      "org": {
+        "label": "组织"
+      }
     }
   },
   "common": {
@@ -2759,6 +3018,16 @@
       "stop_waiting": "停止等待",
       "stop_waiting_failed": "无法停止等待",
       "wake_failed": "无法唤醒此会话"
+    },
+    "archive_undo": {
+      "archived": "已归档“{title}”",
+      "untitled": "新会话",
+      "undo": "撤销"
+    },
+    "forge_draft_chats": {
+      "attachments": "附件",
+      "open": "打开草稿",
+      "discard": "舍弃草稿"
     }
   },
   "onboarding": {
@@ -2805,7 +3074,10 @@
       "title": "一切就绪",
       "body": "以下是已完成的设置。",
       "body_owner": "你是所有者。以下是已完成的设置。",
-      "body_member": "你是成员。以下是已完成的设置。"
+      "body_member": "你是成员。以下是已完成的设置。",
+      "self_hosted": {
+        "label": "聊天通过你的服务器同步"
+      }
     },
     "github": {
       "title": "连接 GitHub",
@@ -2880,6 +3152,33 @@
     "get_started": "开始使用"
   },
   "chat": {
+    "forge_opus_lock": {
+      "why": "安全过滤器回退：此对话已锁定为 {model}"
+    },
+    "forge_sign_in": {
+      "title": "登录 {name}",
+      "needs": "此对话需要在{place}上登录 {name}。",
+      "waiting": "请在浏览器中完成登录…",
+      "done": "已在{place}上登录 {name}。重新发送即可继续。",
+      "failed": "登录失败。",
+      "failed_start": "无法开始登录。",
+      "failed_lost": "登录进度丢失。",
+      "failed_offline": "无法连接{place}以登录。",
+      "failed_timeout": "登录未及时完成。",
+      "code": "请确认页面显示此代码：",
+      "sign_in": "登录",
+      "open_again": "重新打开",
+      "cancel": "取消",
+      "try_again": "重试",
+      "this_device": "此设备",
+      "cloud": "Cloud",
+      "its_machine": "它的设备"
+    },
+    "forge_slack": {
+      "thread": "Slack 消息串",
+      "open": "打开 Slack 消息串",
+      "open_in": "打开 {channel} 中的 Slack 消息串"
+    },
     "init": {
       "couldnt_show": "无法显示{what}",
       "home": "新建对话页面",
@@ -2930,7 +3229,8 @@
       "files": "Zeron：打开项目文件",
       "terminal": "Zeron：打开终端",
       "rename": "Zeron：重命名此对话",
-      "stop": "Zeron：停止当前运行"
+      "stop": "Zeron：停止当前运行",
+      "space": "Zeron：在另一个项目中开始此对话"
     },
     "find": {
       "no_results": "无结果",
@@ -2991,6 +3291,11 @@
         "cloud_needs_project": "Cloud 对话需要在项目中运行。请选择 Cloud 可以打开的项目。"
       }
     },
+    "forge_turn": {
+      "handed_back": "没有收到回复，你的消息已放回输入框。",
+      "stopped": "已停止。",
+      "continue": "继续"
+    },
     "composer": {
       "account_not_switched": "无法切换账号",
       "placeholder": "随便问，用 @ 提及…",
@@ -3030,6 +3335,12 @@
       "no_speech": "未识别到语音。草稿未更改。",
       "transcribing": "正在转写…",
       "starting": "正在启动…"
+    },
+    "forge_running": {
+      "heading": "{n, plural, other {# 个正在运行}}",
+      "under_minute": "<1分",
+      "starting": "正在启动…",
+      "open": "打开正在运行的对话 {title}"
     },
     "cloud_machine": {
       "specs": "{vcpu} vCPU · {memory} GB 内存 · {disk} GB 磁盘",
@@ -3104,6 +3415,7 @@
     },
     "turn_state": {
       "interrupted": "已中断",
+      "waiting_subagents": "{n, plural, other {正在等待 # 个子智能体…}}",
       "waking": "正在唤醒 Cloud 机器…",
       "updating": "正在更新 Cloud 机器…",
       "expired": "已中断——Cloud 机器上的文件已删除",
@@ -3122,6 +3434,51 @@
       "setup_summary": "已设置 Cloud 机器",
       "woke_summary": "已唤醒 Cloud 机器",
       "unreachable": "已中断——无法连接到{host}"
+    },
+    "agent_tools": {
+      "secure_input": {
+        "note": "Zeron 将{actions}。智能体永远看不到这个值。",
+        "note_plain": "智能体永远看不到这个值。",
+        "field": "{name} 的值",
+        "provide": "提供",
+        "decline": "拒绝",
+        "requested": "请求提供{label}",
+        "too_long": "这个值太长：最多 64 KB。",
+        "gone": "此请求已不再等待。",
+        "offline": "无法连接到该对话所在的设备。请重试。",
+        "failed": "发送失败。请重试。"
+      },
+      "sleep": {
+        "sleeping": "休眠中 · {gap}后唤醒",
+        "waking": "正在唤醒…",
+        "wake_now": "立即唤醒",
+        "wake_failed": "无法唤醒。请重试。",
+        "gap": {
+          "seconds": "{n, plural, other {# 秒}}",
+          "minutes": "{n, plural, other {# 分钟}}",
+          "hours": "{n, plural, other {# 小时}}",
+          "days": "{n, plural, other {# 天}}",
+          "hours_minutes": "{hours} {minutes}"
+        }
+      },
+      "computer_use": {
+        "requested": "请求使用电脑",
+        "review": "查看…",
+        "deny": "拒绝",
+        "approved": "已批准使用电脑",
+        "revoke": "撤销",
+        "not_here": "此请求已不再等待，或此窗口无法连接到它的引擎。",
+        "revoke_failed": "无法撤销：此窗口无法连接到它的引擎。",
+        "consent": {
+          "title": "允许此对话控制你的 Mac 吗？",
+          "untitled": "未命名对话",
+          "asks": "它为什么请求",
+          "can": "它将能做什么",
+          "can_body": "在你撤销之前，智能体及其子智能体将能够截屏、移动指针、点击和输入。能用测试、脚本和 API 完成的工作，优先用它们。",
+          "approve": "批准使用电脑",
+          "nothing": "没有等待回答的请求。"
+        }
+      }
     }
   },
   "panel": {
@@ -3130,6 +3487,7 @@
       "browser": "浏览器",
       "files": "文件",
       "terminal": "终端 {n}",
+      "plan": "计划",
       "actions": "标签页操作",
       "close": "关闭标签页",
       "close_tooltip": "关闭标签页  {key}",
@@ -3150,7 +3508,8 @@
       "terminal": "终端",
       "title": "打开标签页",
       "side_chat": "侧边对话",
-      "fork": "分叉对话"
+      "fork": "分叉对话",
+      "plan": "计划"
     },
     "plugin_off": "其插件目前未启用。",
     "broken": {
@@ -3279,6 +3638,14 @@
       "scheme": "仅支持 http 和 https 地址。",
       "credentials": "请使用不含用户名或密码的地址。"
     },
+    "plan": {
+      "build": "构建",
+      "couldnt_build": "无法开始构建",
+      "none": {
+        "title": "还没有计划",
+        "body": "智能体写好计划后会显示在这里。"
+      }
+    },
     "home": {
       "label": "会话主页",
       "open": "打开",
@@ -3380,6 +3747,87 @@
       "not_deleted": "无法删除 {name}",
       "not_revealed": "无法在访达中显示 {name}",
       "not_opened": "无法打开 {name}"
+    }
+  },
+  "screen": {
+    "sharing": {
+      "this_device": "此设备",
+      "label": "允许我的其他设备共享此屏幕",
+      "description": "让你已登录的其他设备查看此屏幕并控制其鼠标和键盘。默认关闭。",
+      "terms": "screen share sharing remote control view mirror display mouse keyboard allow 屏幕 共享 远程 控制 镜像 显示器 鼠标 键盘 允许"
+    },
+    "tab": {
+      "open": "屏幕",
+      "title": "屏幕",
+      "live": "实时",
+      "go_live": "开始实时",
+      "stop_live": "停止实时"
+    },
+    "note": {
+      "grabbing": "正在抓取画面…",
+      "offline": "此主机已离线",
+      "linking": "正在打开点对点连接…",
+      "keyframe": "正在等待关键帧",
+      "none": "没有画面",
+      "stream_ended": "串流已结束",
+      "permission": "请允许屏幕录制",
+      "timed_out": "抓取屏幕超时",
+      "unavailable": "此屏幕不可用",
+      "outdated": "此主机的 Zeron 无法共享屏幕",
+      "permission_host": "请在此主机上允许屏幕录制",
+      "no_display": "此主机没有可共享的显示器",
+      "sharing_off": "此主机已关闭屏幕共享。请在它的“设置 → 设备”中打开“允许我的其他设备共享此屏幕”。",
+      "starting": "Zeron 仍在启动"
+    },
+    "remote": {
+      "title": "远程控制",
+      "open": "远程控制",
+      "palette": "远程控制…",
+      "search": "搜索电脑…",
+      "computers": "电脑",
+      "terms": "screen desktop display mirror share control remote 屏幕 桌面 显示器 镜像 共享 控制 远程",
+      "forget": "忘记显示器",
+      "forget_hint": "远程控制会再次询问：镜像还是新建显示器",
+      "couldnt_open": "无法打开远程控制",
+      "couldnt_forget": "无法忘记显示器",
+      "mirror": "镜像",
+      "new_display": "新建显示器",
+      "next_display": "下一个显示器",
+      "reconnect": "重新连接",
+      "capture_keys": "捕获按键",
+      "capture_keys_hint": "将 ⌘W、⌘Q 等快捷键发送到远程桌面",
+      "full_screen": "全屏",
+      "exit_full_screen": "退出全屏",
+      "disconnect": "断开连接",
+      "status": {
+        "listing": "正在询问其显示器…",
+        "choosing": "选择显示器",
+        "unavailable": "不可用",
+        "ended": "已断开连接",
+        "connecting": "正在连接…",
+        "failed": "失败",
+        "view_only": "仅查看（无 QUIC 路由）",
+        "live": "实时",
+        "good": "良好",
+        "fair": "一般",
+        "poor": "较差"
+      },
+      "note": {
+        "listing": "正在询问主机的显示器…",
+        "ended": "远程桌面已结束会话。",
+        "connecting": "正在连接…"
+      },
+      "prompt": {
+        "title": "选择显示器",
+        "mirror": "镜像当前显示器",
+        "mirror_detail": "查看并控制其屏幕上现在的内容。",
+        "newDisplay": "新建显示器",
+        "newDisplay_detail": "一个与此窗口同样大小的独立桌面。",
+        "remember": "为此设备记住",
+        "mirrorFitted": "镜像，适应此窗口",
+        "mirrorFitted_detail": "它自己的桌面，调整为此窗口的大小。其间它的显示器会以信箱模式显示。"
+      },
+      "mirror_fitted": "镜像（适应窗口）"
     }
   },
   "engine": {
@@ -3956,6 +4404,258 @@
       "skipped": "部分主题未能导入：{names}",
       "imported_toast": "{count, plural, one {已导入主题} other {已导入 # 个主题}}",
       "imported_body": "它在“你的”中。"
+    }
+  },
+  "forge": {
+    "agents": {
+      "title": "智能体",
+      "offline": "未连接。",
+      "refresh": {
+        "label": "刷新",
+        "tooltip": "刷新：保留记忆和任务，读取上一个对话，并替换此会话",
+        "failed": "无法刷新智能体",
+        "agent": "刷新智能体"
+      },
+      "rename": {
+        "field": "智能体名称",
+        "long": "智能体名称最多 {max} 个字符",
+        "invalid": "该名称不能用作智能体名称",
+        "failed": "无法重命名智能体"
+      },
+      "status": {
+        "needs_you": "需要你处理",
+        "working": "运行中",
+        "working_with": "{n, plural, other {运行中 · # 个工作者}}",
+        "unread": "有新回复",
+        "paused": "已暂停",
+        "failed": "错误",
+        "idle": "空闲"
+      },
+      "row": {
+        "actions": "智能体操作",
+        "open": "打开智能体 {name}"
+      },
+      "worker": {
+        "open": "打开 {title}"
+      },
+      "ask": {
+        "other": "其他…",
+        "placeholder": "你的回答…",
+        "send": "发送",
+        "sending": "正在发送…",
+        "answered": "你的回答：{answer}",
+        "closed": "已不再开放。",
+        "closed_message": "已关闭：你已在对话中回复。",
+        "closed_question": "已关闭：已被新的问题取代。",
+        "unreachable": "无法连接智能体所在的设备来查看此问题。",
+        "failed": "无法发送你的回答。"
+      },
+      "started": {
+        "worker": "已启动工作者",
+        "chat": "已启动对话",
+        "worker_failed": "无法启动工作者",
+        "chat_failed": "无法启动对话",
+        "untitled": "未命名"
+      },
+      "look": {
+        "title": "图标和颜色",
+        "tint": "颜色",
+        "icons": "图标",
+        "no_tint": "无颜色",
+        "no_icon": "无图标",
+        "icon": "图标 {name}"
+      },
+      "autonomy": {
+        "cautious": "谨慎",
+        "pragmatic": "务实",
+        "autonomous": "自主",
+        "hint": {
+          "cautious": "开始每个任务前以及任何对外操作前都会询问。",
+          "pragmatic": "自行运行工作者；合并或发布前会询问。",
+          "autonomous": "还会将 PR 标记为就绪并发布更新；合并前仍会询问。"
+        }
+      },
+      "new": {
+        "title": "新建智能体",
+        "body": "一个长期运行的协调者，负责规划工作，并在各自的工作者对话中运行每个任务。",
+        "name": "名称",
+        "projects": "项目",
+        "no_projects": "还没有项目。智能体没有项目也可以运行。",
+        "coordinator": "协调者",
+        "harness": "运行环境",
+        "no_harness": "此设备上尚未设置运行环境。",
+        "harness_failed": "无法列出运行环境：{why}",
+        "harness_loading": "正在加载运行环境…",
+        "model": "模型",
+        "default_model": "默认模型",
+        "models_failed": "无法列出模型：{why}",
+        "models_loading": "正在加载模型…",
+        "autonomy": "自主程度",
+        "directive": "首个指令",
+        "directive_placeholder": "它应该先做什么？（可选）",
+        "create": "创建智能体",
+        "creating": "正在创建…",
+        "failed": "无法创建智能体。",
+        "problem": {
+          "empty": "请为智能体命名。",
+          "long": "名称超过 {max} 个字符。",
+          "harness": "请为协调者选择运行环境。"
+        }
+      },
+      "pane": {
+        "open": "智能体看板",
+        "open_tooltip": "智能体：看板、记忆和设置",
+        "open_board": "打开看板",
+        "open_settings": "智能体设置",
+        "choice": "智能体",
+        "gone": "此智能体已不在这里。",
+        "update_failed": "无法更改智能体",
+        "subtitle": "{autonomy} · 位于 {device}",
+        "subtitle_paused": "{says} · 已暂停",
+        "unreachable": "无法连接 {device}。",
+        "views": "智能体视图",
+        "view": {
+          "board": "看板",
+          "memory": "记忆",
+          "settings": "设置"
+        },
+        "board": {
+          "empty": "还没有任务。协调者会在规划时添加。",
+          "worker": "工作者",
+          "attempt": "第 {n} 次尝试，共 {of} 次",
+          "status": {
+            "verifying": "验证中",
+            "review": "待审查"
+          },
+          "cancel": "取消任务 {id}",
+          "cancel_failed": "无法取消任务",
+          "check_passed": "检查通过",
+          "check_failed": "检查失败",
+          "live": "运行中",
+          "column": {
+            "running": "运行中",
+            "checking": "验证 / 审查",
+            "pending": "待处理",
+            "blocked": "受阻",
+            "done": "已完成",
+            "cancelled": "已取消"
+          }
+        },
+        "memory": {
+          "empty": "还没有记忆文件。",
+          "failed": "无法读取：{why}",
+          "blank": "空。"
+        },
+        "settings": {
+          "limits": "限制",
+          "width": "同时运行的工作者",
+          "attempts": "每个任务的尝试次数",
+          "state": "状态",
+          "pause": "暂停",
+          "resume": "继续",
+          "archive": "归档智能体…",
+          "home": "主目录：{home}",
+          "archive_title": "归档此智能体？",
+          "archive_body": "它的协调者对话也会被归档；记忆和任务账本保留在主机上。"
+        }
+      }
+    },
+    "machines": {
+      "title": "设备",
+      "this": {
+        "mac": "这台 Mac",
+        "pc": "这台电脑",
+        "device": "这台设备"
+      },
+      "offline": "离线",
+      "unknown_platform": "未知平台",
+      "up": "已运行 {time}",
+      "last_seen": "上次在线 {ago}",
+      "away": "这台设备已离线",
+      "away_since": "已离线，上次在线 {ago}",
+      "away_body": "它的会话和项目保持上次连接时的状态。重新连接后，运行状况、屏幕、文件和终端即可恢复。",
+      "none": {
+        "title": "还没有设备",
+        "body": "在电脑或服务器上登录 Zeron，它就会出现在这里。"
+      },
+      "vitals": {
+        "title": "运行状况",
+        "range": "图表范围",
+        "cpu": "CPU",
+        "memory": "内存",
+        "storage": "存储",
+        "network": "网络",
+        "load": "负载",
+        "uptime": "运行时间",
+        "download": "下载",
+        "upload": "上传",
+        "unsupported": "这台设备上的 Zeron 还不能报告运行状况。更新后即可查看。",
+        "unreachable": "无法连接到这台设备。",
+        "sampling": "正在等待第一次读数…",
+        "more_samples": "正在收集读数…",
+        "of": "{used} / {total}",
+        "cores": "{n, plural, other {# 核}}",
+        "cpu_split": "用户 {user} · 系统 {system}",
+        "free": "可用 {free}",
+        "projects_free": "项目所在卷：可用 {free}",
+        "since": "自 {at} 起",
+        "processes": "{n, plural, other {# 个进程}}"
+      },
+      "sessions": {
+        "title": "会话",
+        "title_n": "会话 · {n}",
+        "title_live": "会话 · {live} 个进行中，共 {n} 个",
+        "working": "运行中",
+        "awaiting": "需要你处理",
+        "errored": "失败",
+        "completed": "已完成",
+        "idle": "空闲",
+        "untitled": "新对话",
+        "none": "这台设备上还没有会话。"
+      },
+      "agents": {
+        "title": "智能体",
+        "none": "还没有会话。"
+      },
+      "host": {
+        "title": "主机",
+        "os": "系统",
+        "arch": "架构",
+        "cores": "核心数",
+        "version": "Zeron",
+        "hostname": "主机名"
+      },
+      "projects": {
+        "title": "项目",
+        "title_n": "项目 · {n}",
+        "sessions": "{n, plural, =0 {没有会话} other {# 个会话}}",
+        "none": "这台设备上还没有项目。"
+      },
+      "tools": {
+        "label": "设备工具",
+        "screen": "屏幕",
+        "files": "文件",
+        "terminal": "终端",
+        "show": "显示工具",
+        "hide": "隐藏工具",
+        "open_screen": "打开这台设备的屏幕",
+        "live_in_tab": "正在“屏幕”标签页中实时显示",
+        "files_project": "项目",
+        "no_projects": "这里没有项目",
+        "no_projects_body": "在这台设备上添加项目后即可浏览其文件。",
+        "terminals": "终端",
+        "terminal_n": "终端 {n}",
+        "close_terminal": "关闭终端",
+        "new_terminal": "新建终端",
+        "no_terminals": "这台设备上没有打开的终端。"
+      }
+    },
+    "projects_rail": {
+      "projects": "项目",
+      "search": "搜索项目",
+      "offline": "离线",
+      "open_machine": "在“设备”中打开 {name}",
+      "more": "{name} 上还有 {n} 个"
     }
   }
 }

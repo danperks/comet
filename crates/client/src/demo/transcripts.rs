@@ -281,11 +281,16 @@ pub(crate) fn entry(
     }
 }
 
-fn user(id: &str, at: i64, body: &str) -> SessionMessageEntry {
+pub(crate) fn user(id: &str, at: i64, body: &str) -> SessionMessageEntry {
     entry(id, MessageRole::User, PHONE, at, vec![text("t0", body)])
 }
 
-fn assistant(id: &str, host: &str, at: i64, parts: Vec<MessagePart>) -> SessionMessageEntry {
+pub(crate) fn assistant(
+    id: &str,
+    host: &str,
+    at: i64,
+    parts: Vec<MessagePart>,
+) -> SessionMessageEntry {
     entry(id, MessageRole::Assistant, host, at, parts)
 }
 
@@ -731,10 +736,12 @@ fn scroll(host: &str, now: i64) -> Vec<SessionMessageEntry> {
     );
     vec![
         user("m1", now - 5_000_000, &attach),
+        // Landed inside the chat's unseen minute (`seen: false` puts the
+        // marker 60 s before `now`): reopening offers "jump to first unread".
         assistant(
             "m2",
             host,
-            now - 4_900_000,
+            now - 30_000,
             vec![
                 text(
                     "t0",
@@ -995,6 +1002,25 @@ pub(crate) fn fixture(chat_id: &str, host: &str, last_activity: i64) -> Vec<Sess
             now,
             "Presence beats spam the DO.",
             "Batched to one beat per 25s.",
+        ),
+        super::agents::RELEASE_CHAT => super::agents::release_transcript(host, now),
+        super::agents::TRIAGE_CHAT => short(
+            host,
+            now,
+            "Triage the new issues and start a worker on anything reproducible.",
+            "Labelled six. #812 reproduces on main, so I started a worker on it.",
+        ),
+        super::agents::WORKER_FLAKY => super::agents::worker_transcript(
+            super::agents::FLAKY_TITLE,
+            host,
+            now,
+            "The reconnect timer can fire before the dial resolves. Making the test wait on the link state instead of a sleep.",
+        ),
+        super::agents::WORKER_CATALOG => super::agents::worker_transcript(
+            super::agents::CATALOG_TITLE,
+            host,
+            now,
+            "## Report\n\nBumped `catalog/snapshot.json` and regenerated the fixtures. The check passes.",
         ),
         _ => Vec::new(),
     }

@@ -314,6 +314,13 @@ async fn follow(
     sink: Arc<dyn TerminalSink>,
     cancel: CancellationToken,
 ) {
+    // Signaling runs only while a terminal is attached (or warming).
+    let _lease = weak.upgrade().and_then(|inner| {
+        inner
+            .live()
+            .and_then(|live| live.direct())
+            .map(|d| d.lease())
+    });
     let mut backoff = Duration::from_millis(400);
     loop {
         tokio::select! {

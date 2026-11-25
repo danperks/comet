@@ -25,10 +25,13 @@
 //!                                  an image on another device, its bytes
 //!                                  read from it: { src (a file of its bytes
 //!                                  here, named by their hash), size }
-//!   files.artwork { target }       the project's own picture (its
-//!                                  repository's logo, where the shipping
-//!                                  app looks): { src } (a file here), or
-//!                                  nil; a target on this Mac needs `root`
+//!   files.artwork { target }       the project's own picture: { src } (a
+//!                                  file here), or nil. The icon its
+//!                                  device's engine picks (`GetSpaceIcon`,
+//!                                  src/forge_space_icons.rs); from an
+//!                                  engine before that, its repository's
+//!                                  logo where the shipping app looked (a
+//!                                  target on this Mac needs `root`)
 //!   files.chat_image { target, path }
 //!                                  a picture a reply names (`![…](path)`),
 //!                                  read through the engine from strictly
@@ -811,13 +814,30 @@ impl Files {
         Err("The image is too large to show.".into())
     }
 
-    /// A project's own picture (its repository's logo, as the shipping app
-    /// finds it): `{ src }`, a file here, or nil when it has none. This
-    /// Mac's checkout is looked at on disk; another device's through the
-    /// engine, a path at a time, its bytes kept here by their hash.
+    /// A project's own picture: `{ src }`, a file here, or nil when it has
+    /// none. Its device's engine is asked for the icon it picked (Forge,
+    /// project-icons: `GetSpaceIcon`); what that says stands, an icon or
+    /// none. An engine from before the call leaves the repository's logo,
+    /// as the shipping app found it: this Mac's checkout looked at on disk;
+    /// another device's through the engine, a path at a time, its bytes
+    /// kept here by their hash.
     async fn artwork(&self, arg: Value) -> Result<Value, String> {
+        use crate::forge_space_icons::{self as space_icons, Verdict};
         let target = arg.field("target").ok_or("no target")?;
         let found = |path: PathBuf| Value::record([("src", Value::from(path.to_string_lossy().as_ref()))]);
+        if let Some(space) = opt_text(target.field("space"))
+            && opt_text(target.field("chat")).is_none()
+            && let Some(icons) = space_icons::get()
+            && let Ok(mut params) = self.params(Some(target)).await
+        {
+            icons.request(&space, &mut params);
+            let reply = engine::get().call(space_icons::METHOD, Json::Object(params)).await;
+            match icons.take(&space, reply).await {
+                Verdict::Icon(file) => return Ok(found(file)),
+                Verdict::None => return Ok(Value::Nil),
+                Verdict::Unanswered => {}
+            }
+        }
         if self.is_local(target).await {
             let root = PathBuf::from(text(target.field("root")));
             if !root.is_absolute() {

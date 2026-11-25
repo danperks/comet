@@ -16,6 +16,7 @@
 //! environment. Every send from such an agent is then attributed to its
 //! originating chat, and a chat can never message itself.
 
+mod agent_tools;
 pub mod http;
 mod jsonrpc;
 pub mod proxy;
@@ -66,6 +67,12 @@ impl McpConfig {
 /// Run the MCP server on this process's stdin/stdout until stdin closes.
 pub async fn run(config: McpConfig) -> anyhow::Result<()> {
     let zeron = Zeron::new(config.ipc_port, config.data_dir, config.origin);
-    let tools = Tools::new(std::sync::Arc::new(zeron));
-    serve_stdio(std::sync::Arc::new(tools)).await
+    let tools = std::sync::Arc::new(Tools::new(std::sync::Arc::new(zeron)));
+    if let Some(limit) = tools::call_limit_from_env() {
+        tools.limit_calls(limit);
+    }
+    agent_tools::init(&tools).await;
+    let served = serve_stdio(tools.clone()).await;
+    agent_tools::finish(&tools).await;
+    served
 }

@@ -72,7 +72,10 @@ local function opened_again(up: number): any
 end
 
 test("history arriving above the message read leaves it where it was, from the first frame", function()
-	local app = opened_again(30)
+	-- (Forge, transcript-density: 42 wheel steps up, not 30. At Full the last
+	-- reply's latest group stands open, fourteen calls taller, and 30 steps
+	-- up no message starts in the view.)
+	local app = opened_again(42)
 	local id = first_below(app, 60)
 	local was = top_of(app, id)
 	expect(was).never.to_be(nil)

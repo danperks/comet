@@ -73,7 +73,9 @@ fn chat_row(id: &str, generation: u32, has_messages: bool) -> Chat {
         checkout_id: None,
         source_context: None,
         config: None,
+        next_config: None,
         last_message_preview: None,
+        last_message_author: None,
         last_message_at: has_messages.then_some(now),
         created_at: now,
         harness_session_id: None,
@@ -434,7 +436,9 @@ async fn a_phone_with_the_layer_says_so_and_one_without_sends_what_shipped_phone
     registered(&client, "relayed").await;
     registered(&client, "stored").await;
     let _relayed = client.open_session("relayed").unwrap();
+    _relayed.set_view_attached(true);
     let _stored = client.open_session("stored").unwrap();
+    _stored.set_view_attached(true);
     eventually("both hellos", 10, || !edge.hellos("relayed").is_empty() && !edge.hellos("stored").is_empty()).await;
     assert_eq!(edge.hellos("relayed")[0]["relay"], 1);
     assert_eq!(edge.hellos("relayed")[0]["gen"], 3, "it brings the host back for a relayed chat");
@@ -450,6 +454,7 @@ async fn a_phone_with_the_layer_says_so_and_one_without_sends_what_shipped_phone
     let client = phone_at(&edge.edge_url(), dir.path(), false);
     registered(&client, "legacy").await;
     let _legacy = client.open_session("legacy").unwrap();
+    _legacy.set_view_attached(true);
     eventually("its hello", 10, || !edge.hellos("legacy").is_empty()).await;
     let hello = &edge.hellos("legacy")[0];
     assert!(hello.get("relay").is_none() && hello.get("gen").is_none() && hello.get("relaying").is_none(), "{hello}");
@@ -515,6 +520,7 @@ async fn what_a_kill_left_in_the_journal_is_read_back_with_no_network_and_then_r
     let offline = phone_at(DEAD_EDGE, dir.path(), true);
     offline.set_network_online(false);
     let session = offline.open_session(chat).unwrap();
+    session.set_view_attached(true);
     assert!(shows(&session, "only ever relayed"), "{:?}", texts(&session));
     assert_eq!(session.composer().transcript_load, TranscriptLoad::Ready);
     // Kept until a save holds it, then let go.
@@ -540,6 +546,7 @@ async fn a_late_joiner_loads_from_the_host_and_keeps_it_for_when_nobody_is_there
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
     eventually("the history", 15, || texts(&session).len() == 3).await;
     assert!(edge.rows(chat).is_empty());
     assert_eq!(edge.checkpoint_downloads(chat), 0);
@@ -563,6 +570,7 @@ async fn a_dropped_socket_loses_nothing_of_what_went_by_meanwhile() {
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
     eventually("the room", 10, || session.composer().room.connected).await;
     host.say("r1", "before");
     eventually("the first", 10, || shows(&session, "before")).await;
@@ -592,6 +600,7 @@ async fn a_new_network_path_checks_the_room_and_rejoins_a_room_it_lost() {
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
     eventually("the room", 10, || session.composer().room.connected).await;
 
     // A socket on the old path may be dead without saying so. It's asked, not trusted.
@@ -630,9 +639,12 @@ async fn a_phone_at_rest_holds_no_socket_dials_nothing_and_catches_up_on_return(
     host.say("r1", "before resting");
     eventually("the first", 10, || shows(&session, "before resting")).await;
 
+    // (Forge drops the room at rest, and a chat with no room reports the
+    // network's state, so the edge is asked.)
+    let joined = edge.chat_sockets(chat);
     client.on_background();
     client.on_background_idle();
-    eventually("the room's socket to close", 5, || !session.composer().room.connected).await;
+    eventually("the room's socket to close", 5, || edge.chat_sockets(chat) < joined).await;
 
     // Long enough for several rounds of the backoff a dropped socket would go through.
     let hellos = edge.hellos(chat).len();
@@ -670,11 +682,15 @@ async fn a_send_left_behind_at_rest_waits_in_the_outbox_and_goes_on_return() {
     })
     .await;
     let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
     eventually("the room", 10, || session.composer().room.connected).await;
 
+    // (Forge drops the room at rest, and a chat with no room reports the
+    // network's state, so the edge is asked.)
+    let joined = edge.chat_sockets(chat);
     client.on_background();
     client.on_background_idle();
-    eventually("the room's socket to close", 5, || !session.composer().room.connected).await;
+    eventually("the room's socket to close", 5, || edge.chat_sockets(chat) < joined).await;
     session.send(SendRequest::text("written just before it slept")).unwrap();
     tokio::time::sleep(Duration::from_secs(2)).await;
     assert_eq!(outbox(dir.path(), chat), 1, "held on disk");
@@ -927,6 +943,7 @@ async fn a_chat_off_screen_leaves_a_new_checkpoint_alone_until_someone_looks() {
     let client = phone(&edge, dir.path());
     registered(&client, chat).await;
     let session = client.open_session(chat).unwrap();
+    session.set_view_attached(true);
     eventually("what it has", 15, || shows(&session, "what the phone has")).await;
     let first = edge.checkpoint_downloads(chat);
     leave(client);
@@ -1060,10 +1077,11 @@ async fn a_phone_going_to_the_background_and_back_catches_up_and_still_sends() {
     eventually("the room", 10, || session.composer().room.connected).await;
 
     // Backgrounded, and iOS cuts every socket while the host keeps going.
+    let joined = edge.chat_sockets(chat);
     client.on_background();
     edge.refuse_chat_joins(true);
     edge.kick(chat);
-    eventually("the drop", 10, || !session.composer().room.connected).await;
+    eventually("the drop", 10, || edge.chat_sockets(chat) < joined).await;
     host.say("while-away", "said while suspended");
     tokio::time::sleep(Duration::from_millis(200)).await;
     edge.refuse_chat_joins(false);
