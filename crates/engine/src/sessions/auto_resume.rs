@@ -656,6 +656,151 @@ mod tests {
         fx.core.sessions.shutdown().await;
     }
 
+    /// `cursor-agent acp` over the harness crate's fake agent, dispatched
+    /// into a turn whose auth token expires after a tool call (chat
+    /// 995144ab). `retry` is the fake's scenario for the resumed turn.
+    #[cfg(unix)]
+    async fn auth_expired_mid_turn(retry: &str) -> AuthExpired {
+        let agent = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../harness/tests/fixtures/fake-acp.sh");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = std::fs::set_permissions(&agent, std::fs::Permissions::from_mode(0o755));
+        }
+        let fx = fixture_with(
+            Arc::new(zeron_harness::AcpHarness::cursor_agent().with_executable(agent)),
+            Arc::new(AtomicUsize::new(0)),
+            Arc::new(Mutex::new(Vec::new())),
+            Duration::from_millis(50),
+        )
+        .await;
+        let statuses = record_statuses(&fx.core);
+        let launches = tempfile::NamedTempFile::new().unwrap();
+        let mut request = request();
+        request.prompt = "scenario:auth-expired".into();
+        request.model = None;
+        request.env.insert("FAKE_RESUMED_TURN".into(), retry.into());
+        request.env.insert(
+            "FAKE_LAUNCH_LOG".into(),
+            launches.path().to_string_lossy().into_owned(),
+        );
+        fx.core
+            .sessions
+            .dispatch("chat", HarnessId::Cursor, request, None)
+            .await
+            .unwrap();
+        AuthExpired {
+            fx,
+            statuses,
+            launches,
+        }
+    }
+
+    #[cfg(unix)]
+    struct AuthExpired {
+        fx: Fixture,
+        statuses: Arc<Mutex<Vec<SessionStatus>>>,
+        /// A line per agent launched.
+        launches: tempfile::NamedTempFile,
+    }
+
+    #[cfg(unix)]
+    impl AuthExpired {
+        fn launches(&self) -> usize {
+            std::fs::read_to_string(self.launches.path())
+                .unwrap()
+                .lines()
+                .count()
+        }
+    }
+
+    /// `cursor-agent` settles the prompt `end_turn` after `Please sign in to
+    /// continue` when its token expires under a working turn; the retry, in
+    /// the same session with the token renewed, finishes the turn.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_resume_heals_a_cursor_turn_whose_auth_expired_mid_turn() {
+        let run = auth_expired_mid_turn("resumed").await;
+        let (fx, statuses) = (&run.fx, &run.statuses);
+        wait_until("the resumed turn to complete", || {
+            fx.core.sessions.session_status("chat").is_some_and(|s| {
+                s.status == SessionStatus::Idle
+                    && s.last_turn_outcome
+                        .is_some_and(|o| o.status == DoneStatus::Completed)
+            })
+        })
+        .await;
+
+        assert!(
+            !lock(statuses).contains(&SessionStatus::Errored),
+            "statuses: {:?}",
+            lock(statuses)
+        );
+        let entries = fx
+            .core
+            .doc_host
+            .open("chat")
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap();
+        assert_eq!(error_parts(&entries), vec![notice(1)]);
+        let assistant: Vec<_> = entries
+            .iter()
+            .filter(|e| e.role == MessageRole::Assistant)
+            .collect();
+        assert_eq!(assistant.len(), 2, "{assistant:?}");
+        // The continuation ran in the session the failed run minted (the
+        // fake answers the load of it with this line).
+        assert!(
+            matches!(
+                assistant[1].parts.last(),
+                Some(MessagePart::Text { text, .. }) if text == "back again"
+            ),
+            "{:?}",
+            assistant[1].parts
+        );
+        assert_eq!(run.launches(), 2, "the run and one resume");
+        fx.core.sessions.shutdown().await;
+    }
+
+    /// The account really is signed out: the retry is answered with the same
+    /// line as its only output, and that error stands. One resume, no more.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn auto_resume_stops_at_a_cursor_retry_that_is_signed_out() {
+        let run = auth_expired_mid_turn("signed-out").await;
+        let fx = &run.fx;
+        wait_until("the chat to error out", || {
+            fx.core
+                .sessions
+                .session_status("chat")
+                .is_some_and(|s| s.status == SessionStatus::Errored)
+        })
+        .await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert!(!fx.core.sessions.inner.auto_resume_pending("chat"));
+        assert_eq!(
+            fx.core.sessions.session_status("chat").unwrap().status,
+            SessionStatus::Errored
+        );
+        let entries = fx
+            .core
+            .doc_host
+            .open("chat")
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap();
+        assert_eq!(
+            error_parts(&entries),
+            vec![notice(1), "Please sign in to continue".to_owned()],
+            "the retry's error is the one the user reads"
+        );
+        assert_eq!(run.launches(), 2, "the run and one resume");
+        fx.core.sessions.shutdown().await;
+    }
+
     #[tokio::test]
     async fn auto_resume_interrupt_during_backoff_cancels_the_resume() {
         let fx = fixture(
