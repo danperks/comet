@@ -1,19 +1,20 @@
-//! The Slack threads a chat links to, for the pills over its composer
-//! (ui/screens/chat/forge_pills.luau), and what the engine says of one. The
+//! The Slack threads a chat links to, for the Links pill over its composer
+//! and the list it opens (ui/screens/chat/forge_pills.luau), and what the
+//! engine says of one. The
 //! Forge patch `slack-pills`, ported from the GPUI app (crates/ui
 //! `slack_pills.rs`, and `link_unfurl.rs`'s `slack_preview_for`, at
 //! `bc422ebff`).
 //!
 //! A thread is found by its message permalink in the transcript's words
 //! (your prompts and the agent's replies; never its thinking or a tool's
-//! output), first mention first. A reply's link and its parent's are one
-//! thread, named by the address it was first linked with. At most
-//! [`MAX_PILLS`] show.
+//! output), newest mention first: linked again, a thread is the newest. A
+//! reply's link and its parent's are one thread, named by the address it
+//! was last linked with. The newest [`MOST_THREADS`] are kept.
 //!
 //! What scripts see, per window:
 //!   `forge.slack_threads`  the open chat's threads: { id, urls }, nil with
-//!                          no chat open. `urls` are the first [`MAX_PILLS`]
-//!                          found, each the address to open.
+//!                          no chat open. `urls` are all that are kept,
+//!                          newest mention first, each the address to open.
 //! Calls:
 //!   forge.slack.unfurl(url) → { channel?, message? }, or nil when there's
 //!                          nothing to say of it. `channel` is as Slack
@@ -21,16 +22,18 @@
 //!                          message (`Author: its first line`). Read by the
 //!                          engine through a Slack MCP server you connected
 //!                          (`UnfurlSlackLink`); with none it fails, and the
-//!                          pill keeps its plain name. Kept by thread, so a
+//!                          thread keeps its plain name. Kept by thread, so a
 //!                          thread is asked about once. Refused to a template
 //!                          in preview.
 //!
 //! A settled entry keeps no JSON (`Entry`), so a chat's threads are read
 //! from its frames as they come ([`note_frame`]) and kept for as long as the
 //! app runs: a chat opened again down to its newest few entries still has
-//! the threads found before. The transcript whole (a reset that isn't the
-//! opening tail) puts them in its order; anything else adds after what's
-//! known.
+//! the threads found before. Frames are read in the transcript's order (a
+//! reset's entries oldest first, then what's upserted and patched), each
+//! thread they link to becoming the newest: so the transcript whole puts
+//! its threads in its order, with those found before and no longer in it
+//! older than all of them.
 
 use std::{
     cell::RefCell,
@@ -46,17 +49,15 @@ use zgx_script::{ScriptHost, Shared, Value};
 use super::{View, text};
 use crate::engine;
 
-/// More would crowd the row; the earliest threads are usually the brief.
-const MAX_PILLS: usize = 3;
-/// How many threads are kept of one chat (the first found stay), so the
-/// whole transcript can put them in order when it comes.
-const MOST_THREADS: usize = 16;
+/// How many threads are kept of one chat: its newest (the oldest goes for
+/// one more).
+const MOST_THREADS: usize = 32;
 /// How many chats' are kept (those opened this run).
 const MOST_CHATS: usize = 512;
 /// How many threads' answers are kept.
 const MOST_ANSWERS: usize = 256;
 /// A thread the engine had nothing to say of is asked about again after
-/// this long (a Slack server connected since), and only when a pill asks.
+/// this long (a Slack server connected since), and only when the UI asks.
 const ASK_AGAIN: Duration = Duration::from_secs(5 * 60);
 /// A tooltip's worth of a thread's first message.
 const MESSAGE_CHARS: usize = 240;
@@ -82,15 +83,21 @@ fn urls_in(text: &str) -> impl Iterator<Item = &str> {
         })
 }
 
-/// The distinct threads a chat's words link to, in the order they're known.
+/// The distinct threads a chat's words link to, oldest mention first.
 #[derive(Debug, Default)]
 struct Threads(Vec<(Key, String)>);
 
 impl Threads {
+    /// A mention read, in the transcript's order: its thread is the newest
+    /// (one known moves there, by the address it's linked with now), the
+    /// oldest going when there are too many.
     fn add(&mut self, key: Key, url: String) {
-        if self.0.len() < MOST_THREADS && !self.0.iter().any(|(known, _)| *known == key) {
-            self.0.push((key, url));
+        if let Some(at) = self.0.iter().position(|(known, _)| *known == key) {
+            self.0.remove(at);
+        } else if self.0.len() >= MOST_THREADS {
+            self.0.remove(0);
         }
+        self.0.push((key, url));
     }
 
     fn note(&mut self, text: &str) {
@@ -120,13 +127,13 @@ impl Threads {
         }
     }
 
-    /// The threads that show: the first [`MAX_PILLS`].
+    /// The threads as they're listed: newest mention first.
     fn shown(&self) -> Vec<String> {
-        self.0.iter().take(MAX_PILLS).map(|(_, url)| url.clone()).collect()
+        self.0.iter().rev().map(|(_, url)| url.clone()).collect()
     }
 }
 
-/// What the engine says of a thread, as a pill reads it.
+/// What the engine says of a thread, as its row in the list reads it.
 #[derive(Clone, Debug, PartialEq)]
 struct Answer {
     /// The channel as Slack writes it (`#name`, or a DM's name).
@@ -143,7 +150,7 @@ impl Answer {
             return None;
         }
         let channel = preview.channel_label();
-        // (Its channel is the pill's own name: the message is said without it.)
+        // (Its channel is the row's own name: the message is said without it.)
         let message = SlackLinkPreview { channel: None, ..preview }.label();
         let message = (!message.is_empty()).then(|| match message.char_indices().nth(MESSAGE_CHARS) {
             Some((end, _)) => format!("{}…", message[..end].trim_end()),
@@ -258,7 +265,7 @@ pub(super) async fn chip_label(url: String) -> Result<Option<String>, ()> {
 /// applied: the words it brings whole are read (`reset`'s entries, each
 /// upserted entry, each patched part). Words still being written (`append`)
 /// aren't: half an address isn't one, and a finished reply comes whole.
-/// Whether the threads that show moved.
+/// Whether the threads, or their order, moved.
 fn note_frame(chat: &str, frame: &Json) -> bool {
     let list = |key: &str| frame[key].as_array().map(Vec::as_slice).unwrap_or_default();
     let (reset, upsert, parts) = (list("reset"), list("upsert"), list("parts"));
@@ -266,8 +273,6 @@ fn note_frame(chat: &str, frame: &Json) -> bool {
     if reset.is_empty() && upsert.is_empty() && parts.is_empty() {
         return false;
     }
-    // The transcript whole, not its opening tail: its order is the order.
-    let whole = !reset.is_empty() && frame["historyPending"].as_bool() != Some(true);
     FOUND.with_borrow_mut(|chats| {
         if chats.len() >= MOST_CHATS && !chats.contains_key(chat) {
             chats.clear();
@@ -275,10 +280,11 @@ fn note_frame(chat: &str, frame: &Json) -> bool {
         // (Nothing kept for a chat that links to none: most.)
         let mut threads = chats.remove(chat).unwrap_or_default();
         let before = threads.shown();
-        let known = if whole { std::mem::take(&mut threads.0) } else { Vec::new() };
+        // A reset's entries in their order, the transcript whole or its
+        // opening tail alike: each thread they link to is newer than those
+        // before it, and than any found before that it doesn't link to (a
+        // transcript since cut short, or entries older than the tail).
         reset.iter().for_each(|entry| threads.note_entry(entry));
-        // (Found before and not in it, a transcript since cut short: after.)
-        known.into_iter().for_each(|(key, url)| threads.add(key, url));
         upsert.iter().for_each(|up| threads.note_entry(&up["entry"]));
         parts.iter().for_each(|patch| threads.note_part(&patch["part"]));
         let moved = threads.shown() != before;
@@ -353,7 +359,13 @@ mod tests {
         ANSWERS.with_borrow_mut(|answers| answers.0.clear());
     }
 
-    // (The three below are the GPUI app's own, crates/ui slack_pills.rs.)
+    /// A thread of its own, by a number: `https://x.slack.com/archives/C1/p…`.
+    fn thread(n: usize) -> String {
+        format!("https://x.slack.com/archives/C1/p17000000{n:08}")
+    }
+
+    // (The three below are the GPUI app's own, crates/ui slack_pills.rs, in
+    // the list's order: newest mention first, none cut.)
 
     #[test]
     fn finds_threads_in_prose_markdown_and_slack_markup() {
@@ -367,11 +379,11 @@ mod tests {
                  https://github.com/o/r/pull/1",
             ),
         ];
-        assert_eq!(threads(&entries), [THREAD, "https://a.slack.com/archives/C1/p1700000000000100", "https://b.slack.com/archives/G2/p1700000000000200"]);
+        assert_eq!(threads(&entries), ["https://b.slack.com/archives/G2/p1700000000000200", "https://a.slack.com/archives/C1/p1700000000000100", THREAD]);
     }
 
     #[test]
-    fn a_reply_and_its_parent_are_one_thread_and_the_row_is_capped() {
+    fn a_reply_and_its_parent_are_one_thread_and_none_is_cut() {
         let reply = "https://cursor.slack.com/archives/C08ABCDEF/p1754924900000200?thread_ts=1754924820.123456&cid=C08ABCDEF";
         let entries = [entry(
             "u",
@@ -382,10 +394,45 @@ mod tests {
                  https://x.slack.com/archives/C1/p1700000000000003"
             ),
         )];
-        let threads = threads(&entries);
-        assert_eq!(threads.len(), MAX_PILLS);
-        assert_eq!(threads[0], THREAD);
-        assert_eq!(threads[1], "https://x.slack.com/archives/C1/p1700000000000001");
+        // More than the three pills there once were, the newest first; the
+        // one thread by the address it was last linked with.
+        assert_eq!(
+            threads(&entries),
+            [
+                "https://x.slack.com/archives/C1/p1700000000000003",
+                "https://x.slack.com/archives/C1/p1700000000000002",
+                "https://x.slack.com/archives/C1/p1700000000000001",
+                reply,
+            ]
+        );
+    }
+
+    #[test]
+    fn a_thread_linked_again_is_the_newest() {
+        let (a, b, c) = (thread(1), thread(2), thread(3));
+        let mut entries = vec![entry("u1", "user", &format!("{a} then {b}")), entry("a1", "assistant", &format!("and {c}"))];
+        assert_eq!(threads(&entries), [c.clone(), b.clone(), a.clone()]);
+        entries.push(entry("u2", "user", &format!("back to {a}")));
+        assert_eq!(threads(&entries), [a.clone(), c.clone(), b.clone()]);
+        // By a reply's link: its thread, at that address now.
+        let reply = format!("{}?thread_ts=1700000000.000002&cid=C1", thread(9));
+        entries.push(entry("a2", "assistant", &format!("Replied: {reply}")));
+        assert_eq!(threads(&entries), [reply, a, c]);
+    }
+
+    #[test]
+    fn the_oldest_thread_goes_when_there_are_too_many() {
+        let entries: Vec<Json> = (1..=MOST_THREADS + 2).map(|n| entry(&format!("u{n}"), "user", &thread(n))).collect();
+        let kept = threads(&entries);
+        assert_eq!(kept.len(), MOST_THREADS);
+        assert_eq!(kept[0], thread(MOST_THREADS + 2), "the newest leads");
+        assert_eq!(kept[MOST_THREADS - 1], thread(3), "the two oldest went");
+        // One of those kept, linked again: it moves, and none goes for it.
+        let mut again = entries;
+        again.push(entry("z", "user", &thread(3)));
+        let kept = threads(&again);
+        assert_eq!(kept.len(), MOST_THREADS);
+        assert_eq!((kept[0].clone(), kept[MOST_THREADS - 1].clone()), (thread(3), thread(4)));
     }
 
     #[test]
@@ -421,8 +468,8 @@ mod tests {
         // Finished, it comes whole; a part patched is read too.
         assert!(note_frame("c", &json!({ "upsert": [{ "after": "u9", "entry": entry("a", "assistant", &format!("Posted in <{d}|the thread>.")) }] })));
         assert!(!note_frame("c", &json!({ "parts": [{ "entry": "a", "at": 0, "part": { "id": "t", "kind": "text", "text": format!("Posted in {d}") } }] })), "the same thread: nothing moved");
-        assert_eq!(shown("c"), [c, d]);
-        // The whole transcript: its order, the first mentioned first, three at most.
+        assert_eq!(shown("c"), [d, c]);
+        // The whole transcript: its order, the newest mention first, all of them.
         let whole = json!({ "reset": [
             entry("u1", "user", &format!("The brief: {THREAD}")),
             entry("a1", "assistant", &format!("Also {b}")),
@@ -430,11 +477,18 @@ mod tests {
             entry("a", "assistant", &format!("Posted in {d}")),
         ] });
         assert!(note_frame("c", &whole));
-        assert_eq!(shown("c"), [THREAD, b, c]);
+        assert_eq!(shown("c"), [d, c, b, THREAD]);
         assert!(!note_frame("c", &whole), "the same again: nothing moved");
         // Opened again down to its newest few: what was found stays.
         assert!(!note_frame("c", &json!({ "reset": [entry("z", "assistant", "Done.")], "historyPending": true })));
-        assert_eq!(shown("c"), [THREAD, b, c]);
+        assert_eq!(shown("c"), [d, c, b, THREAD]);
+        // A thread linked again is the newest.
+        assert!(note_frame("c", &json!({ "upsert": [{ "after": "z", "entry": entry("u10", "user", &format!("back to {b}")) }] })));
+        assert_eq!(shown("c"), [b, d, c, THREAD]);
+        // The transcript whole, since cut short: its threads in its order,
+        // those found before and no longer in it older than them all.
+        assert!(note_frame("c", &json!({ "reset": [entry("u9", "user", &format!("and {c}")), entry("u10", "user", &format!("back to {b}"))] })));
+        assert_eq!(shown("c"), [b, c, d, THREAD]);
         assert!(shown("other").is_empty(), "each chat its own");
         forget_all();
     }
@@ -475,7 +529,7 @@ mod tests {
         forget_all();
     }
 
-    /// The engine's preview as a pill reads it (the GPUI app's
+    /// The engine's preview as a thread's row reads it (the GPUI app's
     /// `pill_names_the_channel_and_tooltips_the_message`, the host's half).
     #[test]
     fn an_answer_names_the_channel_and_the_first_message() {
@@ -483,7 +537,7 @@ mod tests {
         assert_eq!(answer.channel.as_deref(), Some("#help-uo-support"));
         assert_eq!(answer.message.as_deref(), Some("Dan: can we use the slack mcp"));
         assert_eq!(serde_json::from_str::<Json>(&answer.value().to_json()).unwrap(), json!({ "channel": "#help-uo-support", "message": "Dan: can we use the slack mcp" }));
-        // A message but no channel: the pill keeps its plain name.
+        // A message but no channel: the row keeps its plain name.
         let unnamed = Answer::of(&json!({ "author": "Dan", "text": "can we use the slack mcp" })).unwrap();
         assert_eq!((unnamed.channel, unnamed.message.as_deref()), (None, Some("Dan: can we use the slack mcp")));
         // A channel alone names it, with no message to say.
