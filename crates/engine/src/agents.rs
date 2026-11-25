@@ -19,11 +19,7 @@
 //!   turn the engine commits the home folder, nudges the coordinator to save
 //!   memory when its context is nearly full, and re-briefs it when a
 //!   compaction shrank it. Refresh replaces the coordinator chat and keeps
-//!   the home folder; the old chat is archived by the RPC;
-//! - the summary: one per stretch of work. When the ledger has nothing
-//!   running or pending and the coordinator has come to rest, the engine
-//!   asks it to summarise, once, and not again until new work has been
-//!   through the ledger ([`home::Stretch`]). The chat stays open.
+//!   the home folder; the old chat is archived by the RPC.
 
 pub mod brief;
 pub mod compact;
@@ -128,9 +124,6 @@ struct Inner {
     generated: Mutex<HashMap<String, String>>,
     /// Agents whose prompts were checked against their chat since start.
     swept: Mutex<HashSet<String>>,
-    /// Agents whose ledger was looked at for a finished stretch of work
-    /// since it last changed (or since start).
-    settled: Mutex<HashSet<String>>,
     /// Coordinator chats refresh replaced, keyed to the agent id. The
     /// current chat is read from the registry when something still
     /// addresses one of these.
@@ -172,7 +165,6 @@ impl AgentHost {
                 tracks: Mutex::new(HashMap::new()),
                 generated: Mutex::new(HashMap::new()),
                 swept: Mutex::new(HashSet::new()),
-                settled: Mutex::new(HashSet::new()),
                 retired: Mutex::new(load_retired(workspace)),
             }),
         };
@@ -554,16 +546,7 @@ impl AgentHost {
             .map_err(EngineError::Other)?;
         home::write_ledger(&home, &ledger)?;
         home::journal(&home, now, &applied.summary);
-        // Noted as it happens: one coordinator turn can start work and see
-        // it finished, and the ledger is only read again once it is at rest.
-        if home::in_progress(&ledger)
-            && let Err(err) = home::open_stretch(&home)
-        {
-            tracing::warn!(agent = %agent_id, error = %err, "agent stretch write failed");
-        }
         drop(_guard);
-        lock(&self.inner.settled).remove(agent_id);
-        self.settle_stretch(&agent);
         self.bump();
         let task = ledger
             .task(&applied.task_id)
@@ -1149,62 +1132,6 @@ impl AgentHost {
             if ended.is_some() {
                 self.after_turn(agent);
             }
-            self.settle_stretch(agent);
-        }
-    }
-
-    /// Ask the coordinator for its one summary when a stretch of work is
-    /// over: the ledger has nothing running or pending, and the coordinator
-    /// is at rest. Mid-turn it may be about to start the follow-up, so a
-    /// ledger that empties there is read when the turn ends (the next pass
-    /// of [`Self::upkeep`]); one that changes while the coordinator is idle,
-    /// from the Board, is read at once ([`Self::ledger_op`]). A paused
-    /// Agent is asked when it is resumed.
-    ///
-    /// Zeron's own prompt, not a directive: a steer without a message id.
-    fn settle_stretch(&self, agent: &AgentRow) {
-        if agent.state != AgentState::Active
-            || self.inner.sessions.turn_in_flight(&agent.chat_id)
-            || !lock(&self.inner.settled).insert(agent.id.clone())
-        {
-            return;
-        }
-        let home = self.home(&agent.id);
-        let due = {
-            let _guard = lock(&self.inner.files);
-            let mut stretch = home::read_stretch(&home);
-            let was = stretch;
-            let due = stretch.observe(&home::read_ledger(&home));
-            if stretch != was
-                && let Err(err) = home::write_stretch(&home, stretch)
-            {
-                tracing::warn!(agent = %agent.id, error = %err, "agent stretch write failed");
-                return;
-            }
-            due
-        };
-        if !due {
-            return;
-        }
-        home::journal(
-            &home,
-            Utc::now(),
-            "Asked the coordinator for its summary (no task running or pending)",
-        );
-        if let Err(err) = self.inner.doc_host.queue_command(
-            &agent.chat_id,
-            SessionCommandPayload::Steer {
-                prompt: brief::summary_note(&self.state_for(agent)),
-                message_id: None,
-                interrupt: false,
-            },
-        ) {
-            tracing::warn!(agent = %agent.id, error = %err, "summary prompt undeliverable");
-            // Still owed: asked again when the ledger next changes.
-            let _guard = lock(&self.inner.files);
-            if let Err(err) = home::open_stretch(&home) {
-                tracing::warn!(agent = %agent.id, error = %err, "agent stretch write failed");
-            }
         }
     }
 
@@ -1788,7 +1715,6 @@ mod tests {
             routed.as_str(),
             &brief::save_note(80),
             &brief::refresh_note("Release Train", "old-chat"),
-            &brief::summary_note("Tasks:\nNo tasks yet."),
             "Waking up. The timer you set has passed.",
             "Answer to your question \"Merge?\": Yes",
         ] {
@@ -2533,13 +2459,12 @@ mod tests {
         c.core.shutdown().await;
     }
 
-    /// Zeron asks the coordinator for its summary when the ledger has
-    /// nothing running or pending, once per stretch of work: not while other
-    /// work remains, not again for the same idle ledger, and not in the
-    /// middle of a coordinator turn that may be about to start more. The
-    /// prompt is Zeron's own, so it is no directive, and the chat stays open.
+    /// The coordinator writes its own summary when it finishes the last task:
+    /// Zeron sends it no prompt when the ledger comes to rest, whether the
+    /// work ends while it is idle or inside one of its turns. Only what the
+    /// user wrote is a directive, and the chat stays open.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_coordinator_is_asked_for_one_summary_when_its_work_comes_to_rest() {
+    async fn finishing_tasks_leaves_the_coordinator_idle_without_a_summary_steer() {
         use zeron_proto::agent_ledger::TaskStatus;
         let c = coordinator(None).await;
         let apply = |op: LedgerOp| c.host.ledger_op(&c.agent.id, op).unwrap().0;
@@ -2568,57 +2493,36 @@ mod tests {
                 outcome: None,
             });
         };
-        let asked = || {
-            c.journal()
-                .matches("Asked the coordinator for its summary")
-                .count()
-        };
+        let opener = "[Zeron: no task is running or pending.]";
 
-        // One worker reports while another is still running.
+        // The last worker reports while the coordinator is idle, its task
+        // waiting on a review.
         let (parser, docs) = (create("parser"), create("docs"));
         start(&parser);
         start(&docs);
         finish(&parser, TaskStatus::Done);
-        assert_eq!(asked(), 0, "{}", c.journal());
-        // The last one does: asked, though its task waits on a review.
         finish(&docs, TaskStatus::Review);
-        assert_eq!(asked(), 1, "{}", c.journal());
-        c.delivered(brief::SUMMARY_OPENER, 1).await;
-        {
-            let prompts = c.prompts.lock().unwrap();
-            let prompt = prompts.iter().find(|p| p.contains(brief::SUMMARY_OPENER)).unwrap();
-            assert!(prompt.contains("- t-2 [Review] docs"), "{prompt}");
-            assert!(prompt.contains("1 task(s) done or cancelled"), "{prompt}");
-        }
-        // The same idle ledger, edited: no new work, so no second prompt.
-        apply(LedgerOp::Update {
-            id: docs.clone(),
-            title: None,
-            brief: None,
-            acceptance: None,
-            check: None,
-            depends_on: None,
-            owned_paths: None,
-            status: Some(TaskStatus::Done),
-            notes: None,
-            pr_url: None,
-        });
-        assert_eq!(asked(), 1, "{}", c.journal());
-        assert!(!home::read_stretch(&c.home).open);
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.idle().await;
+        assert_eq!(c.given(opener), 0);
+        assert_eq!(c.queued(), 0);
 
-        // New work, started and finished inside one coordinator turn: the
-        // coordinator is asked when that turn ends, not in the middle of it.
+        // New work, started and finished inside one coordinator turn, and
+        // the turn ending after it.
         c.start_held_turn("Now the changelog.", "u1").await;
         let changelog = create("changelog");
-        assert!(home::read_stretch(&c.home).open);
         start(&changelog);
         finish(&changelog, TaskStatus::Done);
         tokio::time::sleep(Duration::from_millis(200)).await;
-        assert_eq!(asked(), 1, "{}", c.journal());
         assert_eq!(c.queued(), 0);
         c.release();
-        c.delivered(brief::SUMMARY_OPENER, 2).await;
-        assert_eq!(asked(), 2, "{}", c.journal());
+        c.idle().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        c.idle().await;
+        assert_eq!(c.given(opener), 0);
+        assert_eq!(c.queued(), 0);
+        assert!(!c.journal().contains("Asked the coordinator for its summary"), "{}", c.journal());
+        assert!(!c.home.join(".stretch.json").exists());
 
         // Only what the user wrote is a directive.
         let directives = c.directives();
@@ -2631,7 +2535,6 @@ mod tests {
         let agent = c.core.workspace.agent(&c.agent.id).unwrap();
         assert_eq!((agent.state, agent.chat_id.as_str()), (AgentState::Active, c.agent.chat_id.as_str()));
         assert!(!c.core.workspace.chat(&c.chat()).unwrap().unwrap().archived);
-        assert_eq!(c.given(brief::SUMMARY_OPENER), 2);
 
         c.core.shutdown().await;
     }
