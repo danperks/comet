@@ -53,6 +53,10 @@ const HOME_FOLDER_PATH_CANDIDATES: usize = 2_000;
 const GITHUB_AVATAR_TIMEOUT: Duration = Duration::from_secs(6);
 pub const GIT_HISTORY_DEFAULT_LIMIT: usize = 100;
 pub const GIT_HISTORY_MAX_LIMIT: usize = 200;
+/// Prepended to every engine git call: worktree adds and fetches on a large
+/// monorepo otherwise trigger `git gc --auto`, and several at once run
+/// concurrent multi-GB `pack-objects` repacks.
+pub(crate) const NO_AUTO_GC: [&str; 4] = ["-c", "gc.auto=0", "-c", "maintenance.auto=false"];
 
 const ADJECTIVES: &[&str] = &[
     "swift", "calm", "bright", "bold", "keen", "brave", "clever", "lucky", "quiet", "warm", "cool",
@@ -290,7 +294,7 @@ impl Repos {
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }
-        cmd.args(args);
+        cmd.args(NO_AUTO_GC).args(args);
         cmd.stdin(std::process::Stdio::null());
         let output = cmd.output().await.map_err(|e| {
             EngineError::Other(format!("git {args:?} in {cwd:?} failed to start: {e}"))
@@ -325,7 +329,7 @@ impl Repos {
             use std::os::windows::process::CommandExt;
             cmd.as_std_mut().creation_flags(0x08000000);
         }
-        cmd.args(args);
+        cmd.args(NO_AUTO_GC).args(args);
         if let Some(cwd) = cwd {
             cmd.current_dir(cwd);
         }

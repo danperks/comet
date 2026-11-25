@@ -200,6 +200,12 @@ impl AgentHost {
             }
         }));
         let weak = Arc::downgrade(&host.inner);
+        doc_host.set_task_chats(Arc::new(move || {
+            weak.upgrade()
+                .map(|inner| AgentHost { inner }.task_chat_sets())
+                .unwrap_or_default()
+        }));
+        let weak = Arc::downgrade(&host.inner);
         sessions.set_agent_briefing(Arc::new(move |chat_id: &str| {
             weak.upgrade()
                 .and_then(|inner| AgentHost { inner }.briefing(chat_id))
@@ -564,12 +570,57 @@ impl AgentHost {
             .cloned()
             .ok_or_else(|| EngineError::Other("task vanished".into()))?;
         // Done or cancelled: its workers' worktrees no longer need a build
-        // cache (the worktrees and branches stay for cherry-picking).
+        // cache (the worktrees and branches stay for cherry-picking), and
+        // its idle workers here are archived. One mid-turn is left to finish;
+        // the worktree sweep archives it once it is idle.
         if task.status.is_closed() && !closed_before {
-            let workers = task.attempts.iter().map(|a| a.chat_id.clone()).collect();
+            let workers: HashSet<String> =
+                task.attempts.iter().map(|a| a.chat_id.clone()).collect();
+            for chat_id in &workers {
+                self.archive_idle_worker(chat_id);
+            }
             self.inner.doc_host.release_worktree_targets(workers);
         }
         Ok((task, ledger))
+    }
+
+    fn archive_idle_worker(&self, chat_id: &str) {
+        let Ok(Some(chat)) = self.inner.workspace.chat(chat_id) else {
+            return;
+        };
+        if chat.archived
+            || chat.device_id != self.device_id()
+            || self.inner.sessions.turn_in_flight(chat_id)
+        {
+            return;
+        }
+        if let Err(err) = self.inner.workspace.set_chat_archived(chat_id, true) {
+            tracing::warn!(chat = %chat_id, error = %err, "finished worker not archived");
+        }
+    }
+
+    /// Worker chats of the Agents hosted here: `(open, closed_only)`. `open`
+    /// work on a task not yet done or cancelled; `closed_only` only on
+    /// finished tasks.
+    pub(crate) fn task_chat_sets(&self) -> (HashSet<String>, HashSet<String>) {
+        let mut open = HashSet::new();
+        let mut closed = HashSet::new();
+        let device_id = self.device_id().to_owned();
+        for agent in self.inner.workspace.agents() {
+            if agent.device_id != device_id {
+                continue;
+            }
+            for task in home::read_ledger(&self.home(&agent.id)).tasks {
+                let set = if task.status.is_closed() {
+                    &mut closed
+                } else {
+                    &mut open
+                };
+                set.extend(task.attempts.into_iter().map(|a| a.chat_id));
+            }
+        }
+        closed.retain(|chat| !open.contains(chat));
+        (open, closed)
     }
 
     /// Run the task's acceptance check in its latest worker's folder and record
@@ -2587,6 +2638,59 @@ mod tests {
 
     /// Only a coordinator chat has directives: a message to any other chat
     /// on the host, a worker's included, writes nothing.
+    /// A worker still mid-turn when its task finished stays open; the
+    /// worktree sweep archives it later. Open tasks' workers stay open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_worktree_sweep_archives_idle_workers_of_finished_tasks_only() {
+        let c = coordinator(None).await;
+        let workspace = &c.core.workspace;
+        let device = c.core.device_id.clone();
+        let ledger = |op| c.host.ledger_op(&c.agent.id, op).unwrap();
+        let create = |title: &str| LedgerOp::Create {
+            title: title.into(),
+            brief: String::new(),
+            acceptance: String::new(),
+            check: None,
+            space_id: None,
+            depends_on: Vec::new(),
+            owned_paths: Vec::new(),
+        };
+        for (task, worker) in [("t-1", "w-done"), ("t-2", "w-review")] {
+            ledger(create(task));
+            workspace
+                .create_chat(worker, None, Some(&device), None, Some("/tmp".into()))
+                .unwrap();
+            ledger(LedgerOp::StartAttempt {
+                id: task.into(),
+                chat_id: worker.into(),
+            });
+        }
+        ledger(LedgerOp::FinishAttempt {
+            id: "t-1".into(),
+            status: zeron_proto::agent_ledger::TaskStatus::Done,
+            outcome: None,
+        });
+        ledger(LedgerOp::FinishAttempt {
+            id: "t-2".into(),
+            status: zeron_proto::agent_ledger::TaskStatus::Review,
+            outcome: None,
+        });
+        let archived = |id: &str| workspace.chat(id).unwrap().unwrap().archived;
+        assert!(archived("w-done"));
+        assert!(!archived("w-review"));
+
+        let (open, closed) = c.host.task_chat_sets();
+        assert_eq!(open, HashSet::from(["w-review".to_owned()]));
+        assert_eq!(closed, HashSet::from(["w-done".to_owned()]));
+
+        // As though it had been mid-turn when t-1 closed.
+        workspace.set_chat_archived("w-done", false).unwrap();
+        c.core.doc_host.sweep_worktrees().await;
+        assert!(archived("w-done"));
+        assert!(!archived("w-review"));
+        assert!(!archived(&c.chat()));
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_message_to_a_chat_that_is_no_coordinator_is_not_recorded() {
         let c = coordinator(None).await;
