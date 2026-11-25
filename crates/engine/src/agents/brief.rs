@@ -1,9 +1,9 @@
 //! The words the engine puts in front of a coordinator: the briefing a fresh
-//! harness session starts with, the note after a compaction, the nudge to
-//! save memory before one, and the prompt to summarise a finished stretch of
-//! work. The briefing and the notes carry the same state block, built from
-//! the ledger and inbox rather than from the transcript, so what the
-//! coordinator relies on survives whatever the harness's summary drops.
+//! harness session starts with, the note after a compaction, and the nudge to
+//! save memory before one. The briefing and the notes carry the same state
+//! block, built from the ledger and inbox rather than from the transcript, so
+//! what the coordinator relies on survives whatever the harness's summary
+//! drops.
 
 use std::path::Path;
 
@@ -59,9 +59,9 @@ pub fn briefing(agent: &AgentRow, home: &Path, state: &str) -> String {
          Core rules: delegate code work to workers (start_worker) and never edit the projects \
          yourself; verify before you call anything done (verify_task); Zeron records the \
          user's messages in directives.md, so read it and do not copy them in yourself; do not \
-         summarise finished work while any task is running or pending — Zeron tells you when \
-         none is, and that is when you write the one summary; when you have nothing to do, end \
-         your turn — worker replies and the user's messages wake you.\n\n\
+         summarise finished work while any task is running or pending — write the one short \
+         summary when you finish the last one; when you have nothing to do, end your turn — \
+         worker replies and the user's messages wake you.\n\n\
          Current state, from Zeron:\n{state}\n\n\
          Earlier conversation in this chat is readable with read_chat on chat {chat}.",
         name = agent.name,
@@ -79,23 +79,6 @@ pub fn recovery_note(agent: &AgentRow, state: &str) -> String {
          Current state, from Zeron:\n{state}",
         name = agent.name,
         chat = agent.chat_id,
-    )
-}
-
-/// How [`summary_note`] opens. The standing instructions name it.
-pub const SUMMARY_OPENER: &str = "[Zeron: no task is running or pending.]";
-
-/// When a stretch of work is over: the one prompt to summarise it.
-pub fn summary_note(state: &str) -> String {
-    format!(
-        "{SUMMARY_OPENER} If the work needs a follow-up, create those tasks and start their \
-         workers instead of summarising: Zeron tells you again when they are finished. If you \
-         are waiting on a chat you started outside the ledger, end your turn and write the \
-         summary when its reply has come. Otherwise write the user the one short summary now: \
-         each task, its branch, the evidence, and what needs their decision, naming any task in \
-         review or blocked. If your last message already is that summary, do not repeat it. \
-         Then end your turn. Do not archive or close this chat: the user sends more work here.\n\n\
-         Current state, from Zeron:\n{state}"
     )
 }
 
@@ -237,20 +220,17 @@ mod tests {
     }
 
     #[test]
-    fn the_summary_prompt_is_zerons_and_keeps_the_chat_open() {
-        let note = summary_note("Tasks:\n- t-2 [Review] docs");
-        assert!(note.starts_with("[Zeron: no task is running or pending.]"), "{note}");
-        assert!(note.contains("write the user the one short summary now"), "{note}");
-        assert!(note.contains("naming any task in review or blocked"), "{note}");
-        assert!(note.contains("instead of summarising"), "{note}");
-        assert!(note.contains("do not repeat it"), "{note}");
-        assert!(note.contains("Do not archive or close this chat"), "{note}");
-        assert!(note.ends_with("- t-2 [Review] docs"), "{note}");
+    fn the_briefing_holds_the_summary_until_the_last_task_is_finished() {
         let briefing = briefing(&agent(), Path::new("/store/agents/agent-1"), "Tasks: none");
         assert!(
-            briefing.contains("do not summarise finished work while any task is running or pending"),
+            briefing.contains(
+                "do not summarise finished work while any task is running or pending — write \
+                 the one short summary when you finish the last one"
+            ),
             "{briefing}"
         );
+        assert!(!briefing.contains("no task is running or pending.]"), "{briefing}");
+        assert!(!briefing.contains("Zeron tells you when none is"), "{briefing}");
     }
 
     #[test]
