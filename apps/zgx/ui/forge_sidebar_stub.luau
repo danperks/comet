@@ -9,6 +9,10 @@
 --                             was made ten days ago, the rest when they
 --                             last moved
 --   forge_sidebar_stub.many   eight more sessions, all moved now
+--   forge_sidebar_stub.tall   sixty more sessions in Atlas ("Tall 1" the
+--                             newest), all moved now: taller than the list
+--                             shows, Tall 40 and Tall 50 asking, sessions
+--                             at rest before, between and after them
 --   forge_sidebar_stub.side_working   Fix the build's first side chat
 --                             (the fixture's `side_chats`) is working
 --
@@ -144,6 +148,19 @@ function M.shell(model: any, publish: () -> ())
 			local now = os.time()
 			for i = 1, 8 do
 				table.insert(model.chats, { id = `fm{i}`, title = `More {i}`, project = "atlas", device = "mac", updated = now - i, created = now - i, agent = "claude" })
+			end
+			publish()
+		end,
+	}
+	ui.command {
+		id = "forge_sidebar_stub.tall",
+		title = "Forge: sixty more sessions, now, two far down asking",
+		menu = "Fixture",
+		run = function()
+			local now = os.time()
+			for i = 1, 60 do
+				local asks = i == 40 or i == 50
+				table.insert(model.chats, { id = `ft{i}`, title = `Tall {i}`, project = "atlas", device = "mac", status = if asks then "input" else nil, updated = now - i, created = now - i, agent = "claude" })
 			end
 			publish()
 		end,

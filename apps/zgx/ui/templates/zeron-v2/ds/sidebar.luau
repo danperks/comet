@@ -2740,7 +2740,27 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			for f in seen do
 				if t < f.h.at + f.h.delay + f.h.dur then
 					local kept: { Item } = {}
-					local run, inside, rest, rest_chain = 0, false, 0, nil :: { Fold }?
+					local run, inside, rest, span = 0, false, 0, 0
+					local rest_chain, rest_place = nil :: { Fold }?, nil :: string?
+					-- Those standing in so far, as one row: a stretch of them. A
+					-- session in a state stays in the list as its place folds
+					-- (`keep_active`), so a tall place has a stretch either side
+					-- of it: each its own row, with its own key and its own
+					-- height (the next starting from nothing).
+					local function stand_in()
+						span += 1
+						local span_h = rest
+						table.insert(kept, {
+							kind = "rest",
+							key = if span == 1 then `rest:{f.key}` else `rest:{f.key}:{span}`,
+							place = rest_place :: string,
+							chain = rest_chain :: { Fold },
+							base = function(): number
+								return span_h
+							end,
+						})
+						rest, rest_chain, rest_place, inside = 0, nil, nil, false
+					end
 					for _, it in items do
 						local holds = table.find(it.chain, f) ~= nil
 						if holds and run >= view then
@@ -2754,14 +2774,12 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 									end
 								end
 								rest_chain = upto
+								rest_place = it.place
 							end
 							inside = true
 						else
 							if inside and not holds then
-								table.insert(kept, { kind = "rest", key = `rest:{f.key}`, place = it.place, chain = rest_chain :: { Fold }, base = function(): number
-									return rest
-								end })
-								inside = false
+								stand_in()
 							end
 							if holds then
 								run += it.base()
@@ -2770,9 +2788,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 						end
 					end
 					if inside then
-						table.insert(kept, { kind = "rest", key = `rest:{f.key}`, place = "regular", chain = rest_chain :: { Fold }, base = function(): number
-							return rest
-						end })
+						stand_in()
 					end
 					items = kept
 				end
