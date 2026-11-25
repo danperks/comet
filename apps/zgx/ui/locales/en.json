@@ -3175,6 +3175,8 @@
       "its_machine": "its machine"
     },
     "forge_slack": {
+      "links": "Links",
+      "links_label": "Slack links ({count})",
       "thread": "Slack thread",
       "open": "Open Slack thread",
       "open_in": "Open Slack thread in {channel}"

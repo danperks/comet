@@ -1,12 +1,13 @@
 -- Forge (slack-pills): the Slack threads a chat links to, and what the
--- engine says of one (src/chat/forge_slack_threads.rs). The pills over the
--- composer read these (screens/chat/forge_pills.luau). The host's call
--- goes through `M.call`, so a fixture can answer as the host would
--- (ui/forge_slack_stub.luau).
+-- engine says of one (src/chat/forge_slack_threads.rs). The Links pill
+-- over the composer and its list read these
+-- (screens/chat/forge_pills.luau). The host's call goes through `M.call`,
+-- so a fixture can answer as the host would (ui/forge_slack_stub.luau).
 --
 --   slack.urls(session)   the threads chat `session` links to, each the
---                         address to open: the first three, first mention
---                         first; none for a chat that isn't the one open
+--                         address to open: all the host keeps, the one
+--                         linked last first; none for a chat that isn't
+--                         the one open
 --   slack.ask(url)        asks the engine about the thread at `url`, once
 --                         (and again a while after it had nothing to say)
 --   slack.preview(url)    { channel?, message? } once it's known: the
@@ -15,8 +16,8 @@
 --                         until then, and when no Slack server can read it
 --
 -- The engine reads a thread through a Slack MCP server you connected
--- (Settings → MCP servers); with none there is no preview, and a pill keeps
--- its plain name. Nothing is posted, joined or marked read.
+-- (Settings → MCP servers); with none there is no preview, and a thread
+-- keeps its plain name. Nothing is posted, joined or marked read.
 
 local M = {}
 

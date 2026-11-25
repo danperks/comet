@@ -6,9 +6,12 @@
 -- What was asked, in order, is `forge_slack_stub_calls` (each thread's
 -- address).
 --   forge_slack_stub.threads   the open chat links to three threads, as the
---                              host says them: one in a named channel (its
---                              first message known), one the engine can
---                              name no channel for, one it can't read
+--                              host says them (the one linked last first):
+--                              one in a named channel (its first message
+--                              known), one the engine can name no channel
+--                              for, one it can't read
+--   forge_slack_stub.many      it links to eight: five more, linked since
+--                              (nothing said of them), over those three
 --   forge_slack_stub.one       the open chat links to the first alone
 --   forge_slack_stub.none      it links to none
 -- and a state says what the engine answers:
@@ -59,6 +62,17 @@ ui.command {
 	title = "Forge: the open chat links to three Slack threads",
 	run = function()
 		links({ M.NAMED, M.UNNAMED, M.UNREAD })
+	end,
+}
+ui.command {
+	id = "forge_slack_stub.many",
+	title = "Forge: the open chat links to eight Slack threads",
+	run = function()
+		local urls = {}
+		for i = 8, 4, -1 do
+			table.insert(urls, `https://acme.slack.com/archives/C9/p170000000000{i}000`)
+		end
+		links({ urls[1], urls[2], urls[3], urls[4], urls[5], M.NAMED, M.UNNAMED, M.UNREAD })
 	end,
 }
 ui.command {

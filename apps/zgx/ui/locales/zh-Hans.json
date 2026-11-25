@@ -3175,6 +3175,8 @@
       "its_machine": "它的设备"
     },
     "forge_slack": {
+      "links": "链接",
+      "links_label": "Slack 链接（{count}）",
       "thread": "Slack 消息串",
       "open": "打开 Slack 消息串",
       "open_in": "打开 {channel} 中的 Slack 消息串"
