@@ -73,6 +73,13 @@ if has "$line" '"method":"session/load"' || has "$line" '"method":"session/resum
       fi
     done
     exit 0
+  elif [ -n "$FAKE_RESUMED_TURN" ]; then
+    # The engine's auto-resume: a fresh agent loads the session the failed
+    # run minted and is prompted to continue, naming no scenario. This names
+    # the resumed turn's.
+    SID="s-1"
+    RESUMED_TURN="scenario:$FAKE_RESUMED_TURN"
+    emit "{\"id\":$(rid "$line"),\"result\":{}}"
   else
     if [ "$MODEL_API" -eq 1 ]; then
       SID="existing-grok-session"
@@ -136,6 +143,7 @@ while has "$promptline" '"method":"session/set_config_option"' \
 done
 has "$promptline" '"method":"session/prompt"' || exit 1
 pid=$(rid "$promptline")
+[ -n "$RESUMED_TURN" ] && promptline="$RESUMED_TURN"
 
 case "$promptline" in
 
@@ -609,6 +617,23 @@ case "$promptline" in
 *scenario:permanent-error*)
   update '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Shell","kind":"execute","status":"pending","rawInput":{"command":"ls"}}'
   update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nError: NonRetriableError: [unauthenticated] Invalid User API Key"}}'
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
+# cursor-agent, chat 995144ab: the auth token expired under a turn that had
+# been working for minutes. The runner caught ActionRequiredError("login"),
+# wrote its message as the reply's last chunk and settled the prompt end_turn.
+*scenario:auth-expired*)
+  update '{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Run the tests, then read the failures.\n\n"}}'
+  update '{"sessionUpdate":"tool_call","toolCallId":"t1","title":"Shell","kind":"execute","status":"pending","rawInput":{"command":"cargo test"}}'
+  update '{"sessionUpdate":"tool_call_update","toolCallId":"t1","status":"completed","content":[{"type":"content","content":{"type":"text","text":"test result: ok. 13 passed"}}]}'
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nPlease sign in to continue"}}'
+  emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
+  ;;
+
+# The same chunk as the whole turn: the account is signed out.
+*scenario:signed-out*)
+  update '{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"\n\nPlease sign in to continue"}}'
   emit "{\"id\":$pid,\"result\":{\"stopReason\":\"end_turn\"}}"
   ;;
 

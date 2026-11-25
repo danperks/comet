@@ -858,6 +858,70 @@ async fn transient_classifier_leaves_a_permanent_final_error_unresumed() {
     }
 }
 
+/// `cursor-agent` settled the prompt `end_turn` after `\n\nPlease sign in to
+/// continue` (chat 995144ab: its auth token expired eleven minutes and forty
+/// tool calls into the turn). Under a turn that was working, that is a
+/// failure the engine's auto-resume retries on the same session.
+#[tokio::test]
+async fn transient_sign_in_under_a_working_turn_is_a_retriable_errored_done() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(
+        &cursor_harness(),
+        request("scenario:auth-expired"),
+        controls,
+    )
+    .await;
+    match dones(&events).as_slice() {
+        [(DoneStatus::Errored, Some(message))] => {
+            assert_eq!(message, "RetriableError: cursor-agent auth expired mid-turn");
+            assert_eq!(
+                zeron_harness::transient_provider_error(message),
+                Some("retriable"),
+                "auto-resume classifies it transient"
+            );
+        }
+        other => panic!("expected one errored done, got {other:?} in {events:?}"),
+    }
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done { session_id: Some(session), .. } if session == "s-1"
+        )),
+        "the session to resume into: {events:?}"
+    );
+    assert!(
+        events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::TextDelta { text } if text.contains("Please sign in to continue")
+        )),
+        "the line still reaches the transcript: {events:?}"
+    );
+}
+
+/// The same line as the turn's only output is a signed-out account: a
+/// failed turn in `cursor-agent`'s own words, and not one to resume.
+#[tokio::test]
+async fn transient_sign_in_as_a_turns_only_output_is_left_unresumed() {
+    let (controls, _steer, _token) = controls();
+    let events = run_to_end(
+        &cursor_harness(),
+        request("scenario:signed-out"),
+        controls,
+    )
+    .await;
+    match dones(&events).as_slice() {
+        [(DoneStatus::Errored, Some(message))] => {
+            assert_eq!(message, "Please sign in to continue");
+            assert_eq!(
+                zeron_harness::transient_provider_error(message),
+                None,
+                "a failed turn, but not one to resume"
+            );
+        }
+        other => panic!("expected one errored done, got {other:?} in {events:?}"),
+    }
+}
+
 /// The shape is Cursor's runtime's; other agents end a failed turn with
 /// `stopReason: error`, and their text is not read for one.
 #[tokio::test]
