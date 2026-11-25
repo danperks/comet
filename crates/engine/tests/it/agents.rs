@@ -428,6 +428,70 @@ async fn the_ledger_questions_checks_and_memory_work_through_rpc() {
     w.core.shutdown().await;
 }
 
+/// Finishing a task archives its idle workers; a task waiting on review
+/// keeps its worker open.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn finishing_a_task_archives_its_workers_and_review_keeps_them() {
+    let w = world().await;
+    let client = zeron_rpc::memory_client(w.core.rpc_service());
+    let agent = client
+        .call(
+            methods::CREATE_AGENT,
+            json!({
+                "name": "Release Train",
+                "spaceIds": ["space-1"],
+                "coordinator": { "harness": "mock", "sandbox": "workspace-write" },
+                "limits": { "width": 3, "attemptsPerTask": 2 },
+            }),
+        )
+        .await
+        .expect("CreateAgent");
+    let agent_id = agent["id"].as_str().unwrap().to_owned();
+    let chat_id = agent["chatId"].as_str().unwrap().to_owned();
+    let ledger = |op: Value| {
+        client.call(
+            methods::AGENT_LEDGER,
+            json!({ "agentId": agent_id, "op": op }),
+        )
+    };
+    for (task, worker) in [("t-1", "w-done"), ("t-2", "w-review"), ("t-3", "w-cancelled")] {
+        ledger(json!({ "op": "create", "title": task, "spaceId": "space-1" }))
+            .await
+            .expect("create task");
+        let checkout = w._tmp.path().join(worker);
+        std::fs::create_dir_all(&checkout).unwrap();
+        client
+            .call(
+                methods::MUTATE,
+                json!({
+                    "op": "createChat", "chatId": worker, "deviceId": w.core.device_id,
+                    "cwd": checkout.to_string_lossy(), "parentChatId": chat_id,
+                }),
+            )
+            .await
+            .expect("worker chat");
+        ledger(json!({ "op": "startAttempt", "id": task, "chatId": worker }))
+            .await
+            .expect("start");
+    }
+    ledger(json!({ "op": "finishAttempt", "id": "t-1", "status": "done" }))
+        .await
+        .expect("finish t-1");
+    ledger(json!({ "op": "finishAttempt", "id": "t-2", "status": "review" }))
+        .await
+        .expect("t-2 to review");
+    ledger(json!({ "op": "update", "id": "t-3", "status": "cancelled" }))
+        .await
+        .expect("cancel t-3");
+
+    let archived = |id: &str| w.core.workspace.chat(id).unwrap().unwrap().archived;
+    assert!(archived("w-done"));
+    assert!(archived("w-cancelled"));
+    assert!(!archived("w-review"));
+    assert!(!archived(&chat_id), "the coordinator stays open");
+    w.core.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn refreshing_replaces_the_coordinator_and_keeps_its_home() {
     let w = world().await;

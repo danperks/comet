@@ -418,6 +418,7 @@ struct DocHostInner {
     coordinator_redirect: Mutex<Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>>,
     user_delivery: Mutex<Vec<agent_hooks::UserDeliveryHook>>,
     archive: OnceLock<archive_stop::ArchiveHook>,
+    task_chats: Mutex<Option<worktree_targets::TaskChatsHook>>,
     /// Shared client for sidecar blob PUT/GET (30s timeout, uploads.rs
     /// discipline — diff_sync's untimed client hung on dead links).
     http: reqwest::Client,
@@ -1473,6 +1474,7 @@ impl DocHost {
                 coordinator_redirect: Mutex::new(None),
                 user_delivery: Mutex::new(Vec::new()),
                 archive: OnceLock::new(),
+                task_chats: Mutex::new(None),
                 http: reqwest::Client::builder()
                     .pool_max_idle_per_host(2)
                     .pool_idle_timeout(std::time::Duration::from_secs(10))
