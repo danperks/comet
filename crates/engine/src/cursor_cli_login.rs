@@ -12,6 +12,8 @@ pub mod methods {
     pub const GET_CURSOR_CLI_LOGIN: &str = "GetCursorCliLogin";
     /// `{}` → [`super::CliLoginStarted`]; poll `GetCursorCliLogin` after.
     pub const START_CURSOR_CLI_LOGIN: &str = "StartCursorCliLogin";
+    /// `{}` → `{}`: the started login given up.
+    pub const CANCEL_CURSOR_CLI_LOGIN: &str = "CancelCursorCliLogin";
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -23,7 +25,9 @@ pub struct CliLoginStarted {
 pub fn handles(method: &str) -> bool {
     matches!(
         method,
-        methods::GET_CURSOR_CLI_LOGIN | methods::START_CURSOR_CLI_LOGIN
+        methods::GET_CURSOR_CLI_LOGIN
+            | methods::START_CURSOR_CLI_LOGIN
+            | methods::CANCEL_CURSOR_CLI_LOGIN
     )
 }
 
@@ -42,6 +46,22 @@ pub async fn handle_rpc(method: &str) -> Result<RpcReply, RpcError> {
                 .map_err(RpcError::Failed)?;
             RpcReply::value(&CliLoginStarted { url })
         }
+        methods::CANCEL_CURSOR_CLI_LOGIN => {
+            zeron_harness::cursor_cli_login::cancel_login();
+            RpcReply::value(&serde_json::json!({}))
+        }
         _ => Err(RpcError::UnknownMethod(method.to_owned())),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cancelling_the_cli_login_is_forwarded_and_answered() {
+        assert!(handles(methods::CANCEL_CURSOR_CLI_LOGIN));
+        assert!(forwardable(methods::CANCEL_CURSOR_CLI_LOGIN));
+        assert!(!handles("CancelAgentLogin"));
     }
 }

@@ -68,29 +68,43 @@ pub async fn status() -> CliLoginStatus {
         .stdout(Stdio::piped())
         .stderr(Stdio::null())
         .output();
-    let parsed = tokio::time::timeout(Duration::from_secs(15), output)
+    let (signed_in, email) = tokio::time::timeout(Duration::from_secs(15), output)
         .await
         .ok()
         .and_then(Result::ok)
-        .and_then(|out| serde_json::from_slice::<serde_json::Value>(&out.stdout).ok());
-    let signed_in = parsed
-        .as_ref()
-        .and_then(|v| v.get("isAuthenticated"))
-        .and_then(serde_json::Value::as_bool)
-        .unwrap_or(false);
-    if signed_in {
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
+        .map_or((false, None), |out| parse_status(&out.stdout));
+    // A login under way is left running: it is reaped once it exits
+    // (`login_pending`), and dropping it here would kill it (`kill_on_drop`).
+    let pending = login_pending();
     CliLoginStatus {
         installed: true,
         signed_in,
-        email: parsed
-            .as_ref()
-            .and_then(|v| v.pointer("/userInfo/email"))
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_owned),
-        pending: !signed_in && login_pending(),
+        email,
+        pending,
     }
+}
+
+/// `status --format json`'s answer: signed in, and as whom. A stale token
+/// still says `isAuthenticated` but has no `userInfo` ("Logged in (unable to
+/// fetch user details)"), and runs are refused: that is signed out.
+fn parse_status(stdout: &[u8]) -> (bool, Option<String>) {
+    use serde_json::Value;
+    let Ok(v) = serde_json::from_slice::<Value>(stdout) else {
+        return (false, None);
+    };
+    let is_authenticated = v.get("isAuthenticated").and_then(Value::as_bool) == Some(true);
+    let has_user_info = v.get("userInfo").is_some_and(Value::is_object);
+    let email = v
+        .pointer("/userInfo/email")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    (is_authenticated && has_user_info, email)
+}
+
+/// Give up the login under way, if any (killing `cursor-agent login`).
+pub fn cancel_login() {
+    *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
 /// The sign-in link in one line of `login`'s output.
@@ -164,5 +178,22 @@ mod tests {
         );
         assert_eq!(link_in("Waiting for browser authentication..."), None);
         assert_eq!(link_in("see https://example.com/x"), None);
+    }
+
+    #[test]
+    fn signed_in_needs_the_account_not_just_a_token() {
+        let signed_in = br#"{"isAuthenticated": true, "userInfo": {"email": "dan@example.com"}}"#;
+        assert_eq!(
+            parse_status(signed_in),
+            (true, Some("dan@example.com".into()))
+        );
+        let stale =
+            br#"{"isAuthenticated": true, "message": "Logged in (unable to fetch user details)"}"#;
+        assert_eq!(parse_status(stale), (false, None));
+        assert_eq!(
+            parse_status(br#"{"isAuthenticated": false}"#),
+            (false, None)
+        );
+        assert_eq!(parse_status(b"not json"), (false, None));
     }
 }

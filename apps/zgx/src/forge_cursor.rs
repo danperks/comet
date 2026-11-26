@@ -102,7 +102,7 @@ fn cli_answer(reply: &Json) -> Value {
 
 /// A page of Cursor's own, the only kind a CLI's sign-in opens (the engine
 /// that answers may be another device's).
-fn cursor_page(url: &str) -> bool {
+pub(crate) fn cursor_page(url: &str) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };

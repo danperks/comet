@@ -5616,6 +5616,17 @@ pub(crate) fn forge_agent_of(doc: &str) -> Option<(String, String, String, Optio
     Some((harness.clone(), name.unwrap_or(harness), row["deviceId"].as_str()?.to_owned(), chats.here.borrow().clone()))
 }
 
+/// Forge (src/forge_sign_in.rs): the Cursor session a chat resumes, which
+/// says the source it runs on. A subagent's doc is its root chat's.
+pub(crate) fn forge_cursor_session_of(doc: &str) -> Option<String> {
+    let chats = CHATS.with(Rc::clone);
+    let row = chats.chat(doc.split_once("--sub--").map_or(doc, |(chat, _)| chat))?;
+    if !matches!(row["harnessSessionHarness"].as_str(), None | Some("cursor")) {
+        return None;
+    }
+    row["harnessSessionId"].as_str().filter(|s| !s.is_empty()).map(str::to_owned)
+}
+
 /// An entry's words: its text parts, each a paragraph.
 fn entry_text(entry: &Json) -> String {
     let mut out = String::new();
