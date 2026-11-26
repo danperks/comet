@@ -283,11 +283,12 @@ fn cancel_login(login: Login, target: Option<String>) {
 /// Whether a Cursor chat runs on the `cursor-agent` CLI, whose login is its
 /// own: the session it resumes says (the SDK's are `agent-<uuid>`, as
 /// crates/harness cursor_source.rs tells them apart), else the source its
-/// device starts new chats on.
+/// device starts new chats on: the CLI unless it says the SDK, as a device
+/// that hasn't answered defaults.
 fn cursor_uses_cli(session_id: Option<&str>, configured_source: Option<&str>) -> bool {
     match session_id.filter(|s| !s.is_empty()) {
         Some(id) => !id.starts_with("agent-"),
-        None => configured_source == Some("cli"),
+        None => configured_source != Some("sdk"),
     }
 }
 
@@ -638,7 +639,7 @@ mod tests {
         assert!(cursor_uses_cli(None, Some("cli")));
         assert!(cursor_uses_cli(Some(""), Some("cli")));
         assert!(!cursor_uses_cli(None, Some("sdk")));
-        assert!(!cursor_uses_cli(None, None));
+        assert!(cursor_uses_cli(None, None));
     }
 
     /// The page has the login's secret in its address: the scripts are told

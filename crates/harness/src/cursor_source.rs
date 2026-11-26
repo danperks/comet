@@ -29,8 +29,8 @@ use crate::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub enum CursorSource {
-    #[default]
     Sdk,
+    #[default]
     Cli,
 }
 
@@ -62,13 +62,13 @@ impl CursorSource {
     }
 }
 
-static SOURCE: AtomicU8 = AtomicU8::new(0);
+static SOURCE: AtomicU8 = AtomicU8::new(CursorSource::Cli as u8);
 
 /// The source new Cursor chats start on.
 pub fn source() -> CursorSource {
     effective(match SOURCE.load(Ordering::Relaxed) {
-        1 => CursorSource::Cli,
-        _ => CursorSource::Sdk,
+        x if x == CursorSource::Sdk as u8 => CursorSource::Sdk,
+        _ => CursorSource::Cli,
     })
 }
 
@@ -453,6 +453,19 @@ impl Harness for CursorSourceHarness {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cursor_chats_default_to_the_cli() {
+        assert_eq!(CursorSource::default(), CursorSource::Cli);
+        assert_eq!(
+            serde_json::from_str::<CursorSource>("\"cli\"").unwrap(),
+            CursorSource::Cli
+        );
+        assert_eq!(
+            serde_json::from_str::<CursorSource>("\"sdk\"").unwrap(),
+            CursorSource::Sdk
+        );
+    }
 
     #[test]
     fn sessions_resume_on_the_source_that_made_them() {

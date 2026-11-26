@@ -28,7 +28,7 @@ local M = {}
 cursor.POLL_MS = 20
 
 local calls = ui.state("forge_cursor_stub_calls", {} :: { string })
-local source = ui.state("forge_cursor_stub.source", { source = "sdk", overridden = false } :: any)
+local source = ui.state("forge_cursor_stub.source", { source = "cli", overridden = false } :: any)
 local cli = ui.state("forge_cursor_stub.cli", { installed = true, signed_in = false, pending = false } :: any)
 local fail = ui.state("forge_cursor_stub.fail", "")
 
@@ -64,7 +64,7 @@ local answers: { [string]: (arg: any) -> any } = {
 	end,
 	["forge.cursor_source_set"] = function(arg: any)
 		return change(function()
-			local now = table.clone(source:peek() or { source = "sdk", overridden = false })
+			local now = table.clone(source:peek() or { source = "cli", overridden = false })
 			-- (Held by its environment, the saved choice changes nothing.)
 			if not now.overridden then
 				now.source = arg.source
