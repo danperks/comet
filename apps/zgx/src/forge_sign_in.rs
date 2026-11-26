@@ -72,13 +72,22 @@ enum Step {
     Failed(&'static str),
 }
 
+/// The engine's login a sign-in started: the SDK's (`StartAgentLogin`, by
+/// its id) or, for a chat on the `cursor-agent` CLI, the CLI's own (one a
+/// device, `StartCursorCliLogin`).
+#[derive(Clone, Debug, PartialEq)]
+enum Login {
+    Agent(String),
+    CursorCli,
+}
+
 #[derive(Default)]
 struct Flow {
     step: Step,
     /// Counts the chat's sign-ins: an older one's news is dropped.
     attempt: u64,
     /// The engine's login, once it has started, and the device it's on.
-    login: Option<String>,
+    login: Option<Login>,
     target: Option<String>,
     /// Its page, kept to open again. Never published.
     page: Option<String>,
@@ -209,7 +218,7 @@ impl Flows {
 
     /// Gives `chat`'s sign-in up: the engine's login to cancel, if one had
     /// started. (Its attempt is kept, so what the old one says is dropped.)
-    fn cancel(&mut self, chat: &str) -> Option<(String, Option<String>)> {
+    fn cancel(&mut self, chat: &str) -> Option<(Login, Option<String>)> {
         let flow = self.0.get_mut(chat)?;
         let waiting = flow.step == Step::Waiting;
         let login = flow.login.take().filter(|_| waiting).map(|login| (login, flow.target.clone()));
@@ -260,11 +269,26 @@ fn set(chat: &str, attempt: u64, step: Step) -> bool {
 }
 
 /// The engine's login given up, on the device it runs on.
-fn cancel_login(login: String, target: Option<String>) {
+fn cancel_login(login: Login, target: Option<String>) {
     engine::get().spawn(async move {
+        let (method, params) = match login {
+            Login::Agent(id) => ("CancelAgentLogin", json!({ "loginId": id })),
+            Login::CursorCli => ("CancelCursorCliLogin", json!({})),
+        };
         // (Gone already, or out of reach: nothing to say.)
-        let _ = engine::get().call("CancelAgentLogin", addressed_to(target.as_deref(), json!({ "loginId": login }))).await;
+        let _ = engine::get().call(method, addressed_to(target.as_deref(), params)).await;
     });
+}
+
+/// Whether a Cursor chat runs on the `cursor-agent` CLI, whose login is its
+/// own: the session it resumes says (the SDK's are `agent-<uuid>`, as
+/// crates/harness cursor_source.rs tells them apart), else the source its
+/// device starts new chats on.
+fn cursor_uses_cli(session_id: Option<&str>, configured_source: Option<&str>) -> bool {
+    match session_id.filter(|s| !s.is_empty()) {
+        Some(id) => !id.starts_with("agent-"),
+        None => configured_source == Some("cli"),
+    }
 }
 
 /// Why a call failed, as the card's word (`rest`, unless it's the device
@@ -304,11 +328,24 @@ async fn start(chat: String) -> Result<&'static str, &'static str> {
         set(&chat, attempt, Step::Failed(word));
         Err(word)
     };
+    if harness == "cursor" && target.as_deref() != Some(zeron_proto::CLOUD_ACCOUNTS_DEVICE) {
+        let session_id = crate::chat::forge_cursor_session_of(&chat);
+        let use_cli = if session_id.is_some() {
+            cursor_uses_cli(session_id.as_deref(), None)
+        } else {
+            let reply = engine::get().call("GetCursorSource", addressed_to(target.as_deref(), json!({}))).await.ok();
+            cursor_uses_cli(None, reply.as_ref().and_then(|reply| reply["source"].as_str()))
+        };
+        if use_cli {
+            return start_cli(&chat, attempt, target, &harness).await;
+        }
+    }
     let started = match engine::get().call("StartAgentLogin", start_params(&harness, target.as_deref())).await {
         Ok(started) => started,
         Err(error) => return fail(why(&error, "start")),
     };
-    let login = started["loginId"].as_str().unwrap_or_default().to_owned();
+    let id = started["loginId"].as_str().unwrap_or_default().to_owned();
+    let login = Login::Agent(id.clone());
     let kept = FLOWS.with(|flows| match flows.borrow_mut().current(&chat, attempt) {
         Some(flow) => {
             flow.login = Some(login.clone());
@@ -340,7 +377,7 @@ async fn start(chat: String) -> Result<&'static str, &'static str> {
             cancel_login(login, target);
             return fail("timeout");
         }
-        let poll = match engine::get().call("PollAgentLogin", addressed_to(target.as_deref(), json!({ "loginId": login }))).await {
+        let poll = match engine::get().call("PollAgentLogin", addressed_to(target.as_deref(), json!({ "loginId": id }))).await {
             Ok(poll) => poll,
             Err(error) => return fail(why(&error, "lost")),
         };
@@ -372,6 +409,62 @@ async fn start(chat: String) -> Result<&'static str, &'static str> {
                 }
             }
         }
+    }
+}
+
+/// A Cursor chat on the `cursor-agent` CLI: the CLI's own login, on the
+/// chat's device, its page (cursor.com's alone) opened here.
+async fn start_cli(chat: &str, attempt: u64, target: Option<String>, harness: &str) -> Result<&'static str, &'static str> {
+    let fail = |word: &'static str| {
+        set(chat, attempt, Step::Failed(word));
+        Err(word)
+    };
+    let started = match engine::get().call("StartCursorCliLogin", addressed_to(target.as_deref(), json!({}))).await {
+        Ok(started) => started,
+        Err(error) => return fail(why(&error, "start")),
+    };
+    let Some(url) = started["url"].as_str().filter(|url| crate::forge_cursor::cursor_page(url)) else {
+        cancel_login(Login::CursorCli, target);
+        return fail("start");
+    };
+    let kept = FLOWS.with(|flows| match flows.borrow_mut().current(chat, attempt) {
+        Some(flow) => {
+            flow.login = Some(Login::CursorCli);
+            true
+        }
+        None => false,
+    });
+    if !kept {
+        cancel_login(Login::CursorCli, target);
+        return Ok("cancelled");
+    }
+    open(chat, attempt, Some(url));
+    let until = Instant::now() + WAIT;
+    loop {
+        zgx::timer::sleep(POLL).await;
+        if FLOWS.with(|flows| flows.borrow_mut().current(chat, attempt).is_none()) {
+            return Ok("cancelled");
+        }
+        if Instant::now() >= until {
+            cancel_login(Login::CursorCli, target);
+            return fail("timeout");
+        }
+        let poll = match engine::get().call("GetCursorCliLogin", addressed_to(target.as_deref(), json!({}))).await {
+            Ok(poll) => poll,
+            Err(error) => return fail(why(&error, "lost")),
+        };
+        if poll["pending"].as_bool() == Some(true) {
+            continue;
+        }
+        if poll["signedIn"].as_bool() != Some(true) {
+            return fail("failed");
+        }
+        if !set(chat, attempt, Step::Done) {
+            return Ok("cancelled");
+        }
+        crate::agents::reload();
+        crate::chat::accounts_changed(target.as_deref().unwrap_or_default(), harness);
+        return Ok("done");
     }
 }
 
@@ -509,16 +602,43 @@ mod tests {
         assert!(flows.current("c1", attempt).is_none());
         // Once it has: that login, on its device.
         let attempt = flows.begin("c1", Some("srv".into()));
-        flows.current("c1", attempt).unwrap().login = Some("l1".into());
-        assert_eq!(flows.cancel("c1"), Some(("l1".into(), Some("srv".into()))));
+        flows.current("c1", attempt).unwrap().login = Some(Login::Agent("l1".into()));
+        assert_eq!(flows.cancel("c1"), Some((Login::Agent("l1".into()), Some("srv".into()))));
         assert!(row(&flows, "c1").is_none());
         assert!(!flows.set("c1", attempt, Step::Done));
         // One that's over has none to cancel.
         let attempt = flows.begin("c1", None);
-        flows.current("c1", attempt).unwrap().login = Some("l2".into());
+        flows.current("c1", attempt).unwrap().login = Some(Login::Agent("l2".into()));
         assert!(flows.set("c1", attempt, Step::Done));
         assert_eq!(flows.cancel("c1"), None);
         assert_eq!(flows.cancel("never"), None);
+    }
+
+    /// A Cursor chat's CLI login is the CLI's to give up, on its device;
+    /// once over, there's none.
+    #[test]
+    fn cancelling_a_cursor_cli_sign_in_gives_the_cli_s_login_up() {
+        let mut flows = Flows::default();
+        let attempt = flows.begin("c1", Some("srv".into()));
+        flows.current("c1", attempt).unwrap().login = Some(Login::CursorCli);
+        assert_eq!(flows.cancel("c1"), Some((Login::CursorCli, Some("srv".into()))));
+        assert!(!flows.set("c1", attempt, Step::Done));
+        let attempt = flows.begin("c1", None);
+        flows.current("c1", attempt).unwrap().login = Some(Login::CursorCli);
+        assert!(flows.set("c1", attempt, Step::Failed("failed")));
+        assert_eq!(flows.cancel("c1"), None);
+    }
+
+    /// crates/harness cursor_source.rs's `of_session`: a resumed session
+    /// says its source; a fresh chat's is the device's choice.
+    #[test]
+    fn a_cursor_chat_signs_in_where_it_runs() {
+        assert!(!cursor_uses_cli(Some("agent-18990d21-31ee-4e10-8280-69b0371e1e48"), Some("cli")));
+        assert!(cursor_uses_cli(Some("6112710f-3399-42c0-a355-3170f93805db"), Some("sdk")));
+        assert!(cursor_uses_cli(None, Some("cli")));
+        assert!(cursor_uses_cli(Some(""), Some("cli")));
+        assert!(!cursor_uses_cli(None, Some("sdk")));
+        assert!(!cursor_uses_cli(None, None));
     }
 
     /// The page has the login's secret in its address: the scripts are told
@@ -528,7 +648,7 @@ mod tests {
         let mut flows = Flows::default();
         let attempt = flows.begin("c1", None);
         let flow = flows.current("c1", attempt).unwrap();
-        flow.login = Some("login-id-secret".into());
+        flow.login = Some(Login::Agent("login-id-secret".into()));
         flow.page = Some("https://auth.example.com/authorize?state=secret-state".into());
         flow.code = Some("ABCD-1234".into());
         let shown = row(&flows, "c1");
