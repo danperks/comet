@@ -108,20 +108,19 @@ mod tests {
         registry.load_prefs(dir.path());
         assert_eq!(
             reply(&registry, methods::GET_CURSOR_SOURCE, serde_json::json!({})),
-            CursorSource::Sdk
-        );
-        let set = serde_json::json!({ "source": "cli" });
-        assert_eq!(
-            reply(&registry, methods::SET_CURSOR_SOURCE, set),
             CursorSource::Cli
         );
+        for (word, source) in [("sdk", CursorSource::Sdk), ("cli", CursorSource::Cli)] {
+            let set = serde_json::json!({ "source": word });
+            assert_eq!(reply(&registry, methods::SET_CURSOR_SOURCE, set), source);
 
-        let reloaded = HarnessRegistry::new();
-        reloaded.load_prefs(dir.path());
-        assert_eq!(
-            reply(&reloaded, methods::GET_CURSOR_SOURCE, serde_json::json!({})),
-            CursorSource::Cli
-        );
+            let reloaded = HarnessRegistry::new();
+            reloaded.load_prefs(dir.path());
+            assert_eq!(
+                reply(&reloaded, methods::GET_CURSOR_SOURCE, serde_json::json!({})),
+                source
+            );
+        }
     }
 
     /// The pickers offer what the catalog lists, before any Cursor chat has

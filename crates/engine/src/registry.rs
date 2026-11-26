@@ -285,6 +285,9 @@ pub struct HarnessRegistry {
     cloud_choices: std::sync::OnceLock<Box<CloudChoices>>,
     command_catalogs: Arc<CatalogCache<Vec<zeron_proto::SlashCommand>>>,
     skill_catalogs: Arc<CatalogCache<Option<Vec<zeron_proto::invocation::Skill>>>>,
+    /// The source Cursor runs on whatever the device chose, where only one
+    /// is provisioned (Cloud: the SDK's credentials, no `cursor-agent` login).
+    held_cursor_source: Option<cursor_source::CursorSource>,
 }
 
 /// An agent's choices on Cloud, as the account's registry holds them.
@@ -410,6 +413,7 @@ impl HarnessRegistry {
             cloud_choices: std::sync::OnceLock::new(),
             command_catalogs: Default::default(),
             skill_catalogs: Default::default(),
+            held_cursor_source: None,
         }
     }
 
@@ -1055,7 +1059,10 @@ impl HarnessRegistry {
                         if *id == HarnessId::Cursor {
                             cursor_source::describe_source(
                                 &mut descriptor,
-                                &zeron_harness::cursor_source::CursorSourceHarness::new(),
+                                &self.held_cursor_source.map_or_else(
+                                    zeron_harness::cursor_source::CursorSourceHarness::new,
+                                    zeron_harness::cursor_source::CursorSourceHarness::on,
+                                ),
                             );
                         }
                         descriptor
@@ -1088,13 +1095,40 @@ pub fn default_registry() -> HarnessRegistry {
 /// `claude-code` slot resolved through `zeron_harness` on first use (subprocess
 /// discovery only happens when a run/model call actually needs it). On a
 /// `cloud` platform only [`CLOUD_HARNESS_IDS`] (plus the test-only mock)
-/// are registered.
+/// are registered, and Cursor runs on the SDK: the credential broker
+/// provisions its key, never a `cursor-agent` login.
 pub fn registry_for_platform(platform: &str) -> HarnessRegistry {
-    let registry = full_registry();
+    let mut registry = full_registry();
     if platform == zeron_proto::CLOUD_PLATFORM {
         registry.retain(|id| id == HarnessId::Mock || CLOUD_HARNESS_IDS.contains(&id));
+        hold_cursor_source(&mut registry, cursor_source::CursorSource::Sdk);
     }
     registry
+}
+
+/// Cursor's slot on `source` whatever the device chose. Its static
+/// descriptor is `source`'s, as `descriptors` describes it.
+fn hold_cursor_source(registry: &mut HarnessRegistry, source: cursor_source::CursorSource) {
+    use zeron_harness::cursor_source::CursorSourceHarness;
+    registry.held_cursor_source = Some(source);
+    let held = CursorSourceHarness::on(source);
+    registry.register_lazy(
+        HarnessDescriptor {
+            icon: None,
+            id: HarnessId::Cursor,
+            name: "Cursor".into(),
+            supports_steering: true,
+            steering_mode: held.steering_mode(),
+            reasoning_levels: Vec::new(),
+            installed: true,
+            can_install: false,
+            enabled: None,
+            access_modes: held.access_modes().to_vec(),
+            supports_plan: held.supports_plan(),
+        },
+        Box::new(move || CursorSourceHarness::on(source).installed()),
+        Box::new(move || Ok(Arc::new(CursorSourceHarness::on(source)) as Arc<dyn Harness>)),
+    );
 }
 
 fn full_registry() -> HarnessRegistry {
@@ -1210,7 +1244,7 @@ fn full_registry() -> HarnessRegistry {
     );
     // Cursor via the pinned @cursor/sdk shim or the `cursor-agent` CLI, as
     // the device chose (`cursor_source`), same lazy pattern: the static
-    // descriptor mirrors CursorHarness, the SDK's. Its steering, access
+    // descriptor mirrors the CLI's, the default source. Its steering, access
     // modes and plan mode are the chosen source's, which `descriptors`
     // reads as it lists (`cursor_source::describe_source`). No effort ladder.
     registry.register_lazy(
@@ -1219,13 +1253,13 @@ fn full_registry() -> HarnessRegistry {
             id: HarnessId::Cursor,
             name: "Cursor".into(),
             supports_steering: true,
-            steering_mode: SteeringMode::StepBoundary,
+            steering_mode: SteeringMode::TurnBoundary,
             reasoning_levels: Vec::new(),
             installed: true,
             can_install: false,
             enabled: None,
-            access_modes: vec![AccessMode::FullAccess],
-            supports_plan: false,
+            access_modes: vec![AccessMode::AutoAcceptEdits, AccessMode::FullAccess],
+            supports_plan: true,
         },
         Box::new(|| zeron_harness::cursor_source::CursorSourceHarness::new().installed()),
         Box::new(|| {
@@ -2335,6 +2369,39 @@ mod gate_tests {
         let laptop = registry_for_platform("macos");
         assert!(laptop.is_registered(HarnessId::Cursor));
         assert!(laptop.is_registered(HarnessId::Opencode));
+    }
+
+    /// Cloud provisions only the SDK's Cursor credentials, so its Cursor
+    /// runs there whatever the device chose; a laptop starts on the CLI.
+    #[test]
+    fn cloud_platform_holds_cursor_on_the_sdk() {
+        let shape = |d: &HarnessDescriptor| {
+            (d.steering_mode, d.access_modes.clone(), d.supports_plan)
+        };
+        let sdk = (SteeringMode::StepBoundary, vec![AccessMode::FullAccess], false);
+        let cli = (
+            SteeringMode::TurnBoundary,
+            vec![AccessMode::AutoAcceptEdits, AccessMode::FullAccess],
+            true,
+        );
+
+        let cloud = registry_for_platform(zeron_proto::CLOUD_PLATFORM);
+        let listed = cloud
+            .descriptors()
+            .into_iter()
+            .find(|d| d.id == HarnessId::Cursor)
+            .unwrap();
+        assert_eq!(shape(&listed), sdk);
+        let harness = cloud.resolve(HarnessId::Cursor).unwrap();
+        assert_eq!(shape(&describe(harness.as_ref())), sdk);
+
+        // The laptop's slot, before the device's choice is read.
+        let laptop = registry_for_platform("macos");
+        let slots = laptop.slots();
+        let Some(Slot::Lazy { descriptor, .. }) = slots.get(&HarnessId::Cursor) else {
+            panic!("Cursor is a lazy slot");
+        };
+        assert_eq!(shape(descriptor), cli);
     }
 
     #[test]

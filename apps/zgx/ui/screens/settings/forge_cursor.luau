@@ -57,8 +57,8 @@ end
 -- (In the locale shown: read where they're drawn.)
 local function SOURCES(): { any }
 	return {
-		{ value = "sdk", label = t("source.sdk") },
 		{ value = "cli", label = t("source.cli") },
+		{ value = "sdk", label = t("source.sdk") },
 	}
 end
 
@@ -94,7 +94,7 @@ function M.section(props: Props): Node
 	local function source(): cursor.Source?
 		return cursor.source(props.device())
 	end
-	local chosen = ui.state("settings_forge_cursor_source", "sdk")
+	local chosen = ui.state("settings_forge_cursor_source", "cli")
 	ui.effect(function()
 		local s = source()
 		if s and s.source ~= chosen:peek() then
