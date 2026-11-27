@@ -3081,7 +3081,13 @@ async fn windowed_doc_messages_stream(
                     rx.changed().await.ok()?;
                 }
                 let current = rx.borrow_and_update().clone();
-                let (slice, info) = window.apply(&current.entries);
+                let (slice, mut info) = window.apply(&current.entries);
+                info.rejected_command = doc.read_commands().ok().and_then(|commands| {
+                    zeron_doc::rejected_prompt(&commands, |id| {
+                        current.entries.iter().any(|e| e.id == id)
+                    })
+                    .map(Into::into)
+                });
                 let frame = match prev.as_ref() {
                     None => TranscriptFrame::reset(slice),
                     Some(prev) => diff_transcript(prev, slice),

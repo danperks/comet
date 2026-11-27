@@ -114,6 +114,48 @@ pub fn can_composer_cancel(entry: &SessionCommandEntry, device_id: &str) -> bool
     entry.status == SessionCommandStatus::Pending && entry.issued_by == device_id
 }
 
+/// The newest prompt (a `Run` or `Steer` carrying a message id) when the host
+/// refused it before its message reached the transcript (`landed` says which
+/// message ids did): a chat whose turn never started, and why.
+pub fn rejected_prompt(
+    commands: &[SessionCommandEntry],
+    landed: impl Fn(&str) -> bool,
+) -> Option<&SessionCommandEntry> {
+    let latest = commands.iter().rev().find_map(|cmd| match &cmd.payload {
+        SessionCommandPayload::Run { message_id, .. } => Some((cmd, message_id.as_str())),
+        SessionCommandPayload::Steer {
+            message_id: Some(message_id),
+            ..
+        } => Some((cmd, message_id.as_str())),
+        _ => None,
+    });
+    latest
+        .filter(|(cmd, message_id)| {
+            cmd.status == SessionCommandStatus::Rejected && !landed(message_id)
+        })
+        .map(|(cmd, _)| cmd)
+}
+
+/// A [`rejected_prompt`] as readers of a transcript window see it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RejectedCommand {
+    pub id: String,
+    pub kind: SessionCommandKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
+impl From<&SessionCommandEntry> for RejectedCommand {
+    fn from(cmd: &SessionCommandEntry) -> Self {
+        Self {
+            id: cmd.id.clone(),
+            kind: cmd.kind(),
+            error: cmd.resolution.clone(),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CommandDisposition {
     /// Already in the processed ledger — do nothing (idempotence).

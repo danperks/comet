@@ -129,6 +129,11 @@ pub struct TranscriptWindowInfo {
     /// The newest unanswered question anywhere in the transcript.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pending_input: Option<PendingInput>,
+    /// The newest prompt the host refused before it reached the transcript
+    /// ([`crate::rejected_prompt`]). Filled by the host, which has the
+    /// command ledger; [`TranscriptWindow::apply`] leaves it empty.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejected_command: Option<crate::RejectedCommand>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +180,7 @@ impl TranscriptWindow {
                 total,
                 start,
                 pending_input: pending_input(entries),
+                rejected_command: None,
             },
         )
     }

@@ -1457,26 +1457,35 @@ impl Repos {
             .unwrap_or_default()
             .into_iter()
             .collect();
-        let mut name = None;
-        for attempt in 0..50u64 {
-            let seed = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.subsec_nanos() as u64)
-                .unwrap_or(attempt)
-                .wrapping_add(attempt.wrapping_mul(0x9E37_79B9));
-            let candidate = format!(
+        let free = |candidate: &str| {
+            !base.join(candidate).exists() && !existing.contains(&format!("zeron/{candidate}"))
+        };
+        let pair = |seed: u64| {
+            format!(
                 "{}-{}",
                 ADJECTIVES[(seed % ADJECTIVES.len() as u64) as usize],
                 NOUNS[((seed / 31) % NOUNS.len() as u64) as usize]
-            );
-            if !base.join(&candidate).exists() && !existing.contains(&format!("zeron/{candidate}"))
-            {
-                name = Some(candidate);
-                break;
+            )
+        };
+        let clock_seed = |attempt: u64| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.subsec_nanos() as u64)
+                .unwrap_or(attempt)
+                .wrapping_add(attempt.wrapping_mul(0x9E37_79B9))
+        };
+        // Two-word names while any are free; a crowded repo (every pair
+        // taken, e.g. by unpruned `zeron/*` branches) gets `<pair>-<n>`.
+        let name = match (0..50u64).map(|a| pair(clock_seed(a))).find(|c| free(c)) {
+            Some(name) => name,
+            None => {
+                let base_pair = pair(clock_seed(50));
+                (2u64..)
+                    .map(|n| format!("{base_pair}-{n}"))
+                    .find(|c| free(c))
+                    .expect("an unbounded suffix search finds a free name")
             }
-        }
-        let name =
-            name.ok_or_else(|| EngineError::Other("Could not allocate a worktree name".into()))?;
+        };
         let path = base.join(&name);
         #[cfg(windows)]
         validate_windows_worktree_path(&path.to_string_lossy())?;
@@ -2828,6 +2837,78 @@ mod tests {
             Repos::with_worktrees_root(&tmp.path().join("data2"), "test", code.join("wt"));
         let worktree = sibling.create_worktree(&repo, "main").await.unwrap();
         assert!(Path::new(&worktree.path).starts_with(code.join("wt").join("comet")));
+    }
+
+    #[tokio::test]
+    async fn create_worktree_numbers_names_once_every_two_word_name_is_taken() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        let repos = Repos::with_worktrees_root(
+            &tmp.path().join("data"),
+            "test",
+            tmp.path().join("worktrees"),
+        );
+        repos
+            .git(&["init", "-b", "main"], Some(&repo))
+            .await
+            .unwrap();
+        repos
+            .git(
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "--allow-empty",
+                    "-m",
+                    "init",
+                ],
+                Some(&repo),
+            )
+            .await
+            .unwrap();
+        let head = repos
+            .git(&["rev-parse", "HEAD"], Some(&repo))
+            .await
+            .unwrap();
+        let mut updates = String::new();
+        for adjective in ADJECTIVES {
+            for noun in NOUNS {
+                updates.push_str(&format!(
+                    "create refs/heads/zeron/{adjective}-{noun} {head}\n"
+                ));
+            }
+        }
+        let mut child = std::process::Command::new("git")
+            .args(["update-ref", "--stdin"])
+            .current_dir(&repo)
+            .stdin(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        use std::io::Write as _;
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(updates.as_bytes())
+            .unwrap();
+        assert!(child.wait().unwrap().success());
+
+        let first = repos.create_worktree(&repo, "main").await.unwrap();
+        let second = repos.create_worktree(&repo, "main").await.unwrap();
+        assert_ne!(first.branch, second.branch);
+        for worktree in [&first, &second] {
+            let (pair, n) = worktree.name.rsplit_once('-').unwrap();
+            assert!(n.parse::<u64>().unwrap() >= 2, "{}", worktree.name);
+            let (adjective, noun) = pair.split_once('-').unwrap();
+            assert!(
+                ADJECTIVES.contains(&adjective) && NOUNS.contains(&noun),
+                "{pair}"
+            );
+            assert_eq!(worktree.branch, format!("zeron/{}", worktree.name));
+        }
     }
 
     #[tokio::test]

@@ -1228,6 +1228,9 @@ impl Tools {
                     json!(view.info.pending_input)
                 };
                 summary["lastMessage"] = rendered.last().map(|m| json!(m)).unwrap_or(Value::Null);
+                if let Some(rejected) = &view.info.rejected_command {
+                    summary["lastRejectedCommand"] = json!(rejected);
+                }
             }
             Err(error) => summary["transcriptError"] = json!(format!("{error:#}")),
         }
@@ -1623,7 +1626,7 @@ impl Tools {
         );
         let total = view.info.total;
         let start = view.info.start;
-        Ok(json!({
+        let mut result = json!({
             "chatId": chat.id,
             "title": chat.title,
             "total": total,
@@ -1632,7 +1635,11 @@ impl Tools {
             "newerSkipped": total - start - view.entries.len(),
             "pendingInput": view.info.pending_input,
             "messages": rendered,
-        }))
+        });
+        if let Some(rejected) = &view.info.rejected_command {
+            result["lastRejectedCommand"] = json!(rejected);
+        }
+        Ok(result)
     }
 
     async fn send_message(&self, args: SendArgs) -> anyhow::Result<Value> {
@@ -2311,6 +2318,9 @@ mod tests {
         reads: Mutex<Vec<(String, Value)>>,
         /// `DeviceStats` reply; absent = an engine without the method.
         stats: Option<Value>,
+        /// The host refused the chats' first prompt: an empty transcript
+        /// whose window names the rejected command.
+        rejected_run: bool,
     }
 
     fn stream(item: Value) -> RpcReply {
@@ -2418,6 +2428,13 @@ mod tests {
                 methods::LIST_MODELS => RpcReply::Value(json!([
                     { "id": "opus", "label": "Opus" }, { "id": "sonnet", "label": "Sonnet" }
                 ])),
+                methods::WATCH_DOC_MESSAGES if self.rejected_run => stream(json!({
+                    "reset": [],
+                    "window": { "total": 0, "start": 0, "rejectedCommand": {
+                        "id": "cmd-1", "kind": "run",
+                        "error": "git: fatal: invalid reference: nonexistent-base",
+                    }},
+                })),
                 methods::WATCH_DOC_MESSAGES => stream(json!({ "reset": [
                     { "id": "u1", "role": "user", "createdAt": 1, "deviceId": "dev-local",
                       "parts": [{ "kind": "text", "id": "t", "text": "hi" }] },
@@ -2724,6 +2741,29 @@ mod tests {
         assert_eq!(read["returned"], 1);
         assert_eq!(read["olderRemaining"], 1);
         assert_eq!(read["messages"][0]["id"], "a1");
+        assert!(read.get("lastRejectedCommand").is_none(), "{read}");
+    }
+
+    #[tokio::test]
+    async fn get_and_read_chat_show_a_prompt_the_host_rejected() {
+        let world = Arc::new(World {
+            rejected_run: true,
+            ..World::default()
+        });
+        let tools = tools(world, Origin::default());
+        for tool in ["get_chat", "read_chat"] {
+            let out = tools.call(tool, json!({ "chat": "alpha" })).await.unwrap();
+            let rejected = &out["lastRejectedCommand"];
+            assert_eq!(rejected["id"], "cmd-1", "{tool}: {out}");
+            assert_eq!(rejected["kind"], "run", "{tool}: {out}");
+            assert!(
+                rejected["error"]
+                    .as_str()
+                    .unwrap()
+                    .contains("nonexistent-base"),
+                "{tool}: {out}"
+            );
+        }
     }
 
     /// Each run's own limit: the engine serves a Cursor run (60 s client

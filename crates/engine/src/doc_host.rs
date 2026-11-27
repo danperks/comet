@@ -6754,11 +6754,27 @@ impl DocHost {
                         tracing::debug!(target: "first_word", chat = %handle.chat_id, "drain picked the run");
                         self.await_earlier_controls(handle, &entry.id).await;
                     }
-                    let (status, resolution) = match self.execute(&sessions, handle, &entry).await {
-                        Ok(outcome) => outcome,
-                        Err(err) => (SessionCommandStatus::Rejected, Some(err.to_string())),
-                    };
-                    self.resolve_command(handle, &entry.id, status, resolution.as_deref());
+                    match self.execute(&sessions, handle, &entry).await {
+                        Ok((status, resolution)) => {
+                            self.resolve_command(handle, &entry.id, status, resolution.as_deref());
+                        }
+                        Err(err) => {
+                            tracing::warn!(chat = %handle.chat_id, command = %entry.id, error = %err, "command rejected");
+                            let error = err.to_string();
+                            // Resolved before the status flips, so whoever the
+                            // status wakes already reads why. The prompt stays
+                            // out of the transcript: a retry re-issues it.
+                            self.resolve_command(
+                                handle,
+                                &entry.id,
+                                SessionCommandStatus::Rejected,
+                                Some(&error),
+                            );
+                            if matches!(entry.payload, SessionCommandPayload::Run { .. }) {
+                                sessions.note_rejected_run(&handle.chat_id);
+                            }
+                        }
+                    }
                 }
             }
             lock(&self.inner.executing).remove(&entry.id);

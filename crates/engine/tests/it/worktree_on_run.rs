@@ -14,12 +14,15 @@ use async_trait::async_trait;
 use futures::StreamExt;
 use futures::stream::BoxStream;
 
-use zeron_doc::{MessageRole, MessageStatus, SessionCommandPayload, SessionMessageEntry};
+use zeron_doc::{
+    MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionCommandStatus,
+    SessionMessageEntry,
+};
 use zeron_engine::{EngineCore, HarnessRegistry};
 use zeron_harness::{Harness, HarnessError, RunControls};
 use zeron_proto::{
     AgentEvent, DoneStatus, HarnessId, Model, ProjectActionDraft, ProjectActionIcon,
-    ReasoningLevel, RunRequest, SandboxLevel, SteeringMode, WorktreeSpec,
+    ReasoningLevel, RunRequest, SandboxLevel, SessionStatus, SteeringMode, WorktreeSpec,
 };
 
 const CHAT: &str = "chat-worktree-run";
@@ -153,6 +156,147 @@ async fn run_with_worktree_spec_materializes_on_host_and_reuses() {
     check_worktree_setup_and_reuse(false, true).await;
     #[cfg(unix)]
     check_worktree_setup_and_reuse(true, true).await;
+}
+
+/// A worktree the host cannot make refuses the run before it starts: the
+/// command says why, the chat shows as errored rather than idle with no
+/// messages, and a chat awaiting its reply gets that error at once.
+#[tokio::test(flavor = "multi_thread")]
+async fn run_whose_worktree_cannot_be_made_errors_and_answers_the_waiting_chat() {
+    const LEAD: &str = "chat-worktree-lead";
+    let tmp = tempfile::tempdir().unwrap();
+    let tmp_path = tmp.path().canonicalize().unwrap();
+    let repo_dir = tmp_path.join("repo");
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    git(&repo_dir, &["init", "-b", "main"]);
+    git(
+        &repo_dir,
+        &[
+            "-c",
+            "user.name=Test",
+            "-c",
+            "user.email=t@example.com",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "init",
+        ],
+    );
+    let repo_path = repo_dir.to_string_lossy().to_string();
+
+    let cwds: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let registry = HarnessRegistry::new();
+    registry.register(Arc::new(RecordingHarness { cwds: cwds.clone() }));
+    let core = EngineCore::assemble(
+        &tmp_path.join("data"),
+        Arc::new(registry),
+        HarnessId::Mock,
+        None,
+    )
+    .expect("engine core assembles");
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            zeron_rpc::methods::SET_WORKTREE_SETTINGS,
+            serde_json::json!({
+                "useCustomDirectory": true,
+                "customDirectory": tmp_path.join("worktrees"),
+            }),
+        )
+        .await
+        .expect("choose worktree directory");
+    for (chat, title) in [(LEAD, "Lead"), (CHAT, "Worker")] {
+        client
+            .call(
+                zeron_rpc::methods::MUTATE,
+                serde_json::json!({ "op": "createChat", "chatId": chat, "deviceId": core.device_id }),
+            )
+            .await
+            .expect("createChat");
+        core.workspace
+            .rename_chat(chat, title)
+            .expect("rename chat");
+    }
+    client
+        .call(
+            zeron_rpc::methods::EXPECT_REPLY,
+            serde_json::json!({ "chatId": LEAD, "from": { "chatId": CHAT, "title": "Worker" } }),
+        )
+        .await
+        .expect("ExpectReply");
+
+    let mut payload = run_payload("msg-wt-bad", &repo_path, None);
+    if let SessionCommandPayload::Run { request, .. } = &mut payload {
+        request.worktree.as_mut().unwrap().base = "refs/heads/nonexistent-base".into();
+    }
+    let command_id = core
+        .doc_host
+        .queue_command(CHAT, payload)
+        .expect("queue run");
+
+    let worker = core.doc_host.open(CHAT).expect("open worker");
+    let rejected = || {
+        worker
+            .doc()
+            .read_commands()
+            .unwrap()
+            .into_iter()
+            .find(|c| c.id == command_id && c.status == SessionCommandStatus::Rejected)
+    };
+    wait_for(|| rejected().is_some(), "the run to be rejected").await;
+    let error = rejected()
+        .unwrap()
+        .resolution
+        .expect("the rejection says why");
+    assert!(error.contains("nonexistent-base"), "{error}");
+    assert_eq!(
+        core.sessions.session_status(CHAT).map(|s| s.status),
+        Some(SessionStatus::Errored)
+    );
+    assert!(
+        worker.doc().read_entries().unwrap().is_empty(),
+        "the prompt stays out of the transcript so a retry can re-issue it"
+    );
+    let worker_ran = |cwd: &String| {
+        cwd == &repo_path || cwd.starts_with(&*tmp_path.join("worktrees").to_string_lossy())
+    };
+    assert!(
+        !cwds.lock().unwrap().iter().any(worker_ran),
+        "the worker never ran"
+    );
+
+    let lead_prompts = || -> Vec<String> {
+        core.doc_host
+            .open(LEAD)
+            .ok()
+            .and_then(|h| h.doc().read_entries().ok())
+            .unwrap_or_default()
+            .iter()
+            .filter(|e| e.role == MessageRole::User)
+            .flat_map(|e| e.parts.clone())
+            .filter_map(|part| match part {
+                MessagePart::Text { text, .. } => Some(text),
+                _ => None,
+            })
+            .collect()
+    };
+    wait_for(
+        || {
+            lead_prompts()
+                .iter()
+                .any(|t| t.contains("nonexistent-base"))
+        },
+        "the waiting chat to get the worker's error",
+    )
+    .await;
+    let delivered = lead_prompts()
+        .into_iter()
+        .find(|t| t.contains("nonexistent-base"))
+        .unwrap();
+    let routed = zeron_proto::chat_wait::parse_routed(&delivered).expect("a routed reply");
+    assert_eq!(routed.chat_id, CHAT);
+    assert!(routed.body.contains(&error), "{delivered}");
+    core.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
