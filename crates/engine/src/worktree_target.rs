@@ -49,6 +49,13 @@ const CACHE_DIRS: &[&str] = &["target", "node_modules", ".next", ".turbo", ".ven
 const CACHE_DEPTH: usize = 2;
 /// A removed worktree in flight, beside it under `<root>/<repo>/`.
 const PRUNE_TRASH_PREFIX: &str = ".prune-trash-";
+
+/// Remote branches whose history also counts as merged when pruning.
+const REMOTE_DEFAULT_REFS: &[&str] = &[
+    "refs/remotes/origin/HEAD",
+    "refs/remotes/origin/main",
+    "refs/remotes/origin/master",
+];
 /// Git flags for every call here: housekeeping must not set off a repack.
 const NO_AUTO_GC: [&str; 4] = crate::repos::NO_AUTO_GC;
 
@@ -574,8 +581,9 @@ pub(crate) fn prune_in_background(root: &Path, worktrees: Vec<PathBuf>, leftover
 /// deleted outright. A linked one loses its caches, then is removed with
 /// `git worktree remove` (no `--force`) only when `git status` shows nothing
 /// uncommitted or untracked; `Ok(false)` when it was kept for that. Its
-/// `zeron/*` branch is deleted too when the main checkout's `HEAD` already
-/// contains it; a branch with commits of its own stays.
+/// `zeron/*` branch is deleted too when the main checkout's `HEAD` or the
+/// remote's default branch ([`REMOTE_DEFAULT_REFS`]) already contains it; a
+/// branch with commits of its own stays.
 pub(crate) fn prune_worktree(root: &Path, worktree: &Path) -> Result<bool, String> {
     if is_symlink(worktree) {
         return Err(format!("{} is a symlink", worktree.display()));
@@ -620,18 +628,33 @@ pub(crate) fn prune_worktree(root: &Path, worktree: &Path) -> Result<bool, Strin
     git_ok(None, &[&common_arg, "worktree", "prune"])?;
 
     if let Some(branch) = branch.filter(|b| b.starts_with("zeron/")) {
-        let merged = branch_sha == main_head
-            || git(
+        // A local `main` far behind its remote never contains branches
+        // merged upstream, so the remote's default branch counts too.
+        let remote_defaults = REMOTE_DEFAULT_REFS.iter().filter_map(|reference| {
+            git(
                 None,
-                &[
-                    &common_arg,
-                    "merge-base",
-                    "--is-ancestor",
-                    &branch_sha,
-                    &main_head,
-                ],
+                &[&common_arg, "rev-parse", "--verify", "--quiet", reference],
             )
-            .is_ok_and(|out| out.status.success());
+            .ok()
+            .filter(|out| out.status.success())
+            .map(|out| stdout(&out))
+        });
+        let merged = std::iter::once(main_head)
+            .chain(remote_defaults)
+            .any(|tip| {
+                branch_sha == tip
+                    || git(
+                        None,
+                        &[
+                            &common_arg,
+                            "merge-base",
+                            "--is-ancestor",
+                            &branch_sha,
+                            &tip,
+                        ],
+                    )
+                    .is_ok_and(|out| out.status.success())
+            });
         if merged {
             let reference = format!("refs/heads/{branch}");
             if let Err(err) = git_ok(
@@ -1196,5 +1219,63 @@ mod tests {
 
         // The primary checkout is never pruned.
         assert!(prune_worktree(&root, &main).is_err());
+    }
+
+    #[test]
+    fn worktree_prune_counts_branches_merged_into_origin_main_when_head_is_behind() {
+        let tmp = tempfile::tempdir().unwrap();
+        let main = tmp.path().join("Zeron");
+        std::fs::create_dir_all(&main).unwrap();
+        git_in(&main, &["init", "-q", "-b", "main"]);
+        std::fs::write(main.join("README"), "hi\n").unwrap();
+        git_in(&main, &["add", "."]);
+        git_in(&main, &["commit", "-qm", "init"]);
+        git_in(&main, &["commit", "-q", "--allow-empty", "-m", "upstream"]);
+        git_in(&main, &["update-ref", "refs/remotes/origin/main", "HEAD"]);
+        git_in(&main, &["reset", "-q", "--hard", "HEAD~1"]);
+        let root = tmp.path().join("worktrees");
+        std::fs::create_dir_all(root.join("Zeron")).unwrap();
+        let add = |name: &str| {
+            let wt = root.join("Zeron").join(name);
+            git_in(
+                &main,
+                &[
+                    "worktree",
+                    "add",
+                    "-q",
+                    "-b",
+                    &format!("zeron/{name}"),
+                    &wt.to_string_lossy(),
+                    "refs/remotes/origin/main",
+                ],
+            );
+            wt
+        };
+        let branch_exists = |branch: &str| {
+            Command::new("git")
+                .args([
+                    "rev-parse",
+                    "--verify",
+                    "--quiet",
+                    &format!("refs/heads/{branch}"),
+                ])
+                .current_dir(&main)
+                .status()
+                .unwrap()
+                .success()
+        };
+
+        // At origin/main, which local HEAD lacks: the branch goes.
+        let upstream = add("upstream");
+        assert_eq!(prune_worktree(&root, &upstream), Ok(true));
+        assert!(!upstream.exists());
+        assert!(!branch_exists("zeron/upstream"));
+
+        // A commit ahead of origin/main: the branch stays.
+        let ahead = add("ahead");
+        git_in(&ahead, &["commit", "-q", "--allow-empty", "-m", "work"]);
+        assert_eq!(prune_worktree(&root, &ahead), Ok(true));
+        assert!(!ahead.exists());
+        assert!(branch_exists("zeron/ahead"));
     }
 }

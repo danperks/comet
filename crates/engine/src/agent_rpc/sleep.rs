@@ -37,8 +37,8 @@ use std::time::Duration;
 use serde::Deserialize;
 use tokio::sync::{Notify, watch};
 use zeron_doc::{
-    MessagePart, MessageRole, MessageStatus, SessionCommandPayload, SessionMessageEntry,
-    join_continuation_entries,
+    MessagePart, MessageRole, MessageStatus, SessionCommandEntry, SessionCommandPayload,
+    SessionMessageEntry, join_continuation_entries,
 };
 use zeron_proto::{Session, SessionStatus};
 use zeron_proto::chat_wait::{
@@ -195,13 +195,21 @@ impl SleepScheduler {
         }));
         let host = doc_host.clone();
         sleeps.set_reader(Arc::new(move |chat_id: &str| {
-            let entries = host
-                .open(chat_id)
-                .ok()
-                .and_then(|handle| handle.doc().read_entries().ok());
-            match entries {
-                Some(entries) => last_turn_reply(&join_continuation_entries(entries)),
-                None => ReplyRead::NotYet,
+            let Some(handle) = host.open(chat_id).ok() else {
+                return ReplyRead::NotYet;
+            };
+            let Ok(entries) = handle.doc().read_entries() else {
+                return ReplyRead::NotYet;
+            };
+            let joined = join_continuation_entries(entries);
+            match last_turn_reply(&joined) {
+                ReplyRead::NotYet => handle
+                    .doc()
+                    .read_commands()
+                    .ok()
+                    .and_then(|commands| rejected_reply(&commands, &joined))
+                    .unwrap_or(ReplyRead::NotYet),
+                ready => ready,
             }
         }));
         // Weak: the doc host must not keep the scheduler (and through its
@@ -774,7 +782,31 @@ pub(crate) fn last_turn_reply(entries: &[SessionMessageEntry]) -> ReplyRead {
     if reply.is_empty() {
         reply = text(&last.parts);
     }
+    // A turn that failed says so only in its error parts.
+    if reply.is_empty() {
+        reply = last
+            .parts
+            .iter()
+            .filter_map(|part| match part {
+                MessagePart::Error { message, .. } => Some(message.trim()),
+                _ => None,
+            })
+            .filter(|message| !message.is_empty())
+            .collect::<Vec<_>>()
+            .join("\n\n");
+    }
     ReplyRead::Ready((!reply.is_empty()).then_some(reply))
+}
+
+/// The reply of a turn that never started: the host refused the newest
+/// prompt before its message reached the transcript, so the refusal is all
+/// the sender will get.
+pub(crate) fn rejected_reply(
+    commands: &[SessionCommandEntry],
+    entries: &[SessionMessageEntry],
+) -> Option<ReplyRead> {
+    zeron_doc::rejected_prompt(commands, |id| entries.iter().any(|e| e.id == id))
+        .map(|cmd| ReplyRead::Ready(cmd.resolution.clone()))
 }
 
 fn load_store<T: serde::de::DeserializeOwned>(
@@ -1811,6 +1843,86 @@ mod tests {
             last_turn_reply(&[user]),
             ReplyRead::NotYet,
             "not synced yet"
+        );
+    }
+
+    #[test]
+    fn a_failed_turn_replies_with_its_error() {
+        let user = entry(
+            "user",
+            "complete",
+            serde_json::json!([{ "kind": "text", "id": "u", "text": "do it" }]),
+        );
+        let failed = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([{ "kind": "error", "id": "e", "message": "provider exited" }]),
+        );
+        assert_eq!(
+            last_turn_reply(&[user, failed]),
+            ReplyRead::Ready(Some("provider exited".into()))
+        );
+    }
+
+    fn command(id: &str, payload: serde_json::Value, status: &str) -> SessionCommandEntry {
+        serde_json::from_value(serde_json::json!({
+            "id": id,
+            "payload": payload,
+            "issuedBy": "dev",
+            "issuedAt": 1,
+            "status": status,
+            "resolution": format!("{id}: no such ref"),
+        }))
+        .expect("command")
+    }
+
+    #[test]
+    fn a_prompt_rejected_before_it_landed_replies_with_the_rejection() {
+        let prompt = |id: &str, message_id: &str, status: &str| {
+            command(
+                id,
+                serde_json::json!({ "kind": "steer", "prompt": "go", "messageId": message_id }),
+                status,
+            )
+        };
+        let rejected = prompt("cmd-1", "m1", "rejected");
+        assert_eq!(
+            rejected_reply(std::slice::from_ref(&rejected), &[]),
+            Some(ReplyRead::Ready(Some("cmd-1: no such ref".into())))
+        );
+        // Its message landed after all: the transcript answers, not this.
+        let landed = entry(
+            "user",
+            "complete",
+            serde_json::json!([{ "kind": "text", "id": "u", "text": "go" }]),
+        );
+        let landed = SessionMessageEntry {
+            id: "m1".into(),
+            ..landed
+        };
+        assert_eq!(
+            rejected_reply(std::slice::from_ref(&rejected), &[landed]),
+            None
+        );
+        // A newer prompt that was taken supersedes the old refusal.
+        assert_eq!(
+            rejected_reply(&[rejected.clone(), prompt("cmd-2", "m2", "applied")], &[]),
+            None
+        );
+        // Controls and wakes don't count as the newest prompt.
+        let interrupt = command(
+            "cmd-3",
+            serde_json::json!({ "kind": "interrupt" }),
+            "rejected",
+        );
+        let wake = command(
+            "cmd-4",
+            serde_json::json!({ "kind": "steer", "prompt": "wake", "messageId": null }),
+            "applied",
+        );
+        assert_eq!(
+            rejected_reply(&[rejected, interrupt, wake], &[]),
+            Some(ReplyRead::Ready(Some("cmd-1: no such ref".into())))
         );
     }
 }

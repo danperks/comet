@@ -3066,6 +3066,12 @@ impl SessionsEngine {
         self.inner.set_status(chat_id, status, fresh_start);
     }
 
+    /// A `Run` refused before it reached a provider (e.g. its worktree could
+    /// not be made): the chat shows as errored instead of idle.
+    pub(crate) fn note_rejected_run(&self, chat_id: &str) {
+        self.set_status(chat_id, SessionStatus::Errored, false);
+    }
+
     /// The 15 s liveness heartbeat's effect, now, without its throttle:
     /// bumps the row's freshness and nothing else.
     #[cfg(test)]
