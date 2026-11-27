@@ -196,6 +196,15 @@ pub enum Credentials {
     },
     /// `AUTH_MODE=dev` edge: the bearer is `userId@orgId`.
     Dev { user_id: String, org_id: String },
+    /// Self-hosted edge with device keys: this phone's own Ed25519 key
+    /// (`pair_selfhost_device`). Keep `private_key_pkcs8_b64` in the Keychain.
+    DeviceKey {
+        user_id: String,
+        org_id: String,
+        device_id: String,
+        private_key_pkcs8_b64: String,
+        edge_pin: String,
+    },
     /// Fully offline dataset with a simulated host.
     Demo { options: DemoOptions },
 }
@@ -213,6 +222,19 @@ impl From<Credentials> for zc::Credentials {
                 tokens: tokens.into(),
             },
             Credentials::Dev { user_id, org_id } => zc::Credentials::Dev { user_id, org_id },
+            Credentials::DeviceKey {
+                user_id,
+                org_id,
+                device_id,
+                private_key_pkcs8_b64,
+                edge_pin,
+            } => zc::Credentials::DeviceKey {
+                user_id,
+                org_id,
+                device_id,
+                private_key_pkcs8_b64,
+                edge_pin,
+            },
             Credentials::Demo { options } => zc::Credentials::Demo(options.into()),
         }
     }

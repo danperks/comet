@@ -680,6 +680,39 @@ pub async fn auth_refresh(
     )
 }
 
+/// Pair this phone with a self-hosted edge from a `zeron://pair?v=2` link:
+/// checks the edge's pin, makes and registers a new device key, and proves it
+/// with one token exchange. Persist the returned `DeviceKey` credentials.
+#[uniffi::export]
+pub async fn pair_selfhost_device(
+    edge_url: String,
+    code: String,
+    expected_pin: String,
+    device_name: String,
+    platform: String,
+) -> CoreResult<Credentials> {
+    match zc::auth::pair_device_key(&edge_url, &code, &expected_pin, &device_name, &platform)
+        .await?
+    {
+        zc::Credentials::DeviceKey {
+            user_id,
+            org_id,
+            device_id,
+            private_key_pkcs8_b64,
+            edge_pin,
+        } => Ok(Credentials::DeviceKey {
+            user_id,
+            org_id,
+            device_id,
+            private_key_pkcs8_b64,
+            edge_pin,
+        }),
+        _ => Err(CoreError::Internal {
+            message: "pairing returned other credentials".into(),
+        }),
+    }
+}
+
 /// A JWT's `exp` claim (epoch seconds).
 #[uniffi::export]
 pub fn jwt_expiry(jwt: String) -> Option<i64> {
