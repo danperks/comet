@@ -16,6 +16,9 @@
 //!   except the identity comes from the edge: [`Auth::detect`] reads `userId`/`orgId`
 //!   off `/health` and uses `user@org` as the dev bearer, so every device pointed at
 //!   that edge lands in the same workspace without coordinating env vars.
+//!   A self-hosted edge with device keys (`auth: "device-keys"`, or `"none"` with
+//!   an `edgePin`) is the same again, except the bearer is a `zd1.*` token for
+//!   this data dir's own key ([`device_key`]).
 //! - **WorkOS**: authorization-code flow. Headed devices use a loopback callback server
 //!   on an ephemeral port; headless devices use the paste-code flow (the redirect is the
 //!   edge's hosted `/auth/cli/callback` page, which shows `state.code` to paste back via
@@ -40,7 +43,10 @@ use crate::EngineError;
 use crate::http_error::describe_http_error;
 use zeron_rpc::TokenError;
 
+pub mod device_key;
 pub mod pairing;
+
+use device_key::{DeviceKeys, DeviceKeysUse, Enrollment};
 
 const SIGN_IN_TTL: Duration = Duration::from_secs(15 * 60);
 /// Refresh when the cached token has less than this much life left.
@@ -263,6 +269,9 @@ struct OpenEdgeIdentity {
     edge_url: String,
     user_id: String,
     org_id: String,
+    /// Whether this data dir's device key was in use with that edge.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    device_keys: Option<DeviceKeysUse>,
 }
 
 impl OpenEdgeIdentity {
@@ -392,6 +401,9 @@ struct AuthInner {
     step_up_states: Mutex<std::collections::HashSet<String>>,
     /// [`Auth::on_fresh_ticket`].
     fresh_ticket: Mutex<Option<FreshTicketHook>>,
+    /// `Some` = a self-hosted edge with device keys: bearers are this data
+    /// dir's `zd1.*` tokens ([`device_key`]).
+    device_keys: Option<Arc<DeviceKeys>>,
 }
 
 /// The longest a step-up ticket is kept.
@@ -467,6 +479,10 @@ pub struct Auth {
 impl Auth {
     /// Build from config: dev mode unless a WorkOS client id is configured.
     pub fn new(config: AuthConfig) -> Self {
+        Self::new_with(config, None)
+    }
+
+    fn new_with(config: AuthConfig, device_keys: Option<Arc<DeviceKeys>>) -> Self {
         let workos = config
             .workos_client_id
             .clone()
@@ -492,7 +508,15 @@ impl Auth {
             (Some(_), None) => AuthState::SignedOut,
         };
         let loaded_workos_session = workos.is_some() && stored.is_some();
-        Self::assemble(config, workos, loaded_workos_session, stored, initial, None)
+        Self::assemble(
+            config,
+            workos,
+            loaded_workos_session,
+            stored,
+            initial,
+            None,
+            device_keys,
+        )
     }
 
     /// Runner mode: a Cloud device authenticating with its enrolled key. The
@@ -507,7 +531,7 @@ impl Auth {
             },
             org_id: Some(identity.org_id().to_string()),
         };
-        Self::assemble(config, None, false, None, initial, Some(identity))
+        Self::assemble(config, None, false, None, initial, Some(identity), None)
     }
 
     fn assemble(
@@ -517,6 +541,7 @@ impl Auth {
         stored: Option<StoredSession>,
         initial: AuthState,
         runner: Option<Arc<crate::runner::RunnerIdentity>>,
+        device_keys: Option<Arc<DeviceKeys>>,
     ) -> Self {
         let (state_tx, _) = watch::channel(initial);
         let (token_tx, _) = watch::channel(0);
@@ -548,6 +573,7 @@ impl Auth {
                 step_up: Mutex::new(None),
                 step_up_states: Mutex::new(std::collections::HashSet::new()),
                 fresh_ticket: Mutex::new(None),
+                device_keys,
             }),
         }
     }
@@ -577,6 +603,11 @@ impl Auth {
     ///   The identity is remembered (`selfhost.json`), and a later boot that
     ///   cannot reach the same edge adopts it again: otherwise that boot would
     ///   run offline in a different profile until restarted.
+    /// - `auth: "device-keys"`, or `auth: "none"` with an `edgePin`: as `none`,
+    ///   with this data dir's device key ([`device_key`]), enrolled with
+    ///   `ZERON_BOOTSTRAP_TOKEN` or `ZERON_PAIR_CODE` when set. Under `none` a
+    ///   device that isn't registered warns and stays unauthenticated; under
+    ///   `device-keys` the refusal surfaces on every bearer.
     ///
     /// An unreachable edge with nothing remembered leaves the config untouched;
     /// this never blocks boot on the network for longer than the probe timeout.
@@ -588,7 +619,15 @@ impl Auth {
     /// is. With no identity remembered, a failed probe is retried after each
     /// `backoff` wait (an edge or a network still coming up) before the
     /// configured mode is kept.
-    pub async fn detect_with_retries(mut config: AuthConfig, backoff: &[Duration]) -> Self {
+    pub async fn detect_with_retries(config: AuthConfig, backoff: &[Duration]) -> Self {
+        Self::detect_with(config, backoff, &Enrollment::from_env()).await
+    }
+
+    async fn detect_with(
+        mut config: AuthConfig,
+        backoff: &[Duration],
+        enrollment: &Enrollment,
+    ) -> Self {
         #[derive(Deserialize)]
         struct Health {
             auth: Option<String>,
@@ -596,6 +635,8 @@ impl Auth {
             user_id: Option<String>,
             #[serde(default, rename = "orgId")]
             org_id: Option<String>,
+            #[serde(default, rename = "edgePin")]
+            edge_pin: Option<String>,
         }
         let edge = config.edge_url.trim_end_matches('/').to_owned();
         let url = format!("{edge}/health");
@@ -637,30 +678,65 @@ impl Auth {
                 }
             }
         };
+        let remember = |identity: OpenEdgeIdentity, config: &AuthConfig| {
+            if remembered.as_ref() != Some(&identity)
+                && let Err(error) = identity.save(&config.data_dir)
+            {
+                tracing::warn!(%error, "auth: could not remember the edge's identity");
+            }
+        };
+        let non_empty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
+        let mut device_keys = None;
         match health {
             None => {
-                if let Some(id) = remembered {
+                if let Some(id) = &remembered {
                     tracing::info!(user = %id.user_id, org = %id.org_id, "auth: edge unreachable; using the identity it gave before");
                     adopt(&mut config, &id.user_id, &id.org_id);
+                    if let Some(mode) = id.device_keys {
+                        device_keys = Self::open_device_keys(&config, mode);
+                    }
                 }
             }
             Some(health) => match health.auth.as_deref() {
                 Some("none") => {
-                    let non_empty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
                     let user = non_empty(health.user_id).unwrap_or_else(|| "local".into());
                     let org = non_empty(health.org_id).unwrap_or_else(|| "local".into());
                     tracing::info!(%user, %org, "auth: edge is open (AUTH_MODE=none) — skipping WorkOS");
                     adopt(&mut config, &user, &org);
+                    if non_empty(health.edge_pin).is_some() {
+                        device_keys =
+                            Self::start_device_keys(&config, DeviceKeysUse::Transition, enrollment)
+                                .await
+                                .0;
+                    }
                     let identity = OpenEdgeIdentity {
                         edge_url: edge,
                         user_id: user,
                         org_id: org,
+                        device_keys: device_keys.as_ref().map(|_| DeviceKeysUse::Transition),
                     };
-                    if remembered.as_ref() != Some(&identity)
-                        && let Err(error) = identity.save(&config.data_dir)
-                    {
-                        tracing::warn!(%error, "auth: could not remember the edge's identity");
-                    }
+                    remember(identity, &config);
+                }
+                Some("device-keys") => {
+                    let (keys, token) =
+                        Self::start_device_keys(&config, DeviceKeysUse::Required, enrollment).await;
+                    let fallback = remembered
+                        .as_ref()
+                        .map(|id| (id.user_id.clone(), id.org_id.clone()));
+                    let (user, org) = token
+                        .map(|t| (t.user_id, t.org_id))
+                        .or(fallback)
+                        .unwrap_or_else(|| ("local".into(), "local".into()));
+                    tracing::info!(%user, %org, "auth: edge requires device keys (AUTH_MODE=device-keys)");
+                    adopt(&mut config, &user, &org);
+                    device_keys = keys;
+                    let identity = OpenEdgeIdentity {
+                        edge_url: edge,
+                        user_id: user,
+                        org_id: org,
+                        device_keys: Some(DeviceKeysUse::Required),
+                    };
+                    remember(identity, &config);
                 }
                 mode => {
                     // The edge answered and is not open (any more).
@@ -674,7 +750,64 @@ impl Auth {
                 }
             },
         }
-        Self::new(config)
+        Self::new_with(config, device_keys)
+    }
+
+    /// This data dir's device key for the edge, without touching the network.
+    fn open_device_keys(config: &AuthConfig, mode: DeviceKeysUse) -> Option<Arc<DeviceKeys>> {
+        match DeviceKeys::new(&config.edge_url, &config.data_dir, mode) {
+            Ok(keys) => Some(Arc::new(keys)),
+            Err(error) => {
+                tracing::error!(%error, "auth: device key unusable");
+                None
+            }
+        }
+    }
+
+    /// Open the device key, enrol it when asked to, and get a first bearer.
+    /// Transition (`none`): a device the edge won't give a bearer stays on the
+    /// open edge (`None`). Required: the keys are kept and the refusal is what
+    /// every bearer request answers until it clears.
+    async fn start_device_keys(
+        config: &AuthConfig,
+        mode: DeviceKeysUse,
+        enrollment: &Enrollment,
+    ) -> (Option<Arc<DeviceKeys>>, Option<device_key::DeviceToken>) {
+        let Some(keys) = Self::open_device_keys(config, mode) else {
+            return (None, None);
+        };
+        if let Err(refusal) = keys.enroll(enrollment).await {
+            tracing::warn!(%refusal, device = %keys.device_id(), "auth: device key enrolment failed");
+        }
+        match (keys.token().await, mode) {
+            (Ok(token), _) => {
+                tracing::info!(device = %keys.device_id(), "auth: device key accepted");
+                (Some(keys), Some(token))
+            }
+            (Err(refusal), DeviceKeysUse::Transition) => {
+                tracing::warn!(
+                    %refusal,
+                    device = %keys.device_id(),
+                    "auth: this device has no device key on the edge yet; staying unauthenticated \
+                     (set ZERON_BOOTSTRAP_TOKEN or ZERON_PAIR_CODE to register it)"
+                );
+                (None, None)
+            }
+            (Err(refusal), DeviceKeysUse::Required) => {
+                tracing::error!(
+                    %refusal,
+                    device = %keys.device_id(),
+                    "auth: the edge requires device keys and refused this device \
+                     (set ZERON_BOOTSTRAP_TOKEN or ZERON_PAIR_CODE to register it)"
+                );
+                (Some(keys), None)
+            }
+        }
+    }
+
+    /// The device key in use with a self-hosted edge, if any.
+    pub fn device_keys(&self) -> Option<&Arc<DeviceKeys>> {
+        self.inner.device_keys.as_ref()
     }
 
     /// The edge this auth signs in against.
@@ -752,6 +885,16 @@ impl Auth {
     pub async fn access_token(&self) -> Result<String, TokenError> {
         if self.inner.runner.is_some() {
             return self.runner_access_token().await;
+        }
+        if let Some(keys) = &self.inner.device_keys {
+            match keys.bearer().await {
+                Ok(bearer) => return Ok(bearer),
+                Err(error) if keys.required() => return Err(error),
+                // The transition edge serves callers without a bearer.
+                Err(error) => {
+                    tracing::debug!(%error, "auth: no device bearer; the open edge needs none")
+                }
+            }
         }
         if self.inner.workos.is_none() {
             return Ok(self.inner.config.dev_user_id.clone());
@@ -2035,6 +2178,106 @@ fn write_private(path: &std::path::Path, bytes: &[u8]) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    mod device_keys {
+        use super::super::device_key::test_edge::{self, BOOT};
+        use super::*;
+
+        fn enrolled() -> Enrollment {
+            Enrollment {
+                bootstrap_token: Some(BOOT.into()),
+                pair_code: None,
+            }
+        }
+
+        #[tokio::test]
+        async fn a_transition_edge_falls_back_to_open_for_an_unregistered_device() {
+            let edge = test_edge::spawn("none").await;
+            let dir = tempfile::tempdir().unwrap();
+            let auth = Auth::detect_with(
+                AuthConfig::new(&edge.url, dir.path()),
+                &[],
+                &Enrollment::default(),
+            )
+            .await;
+            assert!(auth.open_edge());
+            assert!(auth.device_keys().is_none());
+            assert_eq!(auth.access_token().await.unwrap(), "dan@home");
+            // The key exists, ready for a later enrolment.
+            assert!(dir.path().join(device_key::KEY_FILE).exists());
+        }
+
+        #[tokio::test]
+        async fn a_transition_edge_uses_the_device_bearer_once_registered() {
+            let edge = test_edge::spawn("none").await;
+            let dir = tempfile::tempdir().unwrap();
+            let auth =
+                Auth::detect_with(AuthConfig::new(&edge.url, dir.path()), &[], &enrolled()).await;
+            assert_eq!(auth.access_token().await.unwrap(), "zd1.t1.sig");
+            assert_eq!(auth.dev_org_id().as_deref(), Some("home"));
+            // Revoked later: the open edge still serves it without a bearer.
+            lock(&edge.devices).clear();
+            lock(auth.device_keys().unwrap().cached_for_tests()).take();
+            assert_eq!(auth.access_token().await.unwrap(), "dan@home");
+        }
+
+        #[tokio::test]
+        async fn a_device_keys_edge_takes_identity_from_the_token() {
+            let edge = test_edge::spawn("device-keys").await;
+            let dir = tempfile::tempdir().unwrap();
+            let auth =
+                Auth::detect_with(AuthConfig::new(&edge.url, dir.path()), &[], &enrolled()).await;
+            assert!(auth.open_edge());
+            assert_eq!(auth.user_id().as_deref(), Some("dan"));
+            assert_eq!(auth.dev_org_id().as_deref(), Some("home"));
+            assert_eq!(auth.access_token().await.unwrap(), "zd1.t1.sig");
+            let saved = OpenEdgeIdentity::load(dir.path()).unwrap();
+            assert_eq!(saved.device_keys, Some(DeviceKeysUse::Required));
+        }
+
+        #[tokio::test]
+        async fn a_device_keys_edge_surfaces_the_refusal() {
+            let edge = test_edge::spawn("device-keys").await;
+            let dir = tempfile::tempdir().unwrap();
+            let auth = Auth::detect_with(
+                AuthConfig::new(&edge.url, dir.path()),
+                &[],
+                &Enrollment::default(),
+            )
+            .await;
+            assert!(auth.device_keys().is_some_and(|k| k.required()));
+            assert!(matches!(
+                auth.access_token().await,
+                Err(TokenError::SignedOut)
+            ));
+        }
+
+        #[tokio::test]
+        async fn an_unreachable_edge_keeps_the_remembered_device_key() {
+            let edge = test_edge::spawn("device-keys").await;
+            let dir = tempfile::tempdir().unwrap();
+            Auth::detect_with(AuthConfig::new(&edge.url, dir.path()), &[], &enrolled()).await;
+            // Same edge URL, nothing listening.
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let gone = format!("http://{}", listener.local_addr().unwrap());
+            drop(listener);
+            let mut id = OpenEdgeIdentity::load(dir.path()).unwrap();
+            id.edge_url = gone.clone();
+            id.save(dir.path()).unwrap();
+            let auth = Auth::detect_with(
+                AuthConfig::new(&gone, dir.path()),
+                &[],
+                &Enrollment::default(),
+            )
+            .await;
+            assert!(auth.open_edge());
+            assert!(auth.device_keys().is_some_and(|k| k.required()));
+            assert!(matches!(
+                auth.access_token().await,
+                Err(TokenError::TemporarilyUnavailable(_))
+            ));
+        }
+    }
 
     #[tokio::test]
     async fn concurrent_dns_failure_is_shared_with_http_and_room_consumers() {
