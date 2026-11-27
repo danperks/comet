@@ -250,7 +250,9 @@ final class AppModel {
         case let .workOs(userId, orgId, _): owner = "\(userId)/\(orgId)"
         // Every self-hosted edge answers with its own fixed identity, and
         // several share the default `local/local`: the edge is the account.
-        case let .dev(userId, orgId): owner = "\(edgeURL) \(userId)/\(orgId)"
+        // A device key on the same edge is the same account, so moving from
+        // `.dev` to `.deviceKey` keeps the store.
+        case let .dev(userId, orgId), let .deviceKey(userId, orgId, _, _, _): owner = "\(edgeURL) \(userId)/\(orgId)"
         case .demo: return
         }
         let marker = coreDir.appendingPathComponent(".owner")
@@ -360,6 +362,26 @@ final class AppModel {
     /// store (the outbox may hold unsent messages); the `.owner` marker still
     /// keeps a different account out of it.
     private var forgetOnSignOut = false
+
+    /// Swap the running core for one with `credentials` on the same account
+    /// (the self-hosted upgrade to a device key): the local store, outbox and
+    /// settings stay; only the client restarts. Puts the old credentials back
+    /// if the new core won't start.
+    @MainActor func restartCore(with credentials: Credentials) -> Bool {
+        let previous = Credentials.stored()
+        voice.stop()
+        terminals.signOut()
+        client?.shutdown()
+        client = nil
+        clock = nil
+        Credentials.store(credentials)
+        if start(credentials) { return true }
+        if let previous {
+            Credentials.store(previous)
+            start(previous)
+        }
+        return false
+    }
 
     @MainActor func signOutLocally() {
         voice.stop()
@@ -1114,6 +1136,9 @@ extension Credentials {
         case "dev":
             guard let u = dict["userId"], let o = dict["orgId"] else { return nil }
             return .dev(userId: u, orgId: o)
+        case "deviceKey":
+            guard let u = dict["userId"], let o = dict["orgId"], let d = dict["deviceId"], let k = dict["privateKey"] else { return nil }
+            return .deviceKey(userId: u, orgId: o, deviceId: d, privateKeyPkcs8B64: k, edgePin: dict["edgePin"] ?? "")
         default:
             return nil
         }
@@ -1126,6 +1151,8 @@ extension Credentials {
             dict = ["kind": "workos", "userId": userId, "orgId": orgId, "access": tokens.accessToken, "refresh": tokens.refreshToken]
         case let .dev(userId, orgId):
             dict = ["kind": "dev", "userId": userId, "orgId": orgId]
+        case let .deviceKey(userId, orgId, deviceId, privateKey, edgePin):
+            dict = ["kind": "deviceKey", "userId": userId, "orgId": orgId, "deviceId": deviceId, "privateKey": privateKey, "edgePin": edgePin]
         case .demo:
             return
         }
