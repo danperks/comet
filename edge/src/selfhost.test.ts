@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type { Env } from "./env";
-import { parseOrigin, publicOriginFromEnv, selfhostHealth, selfhostRefusal } from "./selfhost";
+import { parseOrigin, publicOriginFromEnv, selfhostHealth, selfhostHealthWithPin, selfhostRefusal } from "./selfhost";
 
 const env = (vars: Partial<Env>): Env => ({ WORKOS_CLIENT_ID: "", AUTH_MODE: "none", ...vars }) as Env;
 
@@ -41,6 +41,20 @@ describe("selfhost /health", () => {
     expect(publicOriginFromEnv(env({ PUBLIC_ORIGIN: "  " }))).toBeUndefined();
     expect(publicOriginFromEnv(env({ PUBLIC_ORIGIN: "mac.local:8787" }))).toBeUndefined();
     expect(selfhostHealth(env({ PUBLIC_ORIGIN: "nope" }))).not.toHaveProperty("publicOrigin");
+  });
+});
+
+describe("selfhost /health with device keys", () => {
+  it("adds edgePin to an open edge without changing its auth (transition)", async () => {
+    const health = await selfhostHealthWithPin(env({ DEVICE_AUTH_SECRET: "s" }));
+    expect(health).toMatchObject({ ok: true, auth: "none", userId: "local", orgId: "local" });
+    expect(health).toHaveProperty("edgePin", expect.stringMatching(/^[0-9a-f]{16}$/));
+    expect(await selfhostHealthWithPin(env({}))).toEqual(selfhostHealth(env({})));
+  });
+
+  it("device-keys advertises its pin and origin, not the identity", async () => {
+    const health = await selfhostHealthWithPin(env({ AUTH_MODE: "device-keys", DEVICE_AUTH_SECRET: "s", PUBLIC_ORIGIN: "https://zeron.example" }));
+    expect(health).toEqual({ ok: true, auth: "device-keys", publicOrigin: "https://zeron.example", edgePin: expect.any(String) });
   });
 });
 
@@ -102,6 +116,12 @@ describe("selfhostRefusal", () => {
     expect(selfhostRefusal(open, forwarded)).toMatch(/"evil.example"/);
     expect(selfhostRefusal(open, new Request("http://localhost:8787/x", { headers: { host: "a b" } }))).toBeDefined();
     expect(selfhostRefusal(open, new Request("http://localhost:8787/x"))).toBeUndefined();
+  });
+
+  it("still turns web pages away under device-keys", () => {
+    const keyed = env({ AUTH_MODE: "device-keys", PUBLIC_ORIGIN: "https://zeron.example" });
+    expect(selfhostRefusal(keyed, request("https://zeron.example/v1/devices/pair", { origin: "https://evil.example" }))).toMatch(/web pages/);
+    expect(selfhostRefusal(keyed, request("https://zeron.example/v1/devices/pair"))).toBeUndefined();
   });
 
   it("leaves the token-checked modes alone", () => {

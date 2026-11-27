@@ -6,6 +6,9 @@
  *
  * Routes:
  *   GET  /health
+ *   POST /v1/devices/{bootstrap,pair,token} — pre-bearer self-host device keys
+ *   POST /v1/devices/codes, GET /v1/devices, POST /v1/devices/revoke
+ *                                     — device bearer or X-Bootstrap-Token (device-keys.ts)
  *   POST /auth/exchange               — WorkOS code → tokens
  *   POST /auth/refresh                — WorkOS refresh → fresh tokens
  *   GET  /auth/orgs                   — caller's active org memberships
@@ -79,7 +82,8 @@ import { handleAuthRoute } from "./auth-routes";
 import { handlePublicCardRoute, handleUsernameRoute } from "./card-routes";
 import { publicCardGate } from "./card-gate";
 import type { Env } from "./env";
-import { selfhostHealth, selfhostRefusal } from "./selfhost";
+import { handleDeviceRoute } from "./device-keys";
+import { selfhostHealthWithPin, selfhostRefusal } from "./selfhost";
 import { SessionRoom } from "./session-room";
 import { previewRoute } from "./preview-route";
 import { modelListRoute } from "./model-list";
@@ -141,10 +145,11 @@ export default {
 
     if (url.pathname === "/health") {
       const mode = authMode(env);
-      if (mode === "none") {
-        // Self-host: advertise the fixed identity so engines adopt it without
-        // any out-of-band `user@org` configuration.
-        return json(selfhostHealth(env));
+      if (mode === "none" || mode === "device-keys") {
+        // Self-host: advertise the fixed identity (open edges only) so engines
+        // adopt it without any out-of-band `user@org` configuration, and the
+        // pin of the device-key secret when there is one.
+        return json(await selfhostHealthWithPin(env));
       }
       return json({ ok: true, auth: mode });
     }
@@ -168,6 +173,11 @@ export default {
     //    owner with no bearer, so a browser page must not get there ────────
     const selfhostRefused = selfhostRefusal(env, request);
     if (selfhostRefused) return json({ error: "forbidden", message: selfhostRefused }, 403);
+
+    // ── self-host device keys: enrolment and token exchange are pre-bearer;
+    //    the management routes check the caller themselves ──────────────────
+    const deviceRouted = await handleDeviceRoute(request, env, url, authenticate);
+    if (deviceRouted) return deviceRouted;
 
     // ── WorkOS auth routes (pre-bearer: exchange/refresh/callback have no
     //    access token yet; the org routes verify the bearer themselves) ─────

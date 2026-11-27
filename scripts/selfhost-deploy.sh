@@ -16,11 +16,18 @@
 #   --memory SIZE      memory limit          [DEPLOY_MEMORY]  4g
 #   --cpus N           CPU limit             [DEPLOY_CPUS]    1.0
 #   --auth-mode MODE   AUTH_MODE             [AUTH_MODE]      none
+#                      none, device-keys, dev or workos; a redeploy
+#                      without one keeps the deployment's
 #   --subnet CIDR      pin the project's     [DEPLOY_SUBNET]
 #                      network, for a host whose Docker address pools are used up
 #   --dry-run          print what would be written and run; touch nothing
 #   --stage DIR        write what /opt/NAME would hold to a local DIR and stop,
 #                      to build it as the host would; nothing is contacted
+#
+# Device keys (edge/src/device-keys.ts): DEVICE_AUTH_SECRET and BOOTSTRAP_TOKEN
+# from the environment, else the ones the deployment's .env already holds
+# (a redeploy never rotates them). --auth-mode device-keys generates any still
+# missing; under none, a secret that is set turns on the transition routes.
 #
 # Safe to rerun: it updates its own deployment in place and refuses to take
 # over a directory, container, volume or port that something else owns. It
@@ -36,8 +43,10 @@ TS_IP="${DEPLOY_TAILSCALE_IP:-}"
 ORIGIN="${PUBLIC_ORIGIN:-https://zeron.danperks.dev}"
 MEMORY="${DEPLOY_MEMORY:-4g}"
 CPUS="${DEPLOY_CPUS:-1.0}"
-AUTH="${AUTH_MODE:-none}"
+AUTH="${AUTH_MODE:-}"
 SUBNET="${DEPLOY_SUBNET:-}"
+DEVICE_SECRET="${DEVICE_AUTH_SECRET:-}"
+BOOT_TOKEN="${BOOTSTRAP_TOKEN:-}"
 DRY_RUN=0
 STAGE=""
 
@@ -67,6 +76,9 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+AUTH_GIVEN=1
+if [ -z "$AUTH" ]; then AUTH=none AUTH_GIVEN=0; fi
+
 # Compose project names: lowercase letters, digits, '-' and '_'.
 [[ "$NAME" =~ ^[a-z0-9][a-z0-9_-]*$ ]] || die "--name must match [a-z0-9][a-z0-9_-]*: $NAME"
 if ! [[ "$PORT" =~ ^[0-9]+$ ]] || ((PORT < 1 || PORT > 65535)); then die "--port must be 1-65535: $PORT"; fi
@@ -74,7 +86,10 @@ if ! [[ "$PORT" =~ ^[0-9]+$ ]] || ((PORT < 1 || PORT > 65535)); then die "--port
 [[ "$ORIGIN" =~ ^https?://[^/]+$ ]] || die "--origin must be scheme://host[:port] with no path: $ORIGIN"
 [[ "$MEMORY" =~ ^[0-9]+[bkmgBKMG]?$ ]] || die "--memory must look like 512m or 1g: $MEMORY"
 [[ "$CPUS" =~ ^[0-9]+(\.[0-9]+)?$ ]] || die "--cpus must be a number: $CPUS"
-case "$AUTH" in none | dev | workos) ;; *) die "--auth-mode must be none, dev or workos: $AUTH" ;; esac
+case "$AUTH" in none | device-keys | dev | workos) ;; *) die "--auth-mode must be none, device-keys, dev or workos: $AUTH" ;; esac
+SECRET_RE='^[A-Za-z0-9._~+/=-]*$'
+[[ "$DEVICE_SECRET" =~ $SECRET_RE ]] || die "DEVICE_AUTH_SECRET may hold only [A-Za-z0-9._~+/=-]"
+[[ "$BOOT_TOKEN" =~ $SECRET_RE ]] || die "BOOTSTRAP_TOKEN may hold only [A-Za-z0-9._~+/=-]"
 [ -z "$SUBNET" ] || [[ "$SUBNET" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}/[0-9]{1,2}$ ]] || die "--subnet must be an IPv4 CIDR: $SUBNET"
 
 HOSTNAME_PUBLIC="${ORIGIN#*://}"
@@ -110,12 +125,19 @@ if [ -n "$(git -C "$ROOT" status --porcelain -- "${SOURCES[@]}" "${CONTEXT_FILES
   REVISION="$REVISION+dirty"
 fi
 
-cat >"$WORK/.env" <<EOF
+# Rewritten once the deployment's own secrets are known (deploy, below).
+write_env() {
+  cat >"$WORK/.env" <<EOF
 # Written by scripts/selfhost-deploy.sh; rerun it instead of editing.
 EDGE_BIND=127.0.0.1:$PORT
 AUTH_MODE=$AUTH
 PUBLIC_ORIGIN=$ORIGIN
 EOF
+  if [ -n "$DEVICE_SECRET" ]; then echo "DEVICE_AUTH_SECRET=$DEVICE_SECRET" >>"$WORK/.env"; fi
+  if [ -n "$BOOT_TOKEN" ]; then echo "BOOTSTRAP_TOKEN=$BOOT_TOKEN" >>"$WORK/.env"; fi
+  chmod 600 "$WORK/.env"
+}
+write_env
 
 {
   cat <<EOF
@@ -298,6 +320,9 @@ print_notes() {
   if [ "$AUTH" = none ] && [[ "$ORIGIN" == https://* ]]; then
     warn "AUTH_MODE=none: anyone who can reach $ORIGIN is the workspace's user."
     warn "Keep the hostname private (Tailscale, IP allowlist) or authenticate in the proxy."
+    if [ -n "$DEVICE_SECRET" ]; then
+      warn "Device keys are enrolling (transition): redeploy with --auth-mode device-keys once every device is paired."
+    fi
   fi
 }
 
@@ -320,8 +345,11 @@ if [ "$DRY_RUN" = 1 ]; then
   for f in .env compose.override.yml "$MARKER"; do
     echo
     echo "── $REMOTE_DIR/$f ──"
-    cat "$WORK/$f"
+    sed -E 's/^(DEVICE_AUTH_SECRET|BOOTSTRAP_TOKEN)=.*/\1=<redacted>/' "$WORK/$f"
   done
+  if [ "$AUTH" = device-keys ]; then
+    echo "(missing device-key secrets are taken from $REMOTE_DIR/.env, else generated)"
+  fi
   echo
   echo "── would run ──"
   echo "ssh $HOST bash -s -- $NAME $REMOTE_DIR $PORT '${TS_IP}' $VOLUME $MARKER < preflight.sh"
@@ -361,6 +389,31 @@ ssh "${SSH_OPTS[@]}" "$HOST" true || die "can't reach $HOST over SSH"
 log "Preflight on $HOST"
 ssh "${SSH_OPTS[@]}" "$HOST" bash -s -- "$NAME" "$REMOTE_DIR" "$PORT" "$TS_IP" "$VOLUME" "$MARKER" \
   <"$WORK/preflight.sh" || die "preflight failed; nothing was changed"
+
+# Keep the deployment's device-key secrets: rotating DEVICE_AUTH_SECRET would
+# change the edge's pin and void every bearer, and devices know the old token.
+remote_env="$(ssh "${SSH_OPTS[@]}" "$HOST" "cat '$REMOTE_DIR/.env' 2>/dev/null" || true)"
+remote_value() { sed -n "s/^$1=//p" <<<"$remote_env" | tail -n1; }
+[ -n "$DEVICE_SECRET" ] || DEVICE_SECRET="$(remote_value DEVICE_AUTH_SECRET)"
+[ -n "$BOOT_TOKEN" ] || BOOT_TOKEN="$(remote_value BOOTSTRAP_TOKEN)"
+# Never drop a deployment back to an open edge by leaving the flag off.
+remote_auth="$(remote_value AUTH_MODE)"
+if [ "$AUTH_GIVEN" = 0 ] && [ -n "$remote_auth" ] && [ "$remote_auth" != "$AUTH" ]; then
+  case "$remote_auth" in none | device-keys | dev | workos) ;; *) die "$REMOTE_DIR/.env has an unknown AUTH_MODE: $remote_auth" ;; esac
+  log "Keeping the deployment's AUTH_MODE=$remote_auth (pass --auth-mode to change it)"
+  AUTH="$remote_auth"
+fi
+if [ "$AUTH" = device-keys ]; then
+  if [ -z "$DEVICE_SECRET" ]; then
+    DEVICE_SECRET="$(openssl rand -hex 32)"
+    log "Generated DEVICE_AUTH_SECRET (kept in $HOST:$REMOTE_DIR/.env)"
+  fi
+  if [ -z "$BOOT_TOKEN" ]; then
+    BOOT_TOKEN="$(openssl rand -hex 32)"
+    log "Generated BOOTSTRAP_TOKEN (read it from $HOST:$REMOTE_DIR/.env)"
+  fi
+fi
+write_env
 
 log "Copying ${SOURCES[*]} ($REVISION) to $HOST:$REMOTE_DIR"
 ship "$HOST:$REMOTE_DIR"
