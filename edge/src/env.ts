@@ -24,11 +24,18 @@ export interface Env {
    * (src/model-list.ts): "staging", or unset for none (404). */
   MODEL_LIST?: string;
   WORKOS_CLIENT_ID: string;
-  /** "workos" (verify AuthKit JWTs), "dev" (bearer == userId, never prod), or
+  /** "workos" (verify AuthKit JWTs), "dev" (bearer == userId, never prod),
    * "none" (self-host: no bearer, every caller is the fixed SELFHOST_* identity;
-   * docs/SELFHOST.md). */
+   * docs/SELFHOST.md), or "device-keys" (self-host: that identity, for
+   * registered devices' `zd1.*` bearers only; device-keys.ts). */
   AUTH_MODE: string;
-  /** AUTH_MODE=none identity (default `local` / `local`). Single-tenant
+  /** Self-host device keys (device-keys.ts): the HMAC key of `zd1.*` bearers.
+   * Set under AUTH_MODE=none, the device routes run for the transition. */
+  DEVICE_AUTH_SECRET?: string;
+  /** Self-host device keys: the operator's `X-Bootstrap-Token`, which can
+   * register a device directly and mint pairing codes. Unset ⇒ neither. */
+  BOOTSTRAP_TOKEN?: string;
+  /** AUTH_MODE=none / device-keys identity (default `local` / `local`). Single-tenant
    * self-host: every device shares this user+org. */
   SELFHOST_USER_ID?: string;
   SELFHOST_ORG_ID?: string;

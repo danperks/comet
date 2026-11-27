@@ -118,6 +118,25 @@ only authorize rooms under its own org anyway.
 | `SELFHOST_ORG_ID` | `local` | The org every caller becomes. Changing it after first use starts a fresh workspace. |
 | `EDGE_BIND` | `127.0.0.1:8787` | Host `[ip:]port` the compose file publishes the edge on. Loopback by default; a LAN or tailnet address (`192.168.1.20:8787`) lets other devices in. A bare port (`8787`) or `0.0.0.0:8787` publishes on every interface. |
 | `PUBLIC_ORIGIN` | unset | The URL other devices should dial (`http://192.168.1.20:8787`, `https://zeron.tailnet.ts.net`). Advertised on `/health` as `publicOrigin`; the desktop's pairing QR uses it. Its hostname is the only DNS name the edge answers to; IP addresses and `localhost` always work. |
+| `DEVICE_AUTH_SECRET` | unset | Device keys (below): signs the edge's 5-minute `zd1.*` bearers. Its SHA-256 prefix is the `edgePin` on `/health`. |
+| `BOOTSTRAP_TOKEN` | unset | Device keys: the operator's `X-Bootstrap-Token` (engine: `ZERON_BOOTSTRAP_TOKEN`), which registers a device directly and mints pairing codes. |
+
+### Device keys (`AUTH_MODE=device-keys`)
+
+Each device keeps its own Ed25519 key (`{data_dir}/device-key.pkcs8` for an
+engine, the Keychain on iPhone) and trades a signed challenge at
+`POST /v1/devices/token` for a 5-minute bearer. Every route but `/health`,
+`/releases/*` and the enrolment routes then needs one; revoking a device
+(`POST /v1/devices/revoke`) shuts it out on its next request. See
+`edge/src/device-keys.ts` for the routes.
+
+To switch without locking anyone out, first redeploy with `AUTH_MODE=none`
+and `DEVICE_AUTH_SECRET` set (the transition): unauthenticated clients keep
+working while devices enrol. Start one engine with `ZERON_BOOTSTRAP_TOKEN`
+(or `ZERON_PAIR_CODE`); its Settings → Devices QR then carries a single-use
+pairing code (`zeron://pair?v=2&origin=…&code=…&pin=…`), which a phone
+already signed in to that edge accepts as an in-place upgrade. Once
+`GET /v1/devices` lists every device, redeploy with `--auth-mode device-keys`.
 
 State lives in the `zeron-edge-data` Docker volume (`/data` in the
 container): Durable Object SQLite for rooms and registries, and the R2-backed

@@ -24,6 +24,10 @@ services:
       SELFHOST_USER_ID: ${SELFHOST_USER_ID:-local}
       SELFHOST_ORG_ID: ${SELFHOST_ORG_ID:-local}
       PUBLIC_ORIGIN: ${PUBLIC_ORIGIN:-}
+      # AUTH_MODE=device-keys (or the AUTH_MODE=none transition): see
+      # edge/src/device-keys.ts.
+      DEVICE_AUTH_SECRET: ${DEVICE_AUTH_SECRET:-}
+      BOOTSTRAP_TOKEN: ${BOOTSTRAP_TOKEN:-}
     volumes:
       # Durable Object SQLite + R2 object store (attachments, backups).
       - zeron-edge-data:/data

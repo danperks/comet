@@ -6,9 +6,14 @@
  *
  * Also the one check AUTH_MODE=none makes on a request ([`selfhostRefusal`]):
  * with no bearer, being able to reach the port is the whole credential, and a
- * web page in the owner's browser can reach it too.
+ * web page in the owner's browser can reach it too. AUTH_MODE=device-keys
+ * keeps the check: no web page has business with this edge either way.
+ *
+ * With device keys configured (device-keys.ts) `/health` also carries
+ * `edgePin`, which a device pairing from a QR code checks against the code's.
  */
 import { authMode, selfhostIdentity } from "./auth";
+import { edgePin } from "./device-keys";
 import type { Env } from "./env";
 
 /** Scheme + host + port only. Rejects non-http(s), credentials, empty host. */
@@ -34,6 +39,18 @@ export const selfhostHealth = (env: Env) => {
   const { userId, orgId } = selfhostIdentity(env);
   const publicOrigin = publicOriginFromEnv(env);
   return { ok: true, auth: "none" as const, userId, orgId, ...(publicOrigin ? { publicOrigin } : {}) };
+};
+
+/** `/health` of a self-hosted edge (AUTH_MODE=none or device-keys). Under
+ * device-keys the identity is only handed to paired devices. */
+export const selfhostHealthWithPin = async (env: Env) => {
+  const pin = await edgePin(env);
+  const pinned = pin ? { edgePin: pin } : {};
+  if (authMode(env) === "device-keys") {
+    const publicOrigin = publicOriginFromEnv(env);
+    return { ok: true, auth: "device-keys" as const, ...(publicOrigin ? { publicOrigin } : {}), ...pinned };
+  }
+  return { ...selfhostHealth(env), ...pinned };
 };
 
 /** The hostname of a `Host` header value (`host[:port]`), as `URL` spells it. */
@@ -69,7 +86,8 @@ const isUnreboundable = (hostname: string): boolean =>
  *   and `localhost` are accepted: devices dial LAN and tailnet IPs directly.
  */
 export const selfhostRefusal = (env: Env, request: Request): string | undefined => {
-  if (authMode(env) !== "none") return undefined;
+  const mode = authMode(env);
+  if (mode !== "none" && mode !== "device-keys") return undefined;
   if (request.headers.has("origin")) return "this edge does not serve requests from web pages";
   const allowed = publicOriginFromEnv(env);
   const publicHostname = allowed && new URL(allowed).hostname;

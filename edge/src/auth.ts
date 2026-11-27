@@ -17,8 +17,15 @@
  * / `SELFHOST_ORG_ID` (default `local`/`local`). Anyone who can reach the
  * port is that user, so this mode belongs on a private network. The Worker
  * turns browsers away first (`selfhostRefusal`, selfhost.ts).
+ *
+ * AUTH_MODE=device-keys (self-host): the same single identity, but only for a
+ * caller presenting a live `zd1.*` bearer of a registered, unrevoked device
+ * (device-keys.ts). With `DEVICE_AUTH_SECRET` set, an AUTH_MODE=none edge
+ * also checks a `zd1.*` bearer when one is sent (setting `pairedDeviceId`)
+ * and still serves callers without one: the transition to device-keys.
  */
 import { createRemoteJWKSet, jwtVerify } from "jose";
+import { TOKEN_PREFIX, verifyDeviceToken } from "./device-keys";
 import type { Env } from "./env";
 import { claimsRunnerIssuer, parseDevRunnerBearer, verifyRunnerJwt } from "./runner-token";
 
@@ -34,14 +41,16 @@ export interface Verified {
   readonly deviceId?: string;
   /** Runners only: the account's logical Cloud device (`cld` claim). */
   readonly accountDeviceId?: string;
+  /** Self-host only: the registered device whose `zd1.*` bearer this was. */
+  readonly pairedDeviceId?: string;
 }
 
-export type AuthMode = "workos" | "dev" | "none";
+export type AuthMode = "workos" | "dev" | "none" | "device-keys";
 
 /** Normalized `AUTH_MODE`; anything unrecognized is treated as `workos`. */
 export const authMode = (env: Env): AuthMode => {
   const mode = (env.AUTH_MODE ?? "workos").trim().toLowerCase();
-  return mode === "dev" || mode === "none" ? mode : "workos";
+  return mode === "dev" || mode === "none" || mode === "device-keys" ? mode : "workos";
 };
 
 /** The single identity every caller gets under AUTH_MODE=none. */
@@ -72,9 +81,12 @@ export const bearerFromRequest = (request: Request): string | undefined => {
 export const verifyToken = async (env: Env, token: string): Promise<Verified | undefined> => {
   const mode = authMode(env);
   if (mode === "none") {
-    // The bearer is ignored: self-host is open to whoever can reach the process.
-    return selfhostIdentity(env);
+    // Open to whoever can reach the process; a device bearer, when sent and
+    // valid, only adds which device it is.
+    const device = token?.startsWith(TOKEN_PREFIX) ? await verifyDeviceToken(env, token) : undefined;
+    return device ?? selfhostIdentity(env);
   }
+  if (mode === "device-keys") return token ? verifyDeviceToken(env, token) : undefined;
   if (!token) return undefined;
   // Runner JWTs are checked first and exclusively against our own key: a
   // token claiming our issuer never falls through to the WorkOS path (or to
@@ -114,8 +126,8 @@ export const verifyToken = async (env: Env, token: string): Promise<Verified | u
 };
 
 export const authenticate = async (env: Env, request: Request): Promise<Verified | undefined> => {
-  if (authMode(env) === "none") return selfhostIdentity(env);
   const token = bearerFromRequest(request);
+  if (authMode(env) === "none") return verifyToken(env, token ?? "");
   if (!token) return undefined;
   return verifyToken(env, token);
 };
