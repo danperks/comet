@@ -4,6 +4,13 @@
 //! edge's one identity), so the QR carries `zeron://pair?v=1&origin=…` and
 //! nothing else; the phone probes `/health` itself.
 //!
+//! An edge with device keys (`AUTH_MODE=device-keys`, or `none` advertising an
+//! `edgePin`) wants each phone to pair its own key: when this engine holds a
+//! device bearer it mints a single-use code and the QR becomes
+//! `zeron://pair?v=2&origin=…&code=…&pin=…` (the pin lets the phone check it
+//! reached the edge the code came from). On the `none` edge a failed mint
+//! falls back to the v1 link, which still works there.
+//!
 //! Every call re-probes `/health`, so a boot-time probe that failed (edge
 //! still starting) never hides pairing for the life of the process.
 
@@ -16,13 +23,15 @@ use super::Auth;
 
 const PROBE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// The edge doesn't offer URL pairing (WorkOS or dev auth).
+/// The edge doesn't offer URL pairing (WorkOS or dev auth), or requires
+/// device keys and this engine has no bearer to mint a code with.
 pub const PAIRING_UNAVAILABLE: &str = "pairing_unavailable";
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PairingInfo {
-    /// The QR payload: `zeron://pair?v=1&origin=<origin>`.
+    /// The QR payload: `zeron://pair?v=1&origin=<origin>`, or
+    /// `zeron://pair?v=2&origin=<origin>&code=<code>&pin=<pin>`.
     pub url: String,
     /// What the phone should dial: the edge's `publicOrigin`, else the
     /// origin this engine reaches it on.
@@ -40,6 +49,7 @@ struct Health {
     user_id: Option<String>,
     org_id: Option<String>,
     public_origin: Option<String>,
+    edge_pin: Option<String>,
 }
 
 pub(crate) async fn info(auth: &Auth) -> Result<PairingInfo, RpcError> {
@@ -60,11 +70,46 @@ pub(crate) async fn info(auth: &Auth) -> Result<PairingInfo, RpcError> {
         .json()
         .await
         .map_err(|e| RpcError::Failed(format!("edge /health: {e}")))?;
-    from_health(health, &edge_origin)
+    let required = health.auth.as_deref() == Some("device-keys");
+    let pin = health.edge_pin.clone().filter(|p| !p.trim().is_empty());
+    let fallback = (auth.user_id(), auth.dev_org_id());
+    let mut info = from_health(health, &edge_origin, fallback)?;
+    let Some(pin) = pin else {
+        return Ok(info);
+    };
+    let minted = match auth.device_keys() {
+        Some(keys) => keys.mint_code().await.map_err(|e| e.to_string()),
+        None => Err("this engine has no device key on the edge".to_owned()),
+    };
+    match minted {
+        Ok(code) => {
+            let pin = code.edge_pin.filter(|p| !p.is_empty()).unwrap_or(pin);
+            info.url = v2_url(&info.origin, &code.code, &pin);
+        }
+        Err(error) if required => {
+            tracing::warn!(%error, "pairing: could not mint a device pairing code");
+            return Err(RpcError::Failed(PAIRING_UNAVAILABLE.into()));
+        }
+        Err(error) => tracing::info!(%error, "pairing: no device code; offering the open v1 link"),
+    }
+    Ok(info)
 }
 
-fn from_health(health: Health, edge_origin: &str) -> Result<PairingInfo, RpcError> {
-    if health.auth.as_deref() != Some("none") {
+fn v2_url(origin: &str, code: &str, pin: &str) -> String {
+    format!(
+        "zeron://pair?v=2&origin={}&code={}&pin={}",
+        encode_component(origin),
+        encode_component(code),
+        encode_component(pin)
+    )
+}
+
+fn from_health(
+    health: Health,
+    edge_origin: &str,
+    fallback: (Option<String>, Option<String>),
+) -> Result<PairingInfo, RpcError> {
+    if !matches!(health.auth.as_deref(), Some("none" | "device-keys")) {
         return Err(RpcError::Failed(PAIRING_UNAVAILABLE.into()));
     }
     let non_empty = |s: Option<String>| s.filter(|s| !s.trim().is_empty());
@@ -77,8 +122,12 @@ fn from_health(health: Health, edge_origin: &str) -> Result<PairingInfo, RpcErro
         url: format!("zeron://pair?v=1&origin={}", encode_component(&origin)),
         loopback: is_loopback(&origin),
         origin,
-        user_id: non_empty(health.user_id).unwrap_or_else(|| "local".into()),
-        org_id: non_empty(health.org_id).unwrap_or_else(|| "local".into()),
+        user_id: non_empty(health.user_id)
+            .or(non_empty(fallback.0))
+            .unwrap_or_else(|| "local".into()),
+        org_id: non_empty(health.org_id)
+            .or(non_empty(fallback.1))
+            .unwrap_or_else(|| "local".into()),
     })
 }
 
@@ -206,6 +255,73 @@ mod tests {
         assert!(
             matches!(&err, RpcError::Failed(m) if m == PAIRING_UNAVAILABLE),
             "{err:?}"
+        );
+    }
+
+    /// Auth as `detect` leaves it against `edge` (enrolled with the mock's
+    /// bootstrap token when `enroll`).
+    async fn detected(edge: &str, enroll: bool) -> (Auth, tempfile::TempDir) {
+        let dir = tempfile::tempdir().unwrap();
+        let enrollment = crate::auth::device_key::Enrollment {
+            bootstrap_token: enroll.then(|| crate::auth::device_key::test_edge::BOOT.into()),
+            pair_code: None,
+        };
+        let auth = Auth::detect_with(AuthConfig::new(edge, dir.path()), &[], &enrollment).await;
+        (auth, dir)
+    }
+
+    #[tokio::test]
+    async fn a_device_keys_edge_gets_a_v2_link_with_a_fresh_code() {
+        use crate::auth::device_key::test_edge;
+        let edge = test_edge::spawn("device-keys").await;
+        let (auth, _dir) = detected(&edge.url, true).await;
+        let info = info(&auth).await.unwrap();
+        assert_eq!(
+            info.url,
+            format!(
+                "zeron://pair?v=2&origin={}&code=fresh%2Fcode%2B1&pin={}",
+                encode_component(&edge.url),
+                test_edge::PIN
+            )
+        );
+        // Identity from the token, since that edge's /health has none.
+        assert_eq!(
+            (info.user_id.as_str(), info.org_id.as_str()),
+            ("dan", "home")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_device_keys_edge_without_a_bearer_has_no_link() {
+        use crate::auth::device_key::test_edge;
+        let edge = test_edge::spawn("device-keys").await;
+        let (auth, _dir) = detected(&edge.url, false).await;
+        let err = info(&auth).await.unwrap_err();
+        assert!(
+            matches!(&err, RpcError::Failed(m) if m == PAIRING_UNAVAILABLE),
+            "{err:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_transition_edge_offers_v2_when_registered_and_v1_otherwise() {
+        use crate::auth::device_key::test_edge;
+        let edge = test_edge::spawn("none").await;
+        let (unregistered, _dir) = detected(&edge.url, false).await;
+        let info_v1 = info(&unregistered).await.unwrap();
+        assert!(
+            info_v1.url.starts_with("zeron://pair?v=1&origin="),
+            "{}",
+            info_v1.url
+        );
+
+        let (registered, _dir) = detected(&edge.url, true).await;
+        assert!(
+            info(&registered)
+                .await
+                .unwrap()
+                .url
+                .starts_with("zeron://pair?v=2&")
         );
     }
 
