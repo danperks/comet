@@ -5,6 +5,10 @@
 //! - WorkOS: paste-code exchange → access/refresh pair; a refresh scoped to an
 //!   organization adds the `org_id` claim the registry room requires.
 //! - Dev (`AUTH_MODE=dev` edge): the bearer IS `userId@orgId`.
+//! - Device key (self-hosted `AUTH_MODE=device-keys`, edge/src/device-keys.ts):
+//!   this device signs `nonce\ntimestamp\norigin` with its own Ed25519 key and
+//!   trades it at `POST /v1/devices/token` for a 5-minute `zd1.*` bearer.
+//!   [`pair_device_key`] makes the key and registers it with a pairing code.
 //!
 //! WorkOS refresh tokens are single-use: [`TokenProvider`] single-flights every
 //! refresh (a cold launch's N room dials used to race N refreshes with the
@@ -15,6 +19,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+use base64::Engine as _;
+use ring::rand::{SecureRandom, SystemRandom};
+use ring::signature::{Ed25519KeyPair, KeyPair};
 use serde::{Deserialize, Serialize};
 
 use crate::config::AuthTokens;
@@ -295,10 +302,217 @@ fn base64url_decode(input: &str) -> Option<Vec<u8>> {
     Some(out)
 }
 
+// ── device keys ─────────────────────────────────────────────────────────────
+
+/// A `zd1.*` bearer and when it expires (Unix seconds).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DeviceToken {
+    pub access_token: String,
+    pub expires_at: i64,
+    pub user_id: String,
+    pub org_id: String,
+}
+
+/// `scheme://host[:port]` as the edge's `URL.origin` spells it (lowercase,
+/// default port dropped): the origin a device-token signature names.
+pub fn edge_origin(edge_url: &str) -> Option<String> {
+    let (scheme, rest) = edge_url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '?', '#']).next()?.to_ascii_lowercase();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let default_port = if scheme == "https" { ":443" } else { ":80" };
+    let authority = authority.strip_suffix(default_port).unwrap_or(&authority);
+    Some(format!("{scheme}://{authority}"))
+}
+
+/// The id a device registers under: derived from its public key, so two keys
+/// never collide and one key always has the same id.
+pub fn device_key_id(public_key: &[u8]) -> String {
+    use sha2::Digest;
+    let digest = sha2::Sha256::digest(public_key);
+    let hex: String = digest[..8].iter().map(|b| format!("{b:02x}")).collect();
+    format!("dk-{hex}")
+}
+
+fn b64() -> base64::engine::GeneralPurpose {
+    base64::engine::general_purpose::STANDARD
+}
+
+fn key_pair(pkcs8_b64: &str) -> Result<Ed25519KeyPair> {
+    let der = b64()
+        .decode(pkcs8_b64.trim())
+        .map_err(|e| ClientError::Auth(format!("device key is not base64: {e}")))?;
+    Ed25519KeyPair::from_pkcs8_maybe_unchecked(&der)
+        .map_err(|e| ClientError::Auth(format!("device key is unusable: {e}")))
+}
+
+/// Sign a fresh challenge and trade it for a bearer. A 401 naming the device
+/// as unknown (unregistered or revoked) is [`ClientError::Auth`]; anything
+/// else the edge refuses (clock skew, a replayed nonce, a restart) is
+/// [`ClientError::Network`], so a passing problem never signs the device out.
+pub async fn exchange_device_token(
+    edge_url: &str,
+    device_id: &str,
+    key: &Ed25519KeyPair,
+) -> Result<DeviceToken> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Reply {
+        access_token: String,
+        expires_at: i64,
+        user_id: String,
+        org_id: String,
+    }
+    let origin = edge_origin(edge_url).ok_or_else(|| {
+        ClientError::InvalidArgument(format!("edge URL {edge_url:?} is not http(s)"))
+    })?;
+    let mut nonce = [0u8; 18];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| ClientError::Internal("no randomness for a nonce".into()))?;
+    let nonce = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+    let timestamp = chrono::Utc::now().timestamp();
+    let signature = b64().encode(key.sign(format!("{nonce}\n{timestamp}\n{origin}").as_bytes()));
+    let body = serde_json::json!({
+        "deviceId": device_id,
+        "nonce": nonce,
+        "timestamp": timestamp,
+        "origin": origin,
+        "signature": signature,
+    });
+    let url = endpoint(edge_url, "v1/devices/token");
+    crate::runtime::run(async move {
+        let response = http().post(url).json(&body).send().await.map_err(net)?;
+        let status = response.status();
+        if !status.is_success() {
+            let text = response.text().await.unwrap_or_default();
+            let code = serde_json::from_str::<serde_json::Value>(&text)
+                .ok()
+                .and_then(|v| v.get("error")?.as_str().map(str::to_owned));
+            return Err(
+                if status == reqwest::StatusCode::UNAUTHORIZED
+                    && code.as_deref() == Some("unknown_device")
+                {
+                    ClientError::Auth(format!("{status}: {text}"))
+                } else {
+                    ClientError::Network(format!("{status}: {text}"))
+                },
+            );
+        }
+        let reply: Reply = response.json().await.map_err(net)?;
+        Ok(DeviceToken {
+            access_token: reply.access_token,
+            expires_at: reply.expires_at,
+            user_id: reply.user_id,
+            org_id: reply.org_id,
+        })
+    })
+    .await
+}
+
+/// The `edgePin` a self-hosted edge's `/health` advertises.
+pub async fn edge_pin(edge_url: &str) -> Result<Option<String>> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Health {
+        edge_pin: Option<String>,
+    }
+    let url = endpoint(edge_url, "health");
+    crate::runtime::run(async move {
+        let response = http().get(url).send().await.map_err(net)?;
+        let health: Health = check(response).await?.json().await.map_err(net)?;
+        Ok(health.edge_pin.filter(|p| !p.is_empty()))
+    })
+    .await
+}
+
+/// Pair this device with a self-hosted edge using a single-use code from a
+/// `zeron://pair?v=2` link: check the edge's pin matches the link's (a link
+/// can't send the phone to another server), make a new key pair, register
+/// it, and prove it with one live token exchange.
+pub async fn pair_device_key(
+    edge_url: &str,
+    code: &str,
+    expected_pin: &str,
+    device_name: &str,
+    platform: &str,
+) -> Result<crate::config::Credentials> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct Paired {
+        device_id: String,
+        #[serde(default)]
+        edge_pin: Option<String>,
+    }
+    let expected_pin = expected_pin.trim().to_ascii_lowercase();
+    let pin = edge_pin(edge_url)
+        .await?
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if pin.is_empty() {
+        return Err(ClientError::Unsupported(
+            "this server doesn't offer device keys".into(),
+        ));
+    }
+    if !expected_pin.is_empty() && pin != expected_pin {
+        return Err(ClientError::Auth(
+            "this server's pin doesn't match the pairing code's".into(),
+        ));
+    }
+    let pkcs8 = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new())
+        .map_err(|_| ClientError::Internal("couldn't make a device key".into()))?;
+    let private_key_pkcs8_b64 = b64().encode(pkcs8.as_ref());
+    let key = key_pair(&private_key_pkcs8_b64)?;
+    let device_id = device_key_id(key.public_key().as_ref());
+    let body = serde_json::json!({
+        "code": code.trim(),
+        "deviceId": device_id,
+        "name": device_name,
+        "platform": platform,
+        "publicKey": b64().encode(key.public_key().as_ref()),
+    });
+    let url = endpoint(edge_url, "v1/devices/pair");
+    let paired: Paired = crate::runtime::run(async move {
+        let response = http().post(url).json(&body).send().await.map_err(net)?;
+        check(response).await?.json().await.map_err(net)
+    })
+    .await?;
+    if paired
+        .edge_pin
+        .as_deref()
+        .is_some_and(|p| p.to_ascii_lowercase() != pin)
+    {
+        return Err(ClientError::Auth(
+            "the server's pin changed while pairing".into(),
+        ));
+    }
+    let token = exchange_device_token(edge_url, &paired.device_id, &key).await?;
+    Ok(crate::config::Credentials::DeviceKey {
+        user_id: token.user_id,
+        org_id: token.org_id,
+        device_id: paired.device_id,
+        private_key_pkcs8_b64,
+        edge_pin: pin,
+    })
+}
+
 enum Mode {
     Demo,
     Dev {
         bearer: String,
+    },
+    DeviceKey {
+        edge_url: String,
+        device_id: String,
+        /// `Err` = the stored key didn't parse (every bearer call says why).
+        key: std::result::Result<Arc<Ed25519KeyPair>, String>,
+        cached: Arc<Mutex<Option<DeviceToken>>>,
+        gate: Arc<tokio::sync::Mutex<()>>,
     },
     WorkOs {
         edge_url: String,
@@ -332,6 +546,19 @@ impl TokenProvider {
                     format!("{user_id}@{org_id}")
                 },
             },
+            Credentials::DeviceKey {
+                device_id,
+                private_key_pkcs8_b64,
+                ..
+            } => Mode::DeviceKey {
+                edge_url: edge_url.to_owned(),
+                device_id: device_id.clone(),
+                key: key_pair(private_key_pkcs8_b64)
+                    .map(Arc::new)
+                    .map_err(|e| e.to_string()),
+                cached: Arc::new(Mutex::new(None)),
+                gate: Arc::new(tokio::sync::Mutex::new(())),
+            },
             Credentials::WorkOs { org_id, tokens, .. } => Mode::WorkOs {
                 edge_url: edge_url.to_owned(),
                 org_id: org_id.clone(),
@@ -363,6 +590,36 @@ impl TokenProvider {
                 "demo mode has no edge credentials".into(),
             )),
             Mode::Dev { bearer } => Ok(bearer.clone()),
+            Mode::DeviceKey {
+                edge_url,
+                device_id,
+                key,
+                cached,
+                gate,
+            } => {
+                let key = key.clone().map_err(ClientError::Auth)?;
+                if let Some(token) = live_device_token(cached) {
+                    return Ok(token);
+                }
+                if self.expired.load(Ordering::Acquire) {
+                    return Err(ClientError::Auth("device revoked".into()));
+                }
+                let task = device_token_task(
+                    edge_url.clone(),
+                    device_id.clone(),
+                    key,
+                    cached.clone(),
+                    gate.clone(),
+                    self.events.clone(),
+                    self.expired.clone(),
+                );
+                match crate::runtime::shared().spawn(task).await {
+                    Ok(result) => result,
+                    Err(err) => Err(ClientError::Network(format!(
+                        "token exchange aborted: {err}"
+                    ))),
+                }
+            }
             Mode::WorkOs {
                 edge_url,
                 org_id,
@@ -395,6 +652,48 @@ impl TokenProvider {
                 }
             }
         }
+    }
+}
+
+/// The cached device bearer while it has more than the early-refresh margin left.
+fn live_device_token(cached: &Mutex<Option<DeviceToken>>) -> Option<String> {
+    let now = chrono::Utc::now().timestamp();
+    lock(cached)
+        .as_ref()
+        .filter(|t| now < t.expires_at - EARLY_REFRESH_SECS)
+        .map(|t| t.access_token.clone())
+}
+
+/// Single-flight device-token exchange: concurrent callers wait on the gate
+/// and take the bearer the first one got.
+async fn device_token_task(
+    edge_url: String,
+    device_id: String,
+    key: Arc<Ed25519KeyPair>,
+    cached: Arc<Mutex<Option<DeviceToken>>>,
+    gate: Arc<tokio::sync::Mutex<()>>,
+    events: Arc<EventPump>,
+    expired: Arc<AtomicBool>,
+) -> Result<String> {
+    let _gate = gate.lock_owned().await;
+    if let Some(token) = live_device_token(&cached) {
+        return Ok(token);
+    }
+    match exchange_device_token(&edge_url, &device_id, &key).await {
+        Ok(token) => {
+            let bearer = token.access_token.clone();
+            *lock(&cached) = Some(token);
+            Ok(bearer)
+        }
+        Err(ClientError::Auth(reason)) => {
+            if !expired.swap(true, Ordering::AcqRel) {
+                events.ordered(ClientEvent::AuthExpired {
+                    reason: reason.clone(),
+                });
+            }
+            Err(ClientError::Auth(reason))
+        }
+        Err(err) => Err(err),
     }
 }
 
@@ -584,6 +883,293 @@ mod tests {
         };
         let tokens = TokenProvider::new(&credentials, "http://unused", events);
         assert_eq!(tokens.bearer().await.unwrap(), "wing@acme");
+    }
+
+    /// A mock self-hosted edge with device keys: `/health` (pin), `/v1/devices/pair`
+    /// (one code), and `/v1/devices/token`, which really checks the signature.
+    struct MockEdge {
+        url: String,
+        exchanges: Arc<std::sync::atomic::AtomicUsize>,
+        /// Answer every token exchange with this status/error instead.
+        refuse: Arc<Mutex<Option<(u16, &'static str)>>>,
+        /// `deviceId` → raw public key.
+        devices: Arc<Mutex<std::collections::HashMap<String, Vec<u8>>>>,
+        /// Token lifetime handed out (seconds).
+        ttl: Arc<std::sync::atomic::AtomicI64>,
+    }
+
+    const PIN: &str = "0123456789abcdef";
+    const CODE: &str = "pairing-code-0123456789";
+
+    async fn mock_edge() -> MockEdge {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let edge = MockEdge {
+            url: url.clone(),
+            exchanges: Arc::default(),
+            refuse: Arc::default(),
+            devices: Arc::default(),
+            ttl: Arc::new(std::sync::atomic::AtomicI64::new(300)),
+        };
+        let (exchanges, refuse, devices, ttl) = (
+            edge.exchanges.clone(),
+            edge.refuse.clone(),
+            edge.devices.clone(),
+            edge.ttl.clone(),
+        );
+        let origin = edge_origin(&url).unwrap();
+        tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let (exchanges, refuse, devices, ttl, origin) = (
+                    exchanges.clone(),
+                    refuse.clone(),
+                    devices.clone(),
+                    ttl.clone(),
+                    origin.clone(),
+                );
+                tokio::spawn(async move {
+                    let mut raw = Vec::new();
+                    let mut buf = [0u8; 4096];
+                    let (head, body) = loop {
+                        let n = socket.read(&mut buf).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        raw.extend_from_slice(&buf[..n]);
+                        let text = String::from_utf8_lossy(&raw).into_owned();
+                        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+                            let len = head
+                                .lines()
+                                .find_map(|l| {
+                                    l.to_ascii_lowercase()
+                                        .strip_prefix("content-length:")
+                                        .map(|v| v.trim().parse::<usize>().unwrap_or(0))
+                                })
+                                .unwrap_or(0);
+                            if body.len() >= len {
+                                break (head.to_owned(), body.to_owned());
+                            }
+                        }
+                    };
+                    let request_line = head.lines().next().unwrap_or_default().to_owned();
+                    let json: serde_json::Value = serde_json::from_str(&body).unwrap_or_default();
+                    let (status, reply) = if request_line.starts_with("GET /health") {
+                        (
+                            200,
+                            format!(r#"{{"ok":true,"auth":"none","edgePin":"{PIN}"}}"#),
+                        )
+                    } else if request_line.starts_with("POST /v1/devices/pair") {
+                        if json["code"] != CODE {
+                            (401, r#"{"error":"invalid_code"}"#.to_owned())
+                        } else {
+                            let id = json["deviceId"].as_str().unwrap().to_owned();
+                            let key = b64().decode(json["publicKey"].as_str().unwrap()).unwrap();
+                            lock(&devices).insert(id.clone(), key);
+                            (
+                                200,
+                                format!(
+                                    r#"{{"deviceId":"{id}","userId":"dan","orgId":"home","edgePin":"{PIN}"}}"#
+                                ),
+                            )
+                        }
+                    } else if request_line.starts_with("POST /v1/devices/token") {
+                        let n = exchanges.fetch_add(1, Ordering::SeqCst) + 1;
+                        // Slow enough that concurrent callers overlap.
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                        let message = format!(
+                            "{}\n{}\n{}",
+                            json["nonce"].as_str().unwrap_or_default(),
+                            json["timestamp"].as_i64().unwrap_or_default(),
+                            json["origin"].as_str().unwrap_or_default()
+                        );
+                        let key = lock(&devices)
+                            .get(json["deviceId"].as_str().unwrap_or_default())
+                            .cloned();
+                        let signature = b64()
+                            .decode(json["signature"].as_str().unwrap_or_default())
+                            .unwrap_or_default();
+                        let verified = key.is_some_and(|key| {
+                            ring::signature::UnparsedPublicKey::new(&ring::signature::ED25519, key)
+                                .verify(message.as_bytes(), &signature)
+                                .is_ok()
+                        });
+                        if let Some((status, error)) = *lock(&refuse) {
+                            (status, format!(r#"{{"error":"{error}"}}"#))
+                        } else if json["origin"] != origin.as_str() || !verified {
+                            (401, r#"{"error":"bad_signature"}"#.to_owned())
+                        } else {
+                            let exp = chrono::Utc::now().timestamp() + ttl.load(Ordering::SeqCst);
+                            (
+                                200,
+                                format!(
+                                    r#"{{"accessToken":"zd1.t{n}.sig","expiresAt":{exp},"userId":"dan","orgId":"home"}}"#
+                                ),
+                            )
+                        }
+                    } else {
+                        (404, r#"{"error":"not_found"}"#.to_owned())
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} X\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{reply}",
+                        reply.len()
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        edge
+    }
+
+    fn device_provider(
+        edge: &str,
+        credentials: &crate::config::Credentials,
+    ) -> (TokenProvider, Arc<Collect>) {
+        let collect = Arc::new(Collect(Mutex::new(Vec::new())));
+        let events = EventPump::new(collect.clone());
+        events.start(tokio_util::sync::CancellationToken::new());
+        (TokenProvider::new(credentials, edge, events), collect)
+    }
+
+    #[test]
+    fn edge_origin_matches_the_edges_url_origin() {
+        assert_eq!(
+            edge_origin("https://Zeron.Example/").as_deref(),
+            Some("https://zeron.example")
+        );
+        assert_eq!(
+            edge_origin("https://zeron.example:443").as_deref(),
+            Some("https://zeron.example")
+        );
+        assert_eq!(
+            edge_origin("http://10.0.0.1:8787/x?y").as_deref(),
+            Some("http://10.0.0.1:8787")
+        );
+        assert_eq!(edge_origin("ftp://x"), None);
+        assert_eq!(edge_origin("https://u:p@x"), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pairing_registers_a_new_key_and_proves_it() {
+        let edge = mock_edge().await;
+        let credentials = pair_device_key(&edge.url, CODE, PIN, "Dan's iPhone", "ios")
+            .await
+            .unwrap();
+        let crate::config::Credentials::DeviceKey {
+            user_id,
+            org_id,
+            device_id,
+            private_key_pkcs8_b64,
+            edge_pin,
+        } = &credentials
+        else {
+            panic!("{credentials:?}");
+        };
+        assert_eq!(
+            (user_id.as_str(), org_id.as_str(), edge_pin.as_str()),
+            ("dan", "home", PIN)
+        );
+        let key = key_pair(private_key_pkcs8_b64).unwrap();
+        assert_eq!(device_id, &device_key_id(key.public_key().as_ref()));
+        assert_eq!(
+            lock(&edge.devices).get(device_id).map(Vec::as_slice),
+            Some(key.public_key().as_ref())
+        );
+        assert_eq!(
+            edge.exchanges.load(Ordering::SeqCst),
+            1,
+            "one live exchange"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn pairing_refuses_another_servers_pin_and_bad_codes() {
+        let edge = mock_edge().await;
+        let err = pair_device_key(&edge.url, CODE, "ffffffffffffffff", "x", "ios")
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(&err, ClientError::Auth(m) if m.contains("pin")),
+            "{err:?}"
+        );
+        assert!(lock(&edge.devices).is_empty(), "nothing registered");
+        let err = pair_device_key(&edge.url, "wrong-code-0123456789", PIN, "x", "ios")
+            .await
+            .unwrap_err();
+        assert!(matches!(err, ClientError::Auth(_)), "{err:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn device_bearers_are_single_flight_cached_and_refreshed_early() {
+        let edge = mock_edge().await;
+        let credentials = pair_device_key(&edge.url, CODE, PIN, "x", "ios")
+            .await
+            .unwrap();
+        let (tokens, _events) = device_provider(&edge.url, &credentials);
+        let tokens = Arc::new(tokens);
+        let calls = (0..8).map(|_| {
+            let tokens = tokens.clone();
+            tokio::spawn(async move { tokens.bearer().await })
+        });
+        for call in futures::future::join_all(calls).await {
+            assert_eq!(call.unwrap().unwrap(), "zd1.t2.sig");
+        }
+        assert_eq!(
+            edge.exchanges.load(Ordering::SeqCst),
+            2,
+            "pairing's + one shared"
+        );
+        // Cached while it has more than the margin left.
+        assert_eq!(tokens.bearer().await.unwrap(), "zd1.t2.sig");
+        assert_eq!(edge.exchanges.load(Ordering::SeqCst), 2);
+        // A bearer inside the 60s margin is replaced before it expires.
+        edge.ttl.store(EARLY_REFRESH_SECS - 5, Ordering::SeqCst);
+        let (short, _events) = device_provider(&edge.url, &credentials);
+        assert_eq!(short.bearer().await.unwrap(), "zd1.t3.sig");
+        assert_eq!(short.bearer().await.unwrap(), "zd1.t4.sig");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn only_a_revoked_device_signs_out() {
+        let edge = mock_edge().await;
+        let credentials = pair_device_key(&edge.url, CODE, PIN, "x", "ios")
+            .await
+            .unwrap();
+        let (tokens, events) = device_provider(&edge.url, &credentials);
+        // Clock skew or a replay is passing: no sign-out.
+        *lock(&edge.refuse) = Some((401, "clock_skew"));
+        assert!(matches!(
+            tokens.bearer().await,
+            Err(ClientError::Network(_))
+        ));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert!(
+            !lock(&events.0)
+                .iter()
+                .any(|e| matches!(e, ClientEvent::AuthExpired { .. }))
+        );
+        *lock(&edge.refuse) = Some((401, "unknown_device"));
+        assert!(matches!(tokens.bearer().await, Err(ClientError::Auth(_))));
+        assert!(matches!(tokens.bearer().await, Err(ClientError::Auth(_))));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let expired = lock(&events.0)
+            .iter()
+            .filter(|e| matches!(e, ClientEvent::AuthExpired { .. }))
+            .count();
+        assert_eq!(expired, 1);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_stored_key_is_an_auth_error() {
+        let credentials = crate::config::Credentials::DeviceKey {
+            user_id: "dan".into(),
+            org_id: "home".into(),
+            device_id: "dk-x".into(),
+            private_key_pkcs8_b64: "bm90IGEga2V5".into(),
+            edge_pin: PIN.into(),
+        };
+        let (tokens, _events) = device_provider("http://unused", &credentials);
+        assert!(matches!(tokens.bearer().await, Err(ClientError::Auth(_))));
     }
 
     #[test]

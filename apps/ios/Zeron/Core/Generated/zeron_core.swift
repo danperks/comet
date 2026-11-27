@@ -21665,6 +21665,12 @@ public enum Credentials: Equatable, Hashable {
     case dev(userId: String, orgId: String
     )
     /**
+     * Self-hosted edge with device keys: this phone's own Ed25519 key
+     * (`pair_selfhost_device`). Keep `private_key_pkcs8_b64` in the Keychain.
+     */
+    case deviceKey(userId: String, orgId: String, deviceId: String, privateKeyPkcs8B64: String, edgePin: String
+    )
+    /**
      * Fully offline dataset with a simulated host.
      */
     case demo(options: DemoOptions
@@ -21696,7 +21702,10 @@ public struct FfiConverterTypeCredentials: FfiConverterRustBuffer {
         case 2: return .dev(userId: try FfiConverterString.read(from: &buf), orgId: try FfiConverterString.read(from: &buf)
         )
         
-        case 3: return .demo(options: try FfiConverterTypeDemoOptions.read(from: &buf)
+        case 3: return .deviceKey(userId: try FfiConverterString.read(from: &buf), orgId: try FfiConverterString.read(from: &buf), deviceId: try FfiConverterString.read(from: &buf), privateKeyPkcs8B64: try FfiConverterString.read(from: &buf), edgePin: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 4: return .demo(options: try FfiConverterTypeDemoOptions.read(from: &buf)
         )
         
         default: throw UniffiInternalError.unexpectedEnumCase
@@ -21720,8 +21729,17 @@ public struct FfiConverterTypeCredentials: FfiConverterRustBuffer {
             FfiConverterString.write(orgId, into: &buf)
             
         
-        case let .demo(options):
+        case let .deviceKey(userId,orgId,deviceId,privateKeyPkcs8B64,edgePin):
             writeInt(&buf, Int32(3))
+            FfiConverterString.write(userId, into: &buf)
+            FfiConverterString.write(orgId, into: &buf)
+            FfiConverterString.write(deviceId, into: &buf)
+            FfiConverterString.write(privateKeyPkcs8B64, into: &buf)
+            FfiConverterString.write(edgePin, into: &buf)
+            
+        
+        case let .demo(options):
+            writeInt(&buf, Int32(4))
             FfiConverterTypeDemoOptions.write(options, into: &buf)
             
         }
@@ -28616,6 +28634,25 @@ public func modelLabel(harness: String, model: String) -> String  {
 })
 }
 /**
+ * Pair this phone with a self-hosted edge from a `zeron://pair?v=2` link:
+ * checks the edge's pin, makes and registers a new device key, and proves it
+ * with one token exchange. Persist the returned `DeviceKey` credentials.
+ */
+public func pairSelfhostDevice(edgeUrl: String, code: String, expectedPin: String, deviceName: String, platform: String)async throws  -> Credentials  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_func_pair_selfhost_device(FfiConverterString.lower(edgeUrl),FfiConverterString.lower(code),FfiConverterString.lower(expectedPin),FfiConverterString.lower(deviceName),FfiConverterString.lower(platform)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCredentials_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+/**
  * `code`/`state` (or the provider error) of a `zeron://callback?…` URL.
  */
 public func parseAuthCallback(url: String) -> AuthCallback?  {
@@ -28930,6 +28967,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_model_label() != 26905) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_func_pair_selfhost_device() != 50800) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_func_parse_auth_callback() != 22318) {

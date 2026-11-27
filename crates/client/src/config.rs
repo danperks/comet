@@ -69,6 +69,18 @@ pub enum Credentials {
     },
     /// `AUTH_MODE=dev` edge: the bearer is `userId@orgId`.
     Dev { user_id: String, org_id: String },
+    /// Self-hosted edge with device keys (`AUTH_MODE=device-keys`, or the
+    /// `none` transition): this device's own Ed25519 key, traded for
+    /// short-lived `zd1.*` bearers ([`crate::auth::pair_device_key`]).
+    DeviceKey {
+        user_id: String,
+        org_id: String,
+        device_id: String,
+        /// PKCS#8 v2 document of the key pair, standard base64.
+        private_key_pkcs8_b64: String,
+        /// The edge's `edgePin` when it was paired.
+        edge_pin: String,
+    },
     /// Fully offline, deterministic dataset with a simulated host.
     Demo(DemoOptions),
 }
@@ -80,14 +92,18 @@ impl Credentials {
 
     pub fn org_id(&self) -> &str {
         match self {
-            Credentials::WorkOs { org_id, .. } | Credentials::Dev { org_id, .. } => org_id,
+            Credentials::WorkOs { org_id, .. }
+            | Credentials::Dev { org_id, .. }
+            | Credentials::DeviceKey { org_id, .. } => org_id,
             Credentials::Demo(_) => "demo",
         }
     }
 
     pub fn user_id(&self) -> &str {
         match self {
-            Credentials::WorkOs { user_id, .. } | Credentials::Dev { user_id, .. } => user_id,
+            Credentials::WorkOs { user_id, .. }
+            | Credentials::Dev { user_id, .. }
+            | Credentials::DeviceKey { user_id, .. } => user_id,
             Credentials::Demo(_) => "demo",
         }
     }

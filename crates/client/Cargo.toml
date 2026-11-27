@@ -33,6 +33,7 @@ tracing.workspace = true
 reqwest.workspace = true
 sha2.workspace = true
 base64 = "0.22"
+ring = "0.17"
 async-trait.workspace = true
 
 [dev-dependencies]

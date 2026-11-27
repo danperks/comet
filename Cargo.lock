@@ -9121,6 +9121,7 @@ dependencies = [
  "futures",
  "loro",
  "reqwest",
+ "ring",
  "serde",
  "serde_json",
  "sha2",
