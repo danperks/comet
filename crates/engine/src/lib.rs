@@ -39,6 +39,7 @@ pub fn build_id() -> &'static str {
     })
 }
 pub mod auth;
+pub mod browser_proxy;
 mod change_request_store;
 pub mod change_requests;
 mod chat2_checkpoint;
@@ -473,6 +474,10 @@ impl EngineCore {
         previews.serve_streams(
             terminals::link::SERVICE_PREFIX,
             Arc::new(terminals::link::Service::new(terminals.clone())),
+        );
+        previews.serve_streams(
+            browser_proxy::SERVICE_PREFIX,
+            Arc::new(browser_proxy::Service::new()),
         );
         let uploads = Uploads::from_root_with_fallback(
             profile.uploads_root(),

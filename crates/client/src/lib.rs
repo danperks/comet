@@ -27,6 +27,7 @@
 pub mod agents;
 pub mod attachments;
 pub mod auth;
+pub mod browser_proxy;
 pub mod catalog;
 mod client;
 pub mod cloud;
@@ -54,6 +55,7 @@ pub mod terminal;
 pub mod turn_recovery;
 pub mod workspace;
 
+pub use browser_proxy::BrowserProxyInfo;
 pub use client::agent_notify;
 pub use client::host_bridge;
 pub use client::{Client, NewSession, PRELOAD_CAP, PushPrefs, SessionTarget, WARM_SESSION_CAP};

@@ -1171,3 +1171,21 @@ pub struct PushPrefs {
     pub input: bool,
     pub failed: bool,
 }
+
+/// Loopback SOCKS5 proxy endpoint and per-session credentials for proxied browsing.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BrowserProxyInfo {
+    pub port: u16,
+    pub username: String,
+    pub password: String,
+}
+
+impl From<zc::BrowserProxyInfo> for BrowserProxyInfo {
+    fn from(info: zc::BrowserProxyInfo) -> Self {
+        Self {
+            port: info.port,
+            username: info.username,
+            password: info.password,
+        }
+    }
+}

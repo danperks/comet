@@ -625,6 +625,26 @@ impl CoreClient {
     pub fn on_background_idle(&self) {
         self.client.on_background_idle();
     }
+
+    // ── proxied browsing ───────────────────────────────────────────────────
+
+    /// Start (or retarget) the loopback SOCKS5 proxy for proxied browsing
+    /// through `device_id`. Returns the loopback port and per-session auth.
+    pub async fn start_browser_proxy(&self, device_id: String) -> CoreResult<BrowserProxyInfo> {
+        let client = self.client.clone();
+        let info = on_runtime(async move { client.start_browser_proxy(device_id).await }).await?;
+        Ok(info.into())
+    }
+
+    /// Switch the running browser proxy to route new connections through `device_id`.
+    pub fn set_browser_proxy_device(&self, device_id: String) {
+        self.client.set_browser_proxy_device(device_id);
+    }
+
+    /// Stop the loopback SOCKS5 proxy and release its direct-connection lease.
+    pub fn stop_browser_proxy(&self) {
+        self.client.stop_browser_proxy();
+    }
 }
 
 // ── static helpers ─────────────────────────────────────────────────────────

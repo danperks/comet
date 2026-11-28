@@ -3,6 +3,7 @@
 
 mod support;
 
+mod browser_proxy;
 mod cloud_attachments;
 mod companions;
 mod demo;

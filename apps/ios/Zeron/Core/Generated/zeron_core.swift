@@ -1809,6 +1809,11 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func sessionRow(chatId: String)  -> SessionRow?
     
     /**
+     * Switch the running browser proxy to route new connections through `device_id`.
+     */
+    func setBrowserProxyDevice(deviceId: String) 
+    
+    /**
      * OS network path: `false` only for a definitive "unsatisfied".
      */
     func setNetworkOnline(online: Bool) 
@@ -1832,6 +1837,17 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
      * or wake it now (`None`). Synced: every device shows it asleep.
      */
     func sleepSession(chatId: String, untilMs: Int64?) throws 
+    
+    /**
+     * Start (or retarget) the loopback SOCKS5 proxy for proxied browsing
+     * through `device_id`. Returns the loopback port and per-session auth.
+     */
+    func startBrowserProxy(deviceId: String) async throws  -> BrowserProxyInfo
+    
+    /**
+     * Stop the loopback SOCKS5 proxy and release its direct-connection lease.
+     */
+    func stopBrowserProxy() 
     
     /**
      * Stop waiting on the background processes a chat's agent said it
@@ -2896,6 +2912,18 @@ open func sessionRow(chatId: String) -> SessionRow?  {
 }
     
     /**
+     * Switch the running browser proxy to route new connections through `device_id`.
+     */
+open func setBrowserProxyDevice(deviceId: String)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_set_browser_proxy_device(
+            self.uniffiCloneHandle(),
+        FfiConverterString.lower(deviceId),uniffiCallStatus
+    )
+}
+}
+    
+    /**
      * OS network path: `false` only for a definitive "unsatisfied".
      */
 open func setNetworkOnline(online: Bool)  {try! rustCall() {
@@ -2961,6 +2989,37 @@ open func sleepSession(chatId: String, untilMs: Int64?)throws   {try rustCallWit
             self.uniffiCloneHandle(),
         FfiConverterString.lower(chatId),
         FfiConverterOptionInt64.lower(untilMs),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * Start (or retarget) the loopback SOCKS5 proxy for proxied browsing
+     * through `device_id`. Returns the loopback port and per-session auth.
+     */
+open func startBrowserProxy(deviceId: String)async throws  -> BrowserProxyInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_start_browser_proxy(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeBrowserProxyInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Stop the loopback SOCKS5 proxy and release its direct-connection lease.
+     */
+open func stopBrowserProxy()  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_stop_browser_proxy(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 }
 }
@@ -10670,6 +10729,67 @@ public func FfiConverterTypeBoxPrim_lift(_ buf: RustBuffer) throws -> BoxPrim {
 #endif
 public func FfiConverterTypeBoxPrim_lower(_ value: BoxPrim) -> RustBuffer {
     return FfiConverterTypeBoxPrim.lower(value)
+}
+
+
+/**
+ * Loopback SOCKS5 proxy endpoint and per-session credentials for proxied browsing.
+ */
+public struct BrowserProxyInfo: Equatable, Hashable {
+    public var port: UInt16
+    public var username: String
+    public var password: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(port: UInt16, username: String, password: String) {
+        self.port = port
+        self.username = username
+        self.password = password
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension BrowserProxyInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBrowserProxyInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BrowserProxyInfo {
+        return
+            try BrowserProxyInfo(
+                port: FfiConverterUInt16.read(from: &buf), 
+                username: FfiConverterString.read(from: &buf), 
+                password: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: BrowserProxyInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt16.write(value.port, into: &buf)
+        FfiConverterString.write(value.username, into: &buf)
+        FfiConverterString.write(value.password, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBrowserProxyInfo_lift(_ buf: RustBuffer) throws -> BrowserProxyInfo {
+    return try FfiConverterTypeBrowserProxyInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBrowserProxyInfo_lower(_ value: BrowserProxyInfo) -> RustBuffer {
+    return FfiConverterTypeBrowserProxyInfo.lower(value)
 }
 
 
@@ -29351,6 +29471,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_session_row() != 25851) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_set_browser_proxy_device() != 31406) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zeron_mobile_checksum_method_coreclient_set_network_online() != 33835) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -29367,6 +29490,12 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_sleep_session() != 47154) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_start_browser_proxy() != 57544) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_stop_browser_proxy() != 14763) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_stop_waiting() != 28732) {

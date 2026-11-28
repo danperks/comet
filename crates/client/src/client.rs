@@ -106,6 +106,8 @@ pub(crate) struct ClientInner {
     pub(crate) remote_terminals: zeron_term_link::remote::RemoteTerminals,
     /// Wakes terminal streams waiting to reconnect (foreground, network back).
     pub(crate) terminals_wake: Arc<tokio::sync::Notify>,
+    /// Loopback SOCKS5 proxy for proxied browsing (started on demand).
+    pub(crate) browser_proxy: Mutex<Option<crate::browser_proxy::BrowserProxyHandle>>,
     /// When the app last went to the background.
     backgrounded_at: Mutex<Option<std::time::Instant>>,
     /// Timer ticks so far (see `REDERIVE_TICKS`).
@@ -875,6 +877,7 @@ impl Client {
             cloud_stages: Mutex::new(Default::default()),
             remote_terminals: Default::default(),
             terminals_wake: Arc::new(tokio::sync::Notify::new()),
+            browser_proxy: Mutex::new(None),
             backgrounded_at: Mutex::new(None),
             ticks: AtomicU64::new(0),
             credentials: credentials.clone(),
@@ -953,6 +956,7 @@ impl Client {
 
     /// Stop every background task (sign-out). Snapshots stay readable.
     pub fn shutdown(&self) {
+        self.stop_browser_proxy();
         match self.inner.backend() {
             Backend::Demo(demo) => demo.stop(),
             Backend::Live(live) => {
