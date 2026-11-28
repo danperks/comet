@@ -706,6 +706,86 @@ extension SessionListController: UICollectionViewDragDelegate, UICollectionViewD
     }
 }
 
+/// Branded navigation bar title for `SessionsViewController`: the Zeron mark
+/// beside `"Zeron"`, styled for both light/dark modes and compact/split bars.
+final class SessionsTitleView: UIStackView {
+    /// `zeron-logo.svg` sits on a 780×780 square canvas whose 5×3 dot matrix
+    /// spans ~52.7% of the vertical height (y = 184.5..595.5) and ~89.3% of the
+    /// horizontal width (x = 41.8..738.2). At 22×22pt the visible mark is
+    /// ~19.6×11.6pt, matching 17pt Geist-SemiBold's 12.1pt cap height cleanly.
+    static let baseMarkSide: CGFloat = 22
+    static let maxMarkSide: CGFloat = 30
+    static let markSpacing: CGFloat = 6
+
+    let markView = UIImageView(image: CloudUI.zeronMark)
+    let titleLabel = UILabel()
+    private let markWidth: NSLayoutConstraint
+    private let markHeight: NSLayoutConstraint
+    private var appliedSide: CGFloat = 0
+    private var appliedFontSize: CGFloat = 0
+
+    override init(frame: CGRect) {
+        let initialSide = Self.markSide()
+        markWidth = markView.widthAnchor.constraint(equalToConstant: initialSide)
+        markHeight = markView.heightAnchor.constraint(equalToConstant: initialSide)
+        super.init(frame: frame)
+        axis = .horizontal
+        alignment = .center
+        spacing = Self.markSpacing
+
+        markView.contentMode = .scaleAspectFit
+        markView.tintColor = Palette.text
+        markView.translatesAutoresizingMaskIntoConstraints = false
+        markView.isAccessibilityElement = false
+        markView.setContentHuggingPriority(.required, for: .horizontal)
+        markView.setContentCompressionResistancePriority(.required, for: .horizontal)
+        markView.setContentHuggingPriority(.required, for: .vertical)
+        markView.setContentCompressionResistancePriority(.required, for: .vertical)
+
+        titleLabel.text = "Zeron"
+        titleLabel.textColor = Palette.text
+        titleLabel.lineBreakMode = .byTruncatingTail
+        titleLabel.setContentHuggingPriority(.required, for: .horizontal)
+        titleLabel.accessibilityLabel = "Zeron"
+        titleLabel.accessibilityTraits = [.staticText, .header]
+
+        addArrangedSubview(markView)
+        addArrangedSubview(titleLabel)
+        NSLayoutConstraint.activate([markWidth, markHeight])
+
+        accessibilityLabel = "Zeron"
+        accessibilityTraits = .header
+        accessibilityIdentifier = "sessions-title"
+
+        applyTypography()
+        registerForTraitChanges([UITraitPreferredContentSizeCategory.self]) { (self: SessionsTitleView, _) in
+            self.applyTypography()
+        }
+    }
+
+    required init(coder: NSCoder) { fatalError() }
+
+    static func markSide() -> CGFloat {
+        min(maxMarkSide, TypeScale.size(baseMarkSide))
+    }
+
+    private func applyTypography() {
+        let side = Self.markSide()
+        let font = Fonts.ui(.sansSemibold, 17)
+        guard side != appliedSide || font.pointSize != appliedFontSize else { return }
+        let updating = appliedSide != 0
+        appliedSide = side
+        appliedFontSize = font.pointSize
+        titleLabel.font = font
+        markWidth.constant = side
+        markHeight.constant = side
+        if updating {
+            invalidateIntrinsicContentSize()
+        }
+        bounds.size = systemLayoutSizeFitting(UIView.layoutFittingCompressedSize)
+    }
+}
+
 /// Front page, laid out like the desktop sidebar: Pinned and the user's
 /// sections inline as foldable groups, then everything else under Recent.
 /// Fold state persists; long-press a header for its actions.
@@ -729,8 +809,11 @@ class SessionsViewController: SessionListController {
         backdrop.addSubview(wallpaper)
         collectionView.backgroundView = backdrop
         title = "Zeron"
-        // A large title on the same row as the trailing icons.
-        navigationItem.largeTitleDisplayMode = .inline
+        // `.never` lets UIKit display `titleView` on the navigation bar's
+        // single row (`.inline` replaces it with a text-only large title while
+        // `prefersLargeTitles` is enabled on the stack for pushed folders).
+        navigationItem.largeTitleDisplayMode = .never
+        navigationItem.titleView = SessionsTitleView()
         let filter = UIBarButtonItem(image: UIImage(systemName: "line.3.horizontal.decrease"), menu: optionsMenu())
         filter.accessibilityIdentifier = "sessions-options"
         filter.accessibilityLabel = "Filter and organize"
