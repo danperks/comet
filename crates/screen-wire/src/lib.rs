@@ -12,6 +12,9 @@
 //!   them itself (QUIC stream or length-prefixed TCP) — this crate only
 //!   defines the message bodies.
 //!
+//! When no direct path exists, both kinds ride the edge's WebSocket relay
+//! instead, tagged by [`RelayFrame`], with whole frames in place of fragments.
+//!
 //! All integers are big-endian. No serde, no allocation surprises: every
 //! layout is written out by hand so the Swift mirror stays trivial.
 
@@ -19,12 +22,14 @@ mod abr;
 mod control;
 mod input;
 mod pump;
+mod relay;
 mod video;
 
 pub use abr::{AbrController, AbrSettings, AbrSignals, BitrateChangeReason, BitrateUpdate};
 pub use control::{ControlMessage, WireCodec, WireConfig};
 pub use input::{InputBatch, InputEvent, PointerButton, modifiers};
 pub use pump::InputPump;
+pub use relay::{RelayFrame, RelayVideoFrame};
 pub use video::{
     AssembledFrame, Feedback, Fragmenter, Reassembler, ReassemblyStats, VideoFragment,
 };

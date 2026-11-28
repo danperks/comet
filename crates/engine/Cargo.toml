@@ -49,6 +49,8 @@ psl = "2"
 libc.workspace = true
 gethostname.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
+# The screen-share edge relay (screen/relay.rs).
+tokio-tungstenite.workspace = true
 sha2.workspace = true
 reqwest.workspace = true
 # A large chat2 checkpoint sent in parts, sliced from one buffer.

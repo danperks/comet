@@ -50,6 +50,7 @@ export default defineConfig({
           TEST_LOG: { className: "TestLogRoom", useSQLite: true },
           CHAT_ROOMS: { className: "ChatRoom", useSQLite: true },
           PREVIEW_ROOMS: { className: "PreviewRoom", useSQLite: true },
+          SCREEN_RELAY: { className: "ScreenRelayRoom", useSQLite: true },
           REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
           CLOUD_ACCOUNTS: { className: "CloudAccount", useSQLite: true },
           CLOUD_INDEX: { className: "CloudIndex", useSQLite: true },

@@ -531,6 +531,9 @@ enum ScreenWire {
         /// Viewer asks the host to force an IDR — sent on attach and after a
         /// stretch of undecodable frames.
         case keyframeRequest
+        /// Viewer → host over the relay, which has no COMETSCR handshake: the
+        /// session token from the SDP.
+        case hello(token: String)
 
         func encode() -> Data {
             switch self {
@@ -558,6 +561,11 @@ enum ScreenWire {
                 return out
             case .keyframeRequest:
                 return Data([4])
+            case let .hello(token):
+                var out = Data(capacity: 1 + token.utf8.count)
+                out.append(5)
+                out.append(contentsOf: Array(token.utf8))
+                return out
             }
         }
 
@@ -594,6 +602,98 @@ enum ScreenWire {
                 return .error(String(decoding: reader.rest(), as: UTF8.self))
             case 4:
                 return .keyframeRequest
+            case 5:
+                guard let token = String(data: reader.rest(), encoding: .utf8) else { return nil }
+                return .hello(token: token)
+            default:
+                return nil
+            }
+        }
+    }
+
+    // MARK: - Relay framing (WebSocket, either direction)
+
+    static let relayControl: UInt8 = 0x01
+    static let relayDatagram: UInt8 = 0x02
+    static let relayVideo: UInt8 = 0x03
+    /// Stamped by the edge's relay room (viewer count, to the host only).
+    static let relayPresence: UInt8 = 0x10
+    /// Tag + frameId + pts + flags + codec + width + height.
+    static let relayVideoHeaderLength = 1 + 8 + 8 + 1 + 1 + 4 + 4
+
+    /// A whole access unit: a WebSocket message needs no fragmenting.
+    struct RelayVideoFrame {
+        var frameId: UInt64
+        var ptsMicros: UInt64
+        var keyframe: Bool
+        var codec: Codec
+        var width: UInt32
+        var height: UInt32
+        var data: Data
+    }
+
+    /// One binary relay message. Datagram bodies stay raw so the existing
+    /// datagram decoders (probes, cursor, feedback, input) read them.
+    enum RelayFrame {
+        case control(ControlMessage)
+        case datagram(Data)
+        case video(RelayVideoFrame)
+        case presence(viewers: UInt32)
+
+        func encode() -> Data {
+            switch self {
+            case let .control(message):
+                return Data([ScreenWire.relayControl]) + message.encode()
+            case let .datagram(datagram):
+                return Data([ScreenWire.relayDatagram]) + datagram
+            case let .video(frame):
+                var out = Data(capacity: ScreenWire.relayVideoHeaderLength + frame.data.count)
+                out.append(ScreenWire.relayVideo)
+                out.appendBigEndian(frame.frameId)
+                out.appendBigEndian(frame.ptsMicros)
+                out.append(frame.keyframe ? 1 : 0)
+                out.append(frame.codec.rawValue)
+                out.appendBigEndian(frame.width)
+                out.appendBigEndian(frame.height)
+                out.append(frame.data)
+                return out
+            case let .presence(viewers):
+                var out = Data([ScreenWire.relayPresence])
+                out.appendBigEndian(viewers)
+                return out
+            }
+        }
+
+        static func decode(_ data: Data) -> RelayFrame? {
+            var reader = WireReader(data)
+            switch reader.u8() {
+            case ScreenWire.relayControl:
+                return ControlMessage.decode(reader.rest()).map(RelayFrame.control)
+            case ScreenWire.relayDatagram:
+                let body = reader.rest()
+                return body.isEmpty ? nil : .datagram(body)
+            case ScreenWire.relayVideo:
+                guard data.count <= ScreenWire.relayVideoHeaderLength + ScreenWire.maxFrameLength,
+                      let frameId = reader.u64(),
+                      let pts = reader.u64(),
+                      let flags = reader.u8(),
+                      let rawCodec = reader.u8(),
+                      let codec = Codec(rawValue: rawCodec),
+                      let width = reader.u32(),
+                      let height = reader.u32()
+                else { return nil }
+                return .video(RelayVideoFrame(
+                    frameId: frameId,
+                    ptsMicros: pts,
+                    keyframe: flags & 1 != 0,
+                    codec: codec,
+                    width: width,
+                    height: height,
+                    data: reader.rest()
+                ))
+            case ScreenWire.relayPresence:
+                guard let viewers = reader.u32(), reader.isEmpty else { return nil }
+                return .presence(viewers: viewers)
             default:
                 return nil
             }

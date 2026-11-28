@@ -1,4 +1,6 @@
-//! One encode, N P2P viewers. Video never enters DeviceRoom.
+//! One encode, N P2P viewers. Video never enters DeviceRoom; it reaches the
+//! edge only through a share's relay room, and only while a viewer that could
+//! not dial directly is in it ([`super::relay`]).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
@@ -22,7 +24,7 @@ use zeron_computer::{ComputerError, RemoteInput, RemoteModifiers};
 use zeron_proto::screen::{
     CandidateKind, ListDisplaysResult, QuicOffer, ScreenCapability, ScreenDisplay,
     ScreenPermission, ScreenRole, ScreenSnapshot, ScreenStart, ScreenViewport,
-    ScreenVirtualDisplay, SessionDescription, SocketCandidate, encode_screen_sdp,
+    ScreenVirtualDisplay, SessionDescription, SocketCandidate, encode_screen_sdp_relayed,
 };
 use zeron_screen_wire::{
     AbrController, AbrSettings, BitrateUpdate, ControlMessage, Datagram, Feedback, Fragmenter,
@@ -31,6 +33,7 @@ use zeron_screen_wire::{
 
 use super::media::{self, MediaMessage};
 use super::quic;
+use super::relay::{self, HostRelay, RelaySlot};
 use super::stun;
 
 #[derive(Clone)]
@@ -45,6 +48,9 @@ pub struct ScreenHub {
     virtual_display_slot: Arc<Mutex<()>>,
     /// Where shares' displays come from, and how a monitor is pointed at one.
     displays: Arc<dyn DisplaySystem>,
+    /// This engine's edge: when set, every share also waits in a relay room
+    /// for viewers that cannot reach it directly.
+    relay: RelaySlot,
 }
 
 struct HubState {
@@ -647,6 +653,11 @@ impl ScreenHub {
     /// A hub whose sessions inject viewer input only while `input_allowed`.
     #[must_use]
     pub fn gated(input_allowed: Arc<AtomicBool>) -> Self {
+        Self::gated_relayed(input_allowed, RelaySlot::default())
+    }
+
+    /// [`Self::gated`], offering the edge relay once `relay` holds an edge.
+    pub(crate) fn gated_relayed(input_allowed: Arc<AtomicBool>, relay: RelaySlot) -> Self {
         Self {
             inner: Arc::new(Mutex::new(HubState {
                 preview: None,
@@ -655,6 +666,7 @@ impl ScreenHub {
             input_allowed,
             virtual_display_slot: Arc::default(),
             displays: Arc::new(SystemDisplays),
+            relay,
         }
     }
 
@@ -849,7 +861,7 @@ impl ScreenHub {
             .local_addr()
             .map_err(|e| CaptureError::Worker(e.to_string()))?
             .port();
-        let quic_host = match quic::start_host(local_port) {
+        let quic_host = match quic::start_host(local_port).await {
             Ok(host) => Some(host),
             Err(err) => {
                 tracing::warn!(error = %err, "screen quic listener unavailable, tcp only");
@@ -859,17 +871,26 @@ impl ScreenHub {
         let quic_offer = quic_host.as_ref().map(|host| QuicOffer {
             port: host.port,
             cert_sha256_hex: host.cert_sha256_hex.clone(),
+            srflx: host.srflx,
         });
+        if let Some(srflx) = quic_host.as_ref().and_then(|host| host.srflx) {
+            stun::remember_reflexive(*srflx.ip());
+        }
 
         let session_id = crate::new_id();
         let token = crate::new_id();
         let candidates = gather_candidates(local_port).await;
-        let sdp = encode_screen_sdp(
+        let relay = relay::current(&self.relay).and_then(|config| {
+            let url = config.session_url(&session_id)?;
+            Some((url, config.tokens()))
+        });
+        let sdp = encode_screen_sdp_relayed(
             &session_id,
             &token,
             local_port,
             quic_offer.as_ref(),
             &candidates,
+            relay.as_ref().map(|(url, _)| url.as_str()),
         );
         let (fan_tx, _) = broadcast::channel(16);
         let (frame_tx, frame_rx) = watch::channel(None);
@@ -886,6 +907,7 @@ impl ScreenHub {
             stream,
             listener,
             quic_host.map(|host| host.endpoint),
+            relay,
             token.clone(),
             fan_tx.clone(),
             frame_tx,
@@ -1526,6 +1548,7 @@ fn spawn_session(
     mut stream: zeron_capture::CaptureStream,
     listener: TcpListener,
     quic_endpoint: Option<quinn::Endpoint>,
+    relay: Option<(String, Arc<dyn zeron_rpc::TokenSource>)>,
     token: String,
     fans: broadcast::Sender<FanEvent>,
     frame_slot: watch::Sender<Option<EncodedVideoFrame>>,
@@ -1556,6 +1579,19 @@ fn spawn_session(
         let mut viewers = HashMap::<String, ViewerFeedbackState>::new();
         let mut aggregate_report_id = 0_u64;
         let mut unwatched = Unwatched::default();
+        let relay_stop = tokio_util::sync::CancellationToken::new();
+        if let Some((url, tokens)) = relay {
+            tokio::spawn(relay::run_host(HostRelay {
+                url,
+                tokens,
+                token: token.clone(),
+                fans: fans.subscribe(),
+                frames: frame_slot.subscribe(),
+                config: shared_config.clone(),
+                signals: signal_tx.clone(),
+                stop: relay_stop.clone(),
+            }));
+        }
         loop {
             tokio::select! {
                 _ = stop.recv() => break,
@@ -1844,6 +1880,7 @@ fn spawn_session(
         }
         // Before the teardown awaits: the hub must not hand out this session.
         stop.close();
+        relay_stop.cancel();
         if let Some(endpoint) = quic_endpoint {
             endpoint.close(0u32.into(), b"session over");
         }
@@ -3229,7 +3266,7 @@ mod tests {
 
     #[tokio::test]
     async fn acked_keyframe_is_not_resent() {
-        let host = quic::start_host(0).expect("quic host");
+        let host = quic::start_host_probing(0, None).await.expect("quic host");
         let (fans_tx, _) = broadcast::channel::<FanEvent>(8);
         let (frame_tx, frame_rx) = watch::channel::<Option<EncodedVideoFrame>>(None);
         let (signal_tx, mut signal_rx) = mpsc::channel::<ViewerSignal>(64);

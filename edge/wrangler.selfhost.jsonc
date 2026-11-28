@@ -27,14 +27,16 @@
       { "name": "DEVICE_ROOMS", "class_name": "DeviceRoom" },
       { "name": "PREVIEW_ROOMS", "class_name": "PreviewRoom" },
       { "name": "REGISTRY_ROOMS", "class_name": "RegistryRoom" },
-      { "name": "CHAT_ROOMS", "class_name": "ChatRoom" }
+      { "name": "CHAT_ROOMS", "class_name": "ChatRoom" },
+      { "name": "SCREEN_RELAY", "class_name": "ScreenRelayRoom" }
     ]
   },
   "migrations": [
     { "tag": "v1", "new_sqlite_classes": ["SessionRoom", "DeviceRoom"] },
     { "tag": "v2", "new_sqlite_classes": ["RegistryRoom"] },
     { "tag": "v3", "new_sqlite_classes": ["ChatRoom"] },
-    { "tag": "v4", "new_sqlite_classes": ["PreviewRoom"] }
+    { "tag": "v4", "new_sqlite_classes": ["PreviewRoom"] },
+    { "tag": "v7", "new_sqlite_classes": ["ScreenRelayRoom"] }
   ],
   "r2_buckets": [
     {

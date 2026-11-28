@@ -37,6 +37,7 @@
  *   GET  /device/:deviceId/sidecar/:name
  *   POST /device/:deviceId/sidecar/:name
  *   GET  /device/:deviceId/status
+ *   GET  /screen/:sessionId/ws?role=host|viewer — screen-share relay fallback (screen-relay-room.ts)
  *   PUT  /blob/:chatId/:partId        — tool-output sidecar (chat2-sync A2)
  *   GET  /blob/:chatId/:partId
  *   PUT|GET|HEAD|DELETE /blob/:chatId/attachments/:uploadId — attachment bytes
@@ -89,6 +90,7 @@ import { previewRoute } from "./preview-route";
 import { modelListRoute } from "./model-list";
 import { releaseRoute } from "./releases";
 import { PreviewRoom } from "./preview-room";
+import { ScreenRelayRoom, screenRelayRoute } from "./screen-relay-room";
 import { DeviceRoom } from "./device-room";
 import { RegistryRoom } from "./registry-room";
 import { ChatRoom } from "./chat-room";
@@ -114,7 +116,7 @@ import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import installSh from "./install.sh";
 
-export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, CloudAccount, CloudIndex, UserDirectory };
+export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, ScreenRelayRoom, CloudAccount, CloudIndex, UserDirectory };
 export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -232,6 +234,8 @@ export default {
 
     const preview = previewRoute(request, env, auth);
     if (preview) return preview;
+    const screenRelay = screenRelayRoute(request, env, auth, url);
+    if (screenRelay) return screenRelay;
 
     // ── session rooms ───────────────────────────────────────────────────────
     if (parts[0] === "session" && parts[1] && ID_RE.test(parts[1]) && parts[2] === "ws") {

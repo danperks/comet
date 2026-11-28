@@ -1,5 +1,6 @@
-//! Viewer-side P2P dial: try ICE candidates, never fall back to the edge.
-//! QUIC (offered in the SDP) is preferred; plaintext TCP is the fallback.
+//! Viewer-side dial: QUIC to the offered candidates first (the host's own
+//! STUN mapping included), then the edge relay the SDP names, then the
+//! private-network plaintext TCP fallback.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
@@ -16,6 +17,7 @@ use zeron_screen_wire::{
 use super::host::FanEvent;
 use super::media::{self, MediaMessage};
 use super::quic;
+use super::relay::{self, RelaySlot};
 
 #[derive(Debug, Clone)]
 pub struct ScreenFrame {
@@ -32,8 +34,8 @@ pub struct ViewSession {
     /// decoding [`Self::frames`].
     pub pixels: watch::Receiver<Option<PixelFrame>>,
     pub status: watch::Receiver<ViewStatus>,
-    /// Remote-control events toward the host. Live only on QUIC views —
-    /// elsewhere (TCP fallback, same-process views) the receiving end is
+    /// Remote-control events toward the host. Live only on QUIC and relay
+    /// views — elsewhere (TCP fallback, same-process views) the receiving end is
     /// dropped and [`InputSender::is_live`] reports it, so the UI can skip
     /// wiring pointer/key handlers entirely.
     pub input: InputSender,
@@ -70,12 +72,12 @@ pub struct ViewerPressure {
 }
 
 #[derive(Debug, Clone, Copy, Default)]
-struct PressureSnapshot {
-    decode_dropped: u32,
-    render_dropped: u32,
-    queue_dropped: u32,
-    decode_latency_micros: u32,
-    keyframe_requested: bool,
+pub(super) struct PressureSnapshot {
+    pub(super) decode_dropped: u32,
+    pub(super) render_dropped: u32,
+    pub(super) queue_dropped: u32,
+    pub(super) decode_latency_micros: u32,
+    pub(super) keyframe_requested: bool,
 }
 
 impl ViewerPressure {
@@ -112,7 +114,7 @@ impl ViewerPressure {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
-    fn publish_link(&self, stats: LinkStats) {
+    pub(super) fn publish_link(&self, stats: LinkStats) {
         *self
             .inner
             .link
@@ -120,7 +122,7 @@ impl ViewerPressure {
             .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(stats);
     }
 
-    fn drain(&self) -> PressureSnapshot {
+    pub(super) fn drain(&self) -> PressureSnapshot {
         PressureSnapshot {
             decode_dropped: take_u64_as_u32(&self.inner.decode_dropped),
             render_dropped: take_u64_as_u32(&self.inner.render_dropped),
@@ -139,7 +141,7 @@ fn take_u64_as_u32(counter: &AtomicU64) -> u32 {
 }
 
 /// Queue of viewer input toward the host. Events are coalesced and flushed
-/// as one datagram per 60 Hz tick by the view task; see
+/// as one batch per 60 Hz tick by the view task; see
 /// [`zeron_screen_wire::InputPump`].
 #[derive(Debug, Clone)]
 pub struct InputSender {
@@ -179,6 +181,8 @@ pub enum ViewStatus {
 #[derive(Clone, Default)]
 pub struct ScreenViews {
     inner: Arc<Mutex<std::collections::HashMap<String, OpenView>>>,
+    /// This engine's edge, for offers that name a relay room.
+    relay: RelaySlot,
 }
 
 struct OpenView {
@@ -199,6 +203,14 @@ impl ScreenViews {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Views that can fall back to the edge relay once `relay` is set.
+    pub(crate) fn with_relay(relay: RelaySlot) -> Self {
+        Self {
+            inner: Arc::default(),
+            relay,
+        }
     }
 
     pub(crate) async fn adopt_fan(
@@ -302,8 +314,10 @@ impl ScreenViews {
                 },
             );
         }
+        let relay = endpoint.relay_url.clone().zip(relay::current(&self.relay));
         tokio::spawn(run_view(
             endpoint,
+            relay,
             frame_tx,
             status_tx,
             input_rx,
@@ -352,8 +366,12 @@ impl ScreenViews {
     }
 }
 
+/// How long direct QUIC gets before an offer with a relay room goes there.
+const RELAY_FALLBACK_AFTER: Duration = Duration::from_secs(2);
+
 async fn run_view(
     endpoint: ScreenEndpoint,
+    relay: Option<(String, relay::RelayConfig)>,
     frames: watch::Sender<Option<ScreenFrame>>,
     status: watch::Sender<ViewStatus>,
     input_rx: mpsc::UnboundedReceiver<InputEvent>,
@@ -361,8 +379,15 @@ async fn run_view(
     mut stop: tokio::sync::mpsc::Receiver<()>,
 ) {
     if let Some(offer) = endpoint.quic.clone() {
+        let budget = if relay.is_some() {
+            RELAY_FALLBACK_AFTER
+        } else {
+            DIAL_TIMEOUT
+        };
         let dialed = tokio::select! {
-            result = dial_quic(&endpoint, &offer) => result,
+            result = tokio::time::timeout(budget, dial_quic(&endpoint, &offer)) => {
+                result.unwrap_or_else(|_| Err("quic connect timed out".into()))
+            }
             _ = stop.recv() => {
                 let _ = status.send(ViewStatus::Stopped);
                 return;
@@ -384,7 +409,38 @@ async fn run_view(
                 return;
             }
             Err(err) => {
-                tracing::debug!(error = %err, "screen quic dial failed, falling back to tcp");
+                tracing::debug!(error = %err, "screen quic dial failed, falling back");
+            }
+        }
+    }
+    let mut input_rx = Some(input_rx);
+    if let Some((relay_url, config)) = relay {
+        let dialed = tokio::select! {
+            result = relay::dial_viewer(&relay_url, &config) => result,
+            _ = stop.recv() => {
+                let _ = status.send(ViewStatus::Stopped);
+                return;
+            }
+        };
+        match dialed {
+            Ok(socket) => {
+                tracing::info!(session = %endpoint.session_id, "screen view on the edge relay");
+                let input_rx = input_rx.take().expect("input not yet handed out");
+                let outcome = relay::run_view(
+                    socket,
+                    &endpoint.token,
+                    frames,
+                    &status,
+                    input_rx,
+                    pressure,
+                    &mut stop,
+                )
+                .await;
+                let _ = status.send(outcome);
+                return;
+            }
+            Err(err) => {
+                tracing::debug!(error = %err, "screen relay dial failed, falling back to tcp");
             }
         }
     }
@@ -519,6 +575,30 @@ async fn dial(endpoint: &ScreenEndpoint) -> Result<TcpStream, String> {
     Err(last)
 }
 
+/// Where the QUIC listener can be reached: every candidate's address at the
+/// offered port, except that the host's public address goes to the port its
+/// own socket's STUN probe saw (the port a NAT actually mapped), and that
+/// mapping is dialed even when no TCP candidate named its address.
+fn quic_targets(endpoint: &ScreenEndpoint, offer: &QuicOffer) -> Vec<std::net::SocketAddr> {
+    let mut targets = Vec::new();
+    for candidate in ordered_candidates(endpoint) {
+        let Ok(ip) = candidate.ip.parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        let port = match offer.srflx {
+            Some(mapped) if std::net::IpAddr::V4(*mapped.ip()) == ip => mapped.port(),
+            _ => offer.port,
+        };
+        targets.push(std::net::SocketAddr::new(ip, port));
+    }
+    if let Some(mapped) = offer.srflx {
+        targets.push(std::net::SocketAddr::V4(mapped));
+    }
+    let mut seen = std::collections::HashSet::new();
+    targets.retain(|addr| seen.insert(*addr));
+    targets
+}
+
 /// Same race as [`dial`], against the offered QUIC port with the pinned
 /// certificate.
 async fn dial_quic(
@@ -526,11 +606,7 @@ async fn dial_quic(
     offer: &QuicOffer,
 ) -> Result<(quinn::Endpoint, quinn::Connection), String> {
     let mut attempts = tokio::task::JoinSet::new();
-    for (rank, candidate) in ordered_candidates(endpoint).into_iter().enumerate() {
-        let addr: std::net::SocketAddr = match format!("{}:{}", candidate.ip, offer.port).parse() {
-            Ok(addr) => addr,
-            Err(_) => continue,
-        };
+    for (rank, addr) in quic_targets(endpoint, offer).into_iter().enumerate() {
         let cert = offer.cert_sha256_hex.clone();
         attempts.spawn(async move {
             tokio::time::sleep(DIAL_STAGGER * rank as u32).await;
@@ -662,7 +738,7 @@ async fn run_quic_view(
                 }
                 Some(ControlMessage::Error(err)) => break ViewStatus::Failed(err),
                 Some(ControlMessage::Goodbye) | None => break ViewStatus::Stopped,
-                Some(ControlMessage::KeyframeRequest) => {}
+                Some(ControlMessage::KeyframeRequest | ControlMessage::Hello { .. }) => {}
             },
             datagram = connection.read_datagram() => match datagram {
                 Ok(bytes) => {
@@ -825,6 +901,68 @@ mod tests {
         );
         let endpoint = parse_screen_sdp(&public_only).unwrap();
         assert!(tcp_candidates(&endpoint).is_empty());
+    }
+
+    #[test]
+    fn quic_dials_the_hosts_own_mapping_for_its_public_address() {
+        use zeron_proto::screen::{CandidateKind, SocketCandidate, encode_screen_sdp};
+        let candidate = |ip: &str, kind| SocketCandidate {
+            ip: ip.into(),
+            port: 4000,
+            kind,
+        };
+        let mut offer = QuicOffer {
+            port: 4001,
+            cert_sha256_hex: "ab".repeat(32),
+            srflx: Some("203.0.113.4:61001".parse().unwrap()),
+        };
+        let sdp = encode_screen_sdp(
+            "s",
+            "t",
+            4000,
+            Some(&offer),
+            &[
+                candidate("192.168.1.20", CandidateKind::Host),
+                candidate("203.0.113.4", CandidateKind::Srflx),
+            ],
+        );
+        let endpoint = parse_screen_sdp(&sdp).unwrap();
+        let targets: Vec<String> = quic_targets(&endpoint, endpoint.quic.as_ref().unwrap())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(targets, ["192.168.1.20:4001", "203.0.113.4:61001"]);
+
+        // A cold TCP STUN cache left no srflx candidate: the mapping alone.
+        let sdp = encode_screen_sdp(
+            "s",
+            "t",
+            4000,
+            Some(&offer),
+            &[candidate("192.168.1.20", CandidateKind::Host)],
+        );
+        let endpoint = parse_screen_sdp(&sdp).unwrap();
+        let targets: Vec<String> = quic_targets(&endpoint, endpoint.quic.as_ref().unwrap())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(targets, ["192.168.1.20:4001", "203.0.113.4:61001"]);
+
+        // An older host: its public address at the listening port, as before.
+        offer.srflx = None;
+        let sdp = encode_screen_sdp(
+            "s",
+            "t",
+            4000,
+            Some(&offer),
+            &[candidate("203.0.113.4", CandidateKind::Srflx)],
+        );
+        let endpoint = parse_screen_sdp(&sdp).unwrap();
+        let targets: Vec<String> = quic_targets(&endpoint, endpoint.quic.as_ref().unwrap())
+            .iter()
+            .map(ToString::to_string)
+            .collect();
+        assert_eq!(targets, ["203.0.113.4:4001"]);
     }
 
     #[test]

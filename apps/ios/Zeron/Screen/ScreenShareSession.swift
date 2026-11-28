@@ -423,7 +423,8 @@ final class ScreenShareSession: Identifiable {
         let videoRenderer = renderer
         videoRenderer.invalidate()
         var openedSessionID: String?
-        let client = ScreenP2PClient {
+        let core = model?.client
+        let client = ScreenP2PClient(bearerProvider: { try? await core?.edgeBearer() }) {
             let metrics = videoRenderer.drainPressureMetrics()
             return ScreenWire.ViewerPressure(
                 decodeDropped: UInt32(clamping: metrics.decodeDroppedFrames),

@@ -1,6 +1,6 @@
 //! RFC 5389 Binding Request against a public STUN server.
 
-use std::net::SocketAddr;
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -20,6 +20,17 @@ const CACHE_TTL: Duration = Duration::from_secs(10 * 60);
 const RACE_BUDGET: Duration = Duration::from_millis(0);
 
 static CACHE: Mutex<Option<(std::net::Ipv4Addr, Instant)>> = Mutex::new(None);
+
+/// How long share start waits for the QUIC socket's own mapping.
+pub const SOCKET_PROBE_BUDGET: Duration = Duration::from_millis(300);
+
+/// Record a mapping learnt elsewhere (the QUIC socket's probe) so the next
+/// share's candidates carry it without a lookup of their own.
+pub fn remember_reflexive(ip: Ipv4Addr) {
+    if let Ok(mut slot) = CACHE.lock() {
+        *slot = Some((ip, Instant::now()));
+    }
+}
 
 /// Server-reflexive IPv4, bounded so it cannot stall share startup: a fresh
 /// cache entry returns immediately, otherwise the lookup gets [`RACE_BUDGET`]
@@ -57,12 +68,7 @@ pub async fn reflexive_ipv4() -> Option<std::net::Ipv4Addr> {
     let sock = tokio::net::UdpSocket::bind("0.0.0.0:0").await.ok()?;
     sock.connect(server).await.ok()?;
 
-    let mut txid = [0u8; 12];
-    getrandom(&mut txid);
-    let mut req = [0u8; 20];
-    req[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
-    req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
-    req[8..20].copy_from_slice(&txid);
+    let (txid, req) = binding_request();
     sock.send(&req).await.ok()?;
 
     let mut buf = [0u8; 512];
@@ -70,10 +76,62 @@ pub async fn reflexive_ipv4() -> Option<std::net::Ipv4Addr> {
         .await
         .ok()?
         .ok()?;
-    parse_mapped_ipv4(&buf[..n], &txid)
+    parse_mapped(&buf[..n], &txid).map(|addr| *addr.ip())
 }
 
-fn parse_mapped_ipv4(buf: &[u8], txid: &[u8; 12]) -> Option<std::net::Ipv4Addr> {
+/// The public address `sock` itself is mapped to, asked of `server` within
+/// `budget`. `sock` is the socket a listener will serve on (the QUIC host's),
+/// so the mapped port is one a peer outside the NAT can actually dial; a
+/// throwaway socket's mapping says nothing about another socket's port.
+///
+/// Leaves `sock` unconnected and non-blocking, ready for
+/// `quinn::Endpoint::new`. `None` on timeout, a lookup failure or a
+/// malformed answer.
+pub async fn mapped_address_of(
+    sock: &std::net::UdpSocket,
+    server: &str,
+    budget: Duration,
+) -> Option<SocketAddrV4> {
+    let deadline = tokio::time::Instant::now() + budget;
+    sock.set_nonblocking(true).ok()?;
+    // A second handle on the same socket: the probe's registration with the
+    // runtime ends with it, and the caller's socket is untouched.
+    let probe = tokio::net::UdpSocket::from_std(sock.try_clone().ok()?).ok()?;
+    tokio::time::timeout_at(deadline, async {
+        let server = tokio::net::lookup_host(server)
+            .await
+            .ok()?
+            .find(SocketAddr::is_ipv4)?;
+        let (txid, req) = binding_request();
+        probe.send_to(&req, server).await.ok()?;
+        let mut buf = [0u8; 512];
+        loop {
+            let (n, from) = probe.recv_from(&mut buf).await.ok()?;
+            // Anything else reaching the socket this early (an eager peer's
+            // first QUIC packet) is not the answer; keep listening.
+            if from == server
+                && let Some(addr) = parse_mapped(&buf[..n], &txid)
+            {
+                return Some(addr);
+            }
+        }
+    })
+    .await
+    .ok()
+    .flatten()
+}
+
+fn binding_request() -> ([u8; 12], [u8; 20]) {
+    let mut txid = [0u8; 12];
+    getrandom(&mut txid);
+    let mut req = [0u8; 20];
+    req[0..2].copy_from_slice(&BINDING_REQUEST.to_be_bytes());
+    req[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+    req[8..20].copy_from_slice(&txid);
+    (txid, req)
+}
+
+fn parse_mapped(buf: &[u8], txid: &[u8; 12]) -> Option<SocketAddrV4> {
     if buf.len() < 20 {
         return None;
     }
@@ -94,12 +152,12 @@ fn parse_mapped_ipv4(buf: &[u8], txid: &[u8; 12]) -> Option<std::net::Ipv4Addr> 
         }
         let value = &buf[start..end];
         if typ == XOR_MAPPED_ADDRESS {
-            if let Some(ip) = xor_mapped_ipv4(value, txid) {
-                return Some(ip);
+            if let Some(addr) = xor_mapped_ipv4(value, txid) {
+                return Some(addr);
             }
         } else if typ == MAPPED_ADDRESS {
-            if let Some(ip) = mapped_ipv4(value) {
-                return Some(ip);
+            if let Some(addr) = mapped_ipv4(value) {
+                return Some(addr);
             }
         }
         i = (end + 3) & !3;
@@ -107,24 +165,29 @@ fn parse_mapped_ipv4(buf: &[u8], txid: &[u8; 12]) -> Option<std::net::Ipv4Addr> 
     None
 }
 
-fn xor_mapped_ipv4(value: &[u8], _txid: &[u8; 12]) -> Option<std::net::Ipv4Addr> {
+/// `family(1) | port(2) | ipv4(4)` after a reserved byte; both the port and
+/// the address are XORed with the magic cookie (RFC 5389 §15.2).
+fn xor_mapped_ipv4(value: &[u8], _txid: &[u8; 12]) -> Option<SocketAddrV4> {
     if value.len() < 8 || value[1] != 0x01 {
         return None;
     }
     let cookie = MAGIC_COOKIE.to_be_bytes();
+    let port = u16::from_be_bytes([value[2] ^ cookie[0], value[3] ^ cookie[1]]);
     let a = value[4] ^ cookie[0];
     let b = value[5] ^ cookie[1];
     let c = value[6] ^ cookie[2];
     let d = value[7] ^ cookie[3];
-    Some(std::net::Ipv4Addr::new(a, b, c, d))
+    Some(SocketAddrV4::new(Ipv4Addr::new(a, b, c, d), port))
 }
 
-fn mapped_ipv4(value: &[u8]) -> Option<std::net::Ipv4Addr> {
+fn mapped_ipv4(value: &[u8]) -> Option<SocketAddrV4> {
     if value.len() < 8 || value[1] != 0x01 {
         return None;
     }
-    Some(std::net::Ipv4Addr::new(
-        value[4], value[5], value[6], value[7],
+    let port = u16::from_be_bytes([value[2], value[3]]);
+    Some(SocketAddrV4::new(
+        Ipv4Addr::new(value[4], value[5], value[6], value[7]),
+        port,
     ))
 }
 
@@ -137,7 +200,7 @@ fn getrandom(buf: &mut [u8]) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -146,13 +209,14 @@ mod tests {
         let mut msg = vec![0u8; 20];
         msg[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
         msg[8..20].copy_from_slice(&txid);
-        // XOR-MAPPED-ADDRESS: family IPv4, port unused, 192.0.2.1 xored
+        // XOR-MAPPED-ADDRESS: family IPv4, port 54321, 192.0.2.1 xored
         let cookie = MAGIC_COOKIE.to_be_bytes();
+        let port = 54321u16.to_be_bytes();
         let mut attr = vec![
             0,
             0x01,
-            0,
-            0,
+            port[0] ^ cookie[0],
+            port[1] ^ cookie[1],
             192 ^ cookie[0],
             0 ^ cookie[1],
             2 ^ cookie[2],
@@ -164,9 +228,83 @@ mod tests {
         header.append(&mut attr);
         msg.extend_from_slice(&header);
         assert_eq!(
-            parse_mapped_ipv4(&msg, &txid),
-            Some(std::net::Ipv4Addr::new(192, 0, 2, 1))
+            parse_mapped(&msg, &txid),
+            Some(SocketAddrV4::new(Ipv4Addr::new(192, 0, 2, 1), 54321))
         );
+        // Another transaction's answer is not ours.
+        assert_eq!(parse_mapped(&msg, &[2u8; 12]), None);
+    }
+
+    #[test]
+    fn parses_plain_mapped_address_port() {
+        let txid = [3u8; 12];
+        let mut msg = vec![0u8; 20];
+        msg[4..8].copy_from_slice(&MAGIC_COOKIE.to_be_bytes());
+        msg[8..20].copy_from_slice(&txid);
+        msg.extend_from_slice(&MAPPED_ADDRESS.to_be_bytes());
+        msg.extend_from_slice(&8u16.to_be_bytes());
+        msg.extend_from_slice(&[0, 0x01, 0xC3, 0x50, 198, 51, 100, 7]);
+        assert_eq!(
+            parse_mapped(&msg, &txid),
+            Some(SocketAddrV4::new(Ipv4Addr::new(198, 51, 100, 7), 50000))
+        );
+    }
+
+    /// A STUN server on loopback that answers with the request's source, the
+    /// way a real one answers with the NAT's mapping of it.
+    pub(crate) async fn loopback_stun_server() -> SocketAddr {
+        let server = tokio::net::UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        tokio::spawn(async move {
+            let mut buf = [0u8; 512];
+            while let Ok((n, from)) = server.recv_from(&mut buf).await {
+                let SocketAddr::V4(from) = from else { continue };
+                if n < 20 {
+                    continue;
+                }
+                let cookie = MAGIC_COOKIE.to_be_bytes();
+                let mut reply = vec![0x01, 0x01, 0, 12];
+                reply.extend_from_slice(&buf[4..20]);
+                reply.extend_from_slice(&XOR_MAPPED_ADDRESS.to_be_bytes());
+                reply.extend_from_slice(&8u16.to_be_bytes());
+                let port = from.port().to_be_bytes();
+                reply.extend_from_slice(&[0, 0x01, port[0] ^ cookie[0], port[1] ^ cookie[1]]);
+                for (i, octet) in from.ip().octets().iter().enumerate() {
+                    reply.push(octet ^ cookie[i]);
+                }
+                let _ = server.send_to(&reply, from).await;
+            }
+        });
+        addr
+    }
+
+    #[tokio::test]
+    async fn probes_the_given_socket_and_leaves_it_unconnected() {
+        let server = loopback_stun_server().await;
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = sock.local_addr().unwrap();
+        let mapped = mapped_address_of(&sock, &server.to_string(), Duration::from_secs(2)).await;
+        assert_eq!(mapped.map(SocketAddr::V4), Some(local));
+        assert!(
+            sock.peer_addr().is_err(),
+            "the probe must not connect the socket"
+        );
+        assert_eq!(sock.local_addr().unwrap(), local);
+    }
+
+    #[tokio::test]
+    async fn a_silent_server_costs_only_the_budget() {
+        let silent = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let sock = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let started = Instant::now();
+        let mapped = mapped_address_of(
+            &sock,
+            &silent.local_addr().unwrap().to_string(),
+            Duration::from_millis(100),
+        )
+        .await;
+        assert_eq!(mapped, None);
+        assert!(started.elapsed() < Duration::from_secs(1));
     }
 
     #[tokio::test]

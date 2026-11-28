@@ -1,10 +1,12 @@
 //! Screen preview / share: DeviceRoom signaling + P2P media.
 //!
 //! The edge only sees ListDisplays / Start / Stop / SDP / ICE. Encoded video
-//! is P2P: QUIC datagrams under TLS by default (STUN for srflx), with the
-//! plaintext TCP socket kept as a private-network-only fallback. The viewer
-//! dials the host directly, so v1 needs a route between the two devices (same
-//! LAN, a VPN/Tailscale, or an open port); there is no hole punching or relay.
+//! is P2P: QUIC datagrams under TLS by default (STUN on the QUIC socket for
+//! its public mapping), with the plaintext TCP socket kept as a
+//! private-network-only fallback. When the viewer cannot dial the host at all
+//! (cellular CGNAT, symmetric NAT, inbound UDP blocked), media rides the
+//! edge's authenticated relay room instead ([`relay`]); there is no hole
+//! punching.
 //!
 //! Nothing captures or injects input until the user at the host turns on
 //! [`ScreenShareSettings::allow_remote`] (`{data_dir}/screen-share.json`,
@@ -15,10 +17,12 @@
 mod host;
 mod media;
 mod quic;
+mod relay;
 mod stun;
 mod view;
 
 pub use host::ScreenHub;
+pub use relay::RelayConfig;
 pub use view::{
     InputSender, LinkStats, ScreenFrame, ScreenViews, ViewSession, ViewStatus, ViewerPressure,
 };
@@ -109,6 +113,7 @@ pub struct ScreenService {
     pub hub: ScreenHub,
     pub views: ScreenViews,
     pub settings: ScreenShareStore,
+    relay: relay::RelaySlot,
 }
 
 impl ScreenService {
@@ -120,11 +125,20 @@ impl ScreenService {
 
     #[must_use]
     pub fn with_store(settings: ScreenShareStore) -> Self {
+        let relay = relay::RelaySlot::default();
         Self {
-            hub: ScreenHub::gated(settings.flag()),
-            views: ScreenViews::new(),
+            hub: ScreenHub::gated_relayed(settings.flag(), relay.clone()),
+            views: ScreenViews::with_relay(relay.clone()),
             settings,
+            relay,
         }
+    }
+
+    /// The edge this engine signs in to: shares started from now on also
+    /// wait in a relay room there, and views fall back to one. `None` (no
+    /// edge) keeps screen sharing direct-only.
+    pub fn set_relay(&self, relay: Option<RelayConfig>) {
+        *self.relay.lock().unwrap_or_else(PoisonError::into_inner) = relay;
     }
 
     /// Whether this device currently lets its screen be captured or driven.
@@ -491,7 +505,7 @@ pub async fn handle_rpc(
                 .connect_view_existing(&p.session_id)
                 .await
                 .map_err(RpcError::Failed)?;
-            // Only a QUIC view carries input; the rest are watch-only, and
+            // Only QUIC and relay views carry input; the rest are watch-only, and
             // say so rather than swallowing what was asked.
             let delivered = view.input.is_live();
             if delivered {

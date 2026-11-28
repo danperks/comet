@@ -5,7 +5,10 @@
 //!
 //! The SDP dialect (`s=comet-screen`, `TCP/COMET`, `a=comet-quic`,
 //! `a=comet-cert-sha256`) keeps its original spelling: it is a wire contract
-//! the iOS viewer already parses.
+//! the iOS viewer already parses. Later additions are `a=` lines older
+//! viewers skip: `a=comet-quic-srflx:<ip>:<port>` (the QUIC socket's own
+//! public mapping) and `a=comet-relay:<wss url>` (the edge relay, the media
+//! path of last resort).
 
 use serde::{Deserialize, Serialize};
 
@@ -416,12 +419,20 @@ pub struct ScreenEndpoint {
     /// of the host's self-signed certificate (hex) for pinning. Present only
     /// when the host offers QUIC.
     pub quic: Option<QuicOffer>,
+    /// The host's edge relay room (`wss://…/screen/{session}/ws`): where a
+    /// viewer goes when no direct path answers. Absent from hosts without an
+    /// edge and from hosts that predate the relay.
+    pub relay_url: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct QuicOffer {
     pub port: u16,
     pub cert_sha256_hex: String,
+    /// The QUIC socket's public address as STUN saw it from that very
+    /// socket: behind a NAT that does not keep the local port, dialing the
+    /// public IP at [`Self::port`] goes nowhere, this does.
+    pub srflx: Option<std::net::SocketAddrV4>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -447,6 +458,19 @@ pub fn encode_screen_sdp(
     quic: Option<&QuicOffer>,
     candidates: &[SocketCandidate],
 ) -> String {
+    encode_screen_sdp_relayed(session_id, token, port, quic, candidates, None)
+}
+
+/// [`encode_screen_sdp`], also naming the edge relay room viewers fall back to.
+#[must_use]
+pub fn encode_screen_sdp_relayed(
+    session_id: &str,
+    token: &str,
+    port: u16,
+    quic: Option<&QuicOffer>,
+    candidates: &[SocketCandidate],
+    relay_url: Option<&str>,
+) -> String {
     let mut out = String::new();
     out.push_str("v=0\r\n");
     out.push_str(&format!("o=- {session_id} 0 IN IP4 0.0.0.0\r\n"));
@@ -461,6 +485,12 @@ pub fn encode_screen_sdp(
     if let Some(quic) = quic {
         out.push_str(&format!("a=comet-quic:{}\r\n", quic.port));
         out.push_str(&format!("a=comet-cert-sha256:{}\r\n", quic.cert_sha256_hex));
+        if let Some(srflx) = quic.srflx {
+            out.push_str(&format!("a=comet-quic-srflx:{srflx}\r\n"));
+        }
+    }
+    if let Some(url) = relay_url.filter(|url| !url.is_empty() && !url.contains(['\r', '\n'])) {
+        out.push_str(&format!("a=comet-relay:{url}\r\n"));
     }
     for (i, cand) in candidates.iter().enumerate() {
         let typ = match cand.kind {
@@ -485,6 +515,8 @@ pub fn parse_screen_sdp(sdp: &str) -> Option<ScreenEndpoint> {
     let mut port = 0u16;
     let mut quic_port = None;
     let mut cert_sha256_hex = None;
+    let mut quic_srflx = None;
+    let mut relay_url = None;
     let mut candidates = Vec::new();
     for raw in sdp.lines() {
         let line = raw.trim();
@@ -500,6 +532,11 @@ pub fn parse_screen_sdp(sdp: &str) -> Option<ScreenEndpoint> {
                 .next()
                 .and_then(|p| p.parse().ok())
                 .unwrap_or(port);
+        } else if let Some(rest) = line.strip_prefix("a=comet-quic-srflx:") {
+            quic_srflx = rest.trim().parse().ok();
+        } else if let Some(rest) = line.strip_prefix("a=comet-relay:") {
+            relay_url = Some(rest.trim().to_string())
+                .filter(|url| url.starts_with("wss://") || url.starts_with("ws://"));
         } else if let Some(rest) = line.strip_prefix("a=comet-quic:") {
             quic_port = rest.trim().parse().ok();
         } else if let Some(rest) = line.strip_prefix("a=comet-cert-sha256:") {
@@ -522,6 +559,7 @@ pub fn parse_screen_sdp(sdp: &str) -> Option<ScreenEndpoint> {
         (Some(port), Some(cert_sha256_hex)) => Some(QuicOffer {
             port,
             cert_sha256_hex,
+            srflx: quic_srflx,
         }),
         _ => None,
     };
@@ -531,6 +569,7 @@ pub fn parse_screen_sdp(sdp: &str) -> Option<ScreenEndpoint> {
         port,
         candidates,
         quic,
+        relay_url,
     })
 }
 
@@ -587,11 +626,69 @@ mod tests {
         let quic = QuicOffer {
             port: 49153,
             cert_sha256_hex: "ab".repeat(32),
+            srflx: None,
         };
         let sdp = encode_screen_sdp("sess-1", "tok", 49152, Some(&quic), &candidates);
         let parsed = parse_screen_sdp(&sdp).expect("parse");
         assert_eq!(parsed.quic, Some(quic));
         assert_eq!(parsed.port, 49152);
+        assert_eq!(parsed.relay_url, None);
+        assert!(!sdp.contains("comet-relay") && !sdp.contains("comet-quic-srflx"));
+    }
+
+    #[test]
+    fn sdp_round_trips_relay_and_quic_mapping() {
+        let candidates = vec![SocketCandidate {
+            ip: "192.168.1.20".into(),
+            port: 49152,
+            kind: CandidateKind::Host,
+        }];
+        let quic = QuicOffer {
+            port: 49153,
+            cert_sha256_hex: "cd".repeat(32),
+            srflx: Some("203.0.113.4:61001".parse().unwrap()),
+        };
+        let relay = "wss://zeron.example/screen/sess-1/ws";
+        let sdp = encode_screen_sdp_relayed(
+            "sess-1",
+            "tok",
+            49152,
+            Some(&quic),
+            &candidates,
+            Some(relay),
+        );
+        assert!(
+            sdp.contains("a=comet-quic:49153\r\n"),
+            "old viewers keep the port"
+        );
+        assert!(sdp.contains("a=comet-quic-srflx:203.0.113.4:61001\r\n"));
+        assert!(sdp.contains("a=comet-relay:wss://zeron.example/screen/sess-1/ws\r\n"));
+        let parsed = parse_screen_sdp(&sdp).expect("parse");
+        assert_eq!(parsed.quic, Some(quic));
+        assert_eq!(parsed.relay_url.as_deref(), Some(relay));
+        assert_eq!(parsed.candidates, candidates);
+    }
+
+    #[test]
+    fn relay_lines_that_are_not_websockets_are_ignored() {
+        let sdp = encode_screen_sdp(
+            "s",
+            "t",
+            1,
+            None,
+            &[SocketCandidate {
+                ip: "127.0.0.1".into(),
+                port: 1,
+                kind: CandidateKind::Host,
+            }],
+        );
+        let parsed =
+            parse_screen_sdp(&format!("{sdp}a=comet-relay:https://evil.example/\r\n")).unwrap();
+        assert_eq!(parsed.relay_url, None);
+        // An srflx mapping without a QUIC offer has nothing to attach to.
+        let parsed =
+            parse_screen_sdp(&format!("{sdp}a=comet-quic-srflx:203.0.113.4:5\r\n")).unwrap();
+        assert_eq!(parsed.quic, None);
     }
 
     #[test]

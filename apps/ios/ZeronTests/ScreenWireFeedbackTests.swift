@@ -75,7 +75,42 @@ final class ScreenWireFeedbackTests: XCTestCase {
         // viewer that lacks the tag drops the datagram instead of closing.
         XCTAssertNil(ScreenWire.Probe.decode(encoded))
         XCTAssertNil(ScreenWire.VideoFragment.decode(encoded))
-        XCTAssertNil(ScreenWire.ControlMessage.decode(Data([5, 0, 0, 0, 1, 0, 0, 0, 1, 1])))
+        XCTAssertNil(ScreenWire.ControlMessage.decode(encoded))
+    }
+
+    func testRelayFramingMatchesTheEngine() {
+        let hello = ScreenWire.RelayFrame.control(.hello(token: "tok")).encode()
+        XCTAssertEqual(hello, Data([0x01, 5]) + Data("tok".utf8))
+        guard case let .control(.hello(token))? = ScreenWire.RelayFrame.decode(hello) else {
+            return XCTFail("hello did not round-trip")
+        }
+        XCTAssertEqual(token, "tok")
+
+        let video = ScreenWire.RelayFrame.video(ScreenWire.RelayVideoFrame(
+            frameId: 7, ptsMicros: 9, keyframe: true, codec: .hevc,
+            width: 1_920, height: 1_080, data: Data([0, 0, 0, 1, 0x26])
+        )).encode()
+        XCTAssertEqual(video.count, ScreenWire.relayVideoHeaderLength + 5)
+        XCTAssertEqual(Array(video.prefix(19)), [3, 0, 0, 0, 0, 0, 0, 0, 7, 0, 0, 0, 0, 0, 0, 0, 9, 1, 2])
+        guard case let .video(frame)? = ScreenWire.RelayFrame.decode(video) else {
+            return XCTFail("video did not round-trip")
+        }
+        XCTAssertEqual(frame.frameId, 7)
+        XCTAssertTrue(frame.keyframe)
+        XCTAssertEqual(frame.width, 1_920)
+        XCTAssertEqual(frame.data, Data([0, 0, 0, 1, 0x26]))
+
+        let ping = ScreenWire.RelayFrame.datagram(ScreenWire.Probe.ping(3).encode()).encode()
+        guard case let .datagram(body)? = ScreenWire.RelayFrame.decode(ping) else {
+            return XCTFail("datagram did not round-trip")
+        }
+        XCTAssertEqual(ScreenWire.Probe.decode(body), .ping(3))
+
+        guard case let .presence(viewers)? = ScreenWire.RelayFrame.decode(Data([0x10, 0, 0, 0, 2]))
+        else { return XCTFail("presence did not decode") }
+        XCTAssertEqual(viewers, 2)
+        XCTAssertNil(ScreenWire.RelayFrame.decode(Data([0x10, 0, 0])))
+        XCTAssertNil(ScreenWire.RelayFrame.decode(Data([0x03, 0, 1])))
     }
 
     func testInputBatchIdentifiesReleaseEdgesForRedundantDelivery() {

@@ -971,6 +971,12 @@ impl Client {
         self.inner.tokens.update_tokens(tokens);
     }
 
+    /// The current edge bearer (refreshed when nearly expired), for
+    /// connections the platform opens itself, like a screen-share relay.
+    pub async fn edge_bearer(&self) -> Result<String> {
+        self.inner.tokens.bearer().await
+    }
+
     // ── workspace reads ────────────────────────────────────────────────────
 
     /// Bring archived chats into the derived workspace. Their rows stay on
