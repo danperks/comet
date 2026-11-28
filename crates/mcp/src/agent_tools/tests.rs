@@ -181,6 +181,7 @@ async fn a_server_speaking_for_a_chat_is_injected() {
         device_id: Some("dev-local".into()),
         side_chats_only: false,
         waits_on_background: false,
+        delegation: Default::default(),
     };
     let tools = tools_with(Arc::new(Engine::default()), origin);
     super::init(&tools).await;
@@ -232,6 +233,7 @@ async fn open_url_forwards_to_the_engine_as_the_origin_chat() {
             device_id: Some("dev-local".into()),
             side_chats_only: false,
             waits_on_background: false,
+            delegation: Default::default(),
         },
     );
     assert!(listed(&tools).contains(&"open_url"));
@@ -471,6 +473,10 @@ async fn every_upstream_tool_is_grouped_or_deliberately_ungrouped() {
         "command_output",
         "stop_command",
         "list_commands",
+        // Upstream's Managed MCP Servers tools (#1589): listing is read-only
+        // and changes go through user consent.
+        "list_mcp_servers",
+        "request_mcp_change",
     ];
     let unplaced: Vec<&str> = tools
         .list()
@@ -503,6 +509,7 @@ async fn notify_user_defaults_to_the_origin_chat_and_validates_locally() {
             device_id: Some("dev-local".into()),
             side_chats_only: false,
             waits_on_background: false,
+            delegation: Default::default(),
         },
     );
     assert!(listed(&tools).contains(&"notify_user"));
@@ -765,6 +772,7 @@ async fn sleep_is_listed_forwarded_and_tells_the_agent_to_stop() {
             device_id: Some("dev-local".into()),
             side_chats_only: false,
             waits_on_background: false,
+            delegation: Default::default(),
         },
     );
     assert!(listed(&tools).contains(&"sleep"));
@@ -805,6 +813,7 @@ async fn secure_input_sends_metadata_for_the_origin_chat_only() {
             device_id: Some("dev-local".into()),
             side_chats_only: false,
             waits_on_background: false,
+            delegation: Default::default(),
         },
     );
     assert!(listed(&tools).contains(&"secure_input"));
@@ -882,6 +891,7 @@ async fn set_workspace_resolves_the_project_and_moves_the_origin_chat() {
             device_id: Some("dev-local".into()),
             side_chats_only: false,
             waits_on_background: false,
+            delegation: Default::default(),
         },
     );
     assert!(listed(&tools).contains(&"set_workspace"));
@@ -919,6 +929,7 @@ fn chat_origin() -> Origin {
         device_id: Some("dev-local".into()),
         side_chats_only: false,
         waits_on_background: false,
+        delegation: Default::default(),
     }
 }
 

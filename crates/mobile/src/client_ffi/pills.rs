@@ -397,6 +397,7 @@ mod tests {
             output_truncated: false,
             preview_paths: Vec::new(),
             review: None,
+            chats: Vec::new(),
         }
     }
 
@@ -477,6 +478,7 @@ mod tests {
                 output_truncated: false,
                 preview_paths: Vec::new(),
                 review: None,
+                chats: Vec::new(),
             }],
             5_000,
         );

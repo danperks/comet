@@ -331,6 +331,7 @@ async fn a_new_session_rechecks_the_projects_icon() {
                     mcp: None,
                     access: Default::default(),
                     extra_mcp: Vec::new(),
+                    zeron_mcp_only: false,
                     plan: false,
                     code_mode: false,
                 },

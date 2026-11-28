@@ -975,7 +975,12 @@ impl Tools {
             WAIT_ON_BACKGROUND => self.waits_on_background(),
             _ => true,
         };
-        offered && (catalog().iter().any(|t| t.name == name) || crate::agent_tools::handles(name))
+        if !offered {
+            return false;
+        }
+        let mut tools = catalog();
+        delegation::adapt(&mut tools, self.delegation());
+        tools.iter().any(|t| t.name == name) || crate::agent_tools::handles(name)
     }
 
     /// `Ok` is the tool's structured result; `Err` is a message the model
@@ -1620,8 +1625,22 @@ impl Tools {
                 room_gen: None,
                 sleep: None,
             };
-            let wait = args.wait || args.mode == Some(delegation::Mode::Wait);
-            let push_reply = args.reply.as_deref().map(str::trim) == Some("push");
+            let reply_mode = match args.reply.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+                Some(raw) => Some(
+                    zeron_proto::chat_wait::ReplyMode::parse(raw)
+                        .ok_or_else(|| anyhow::anyhow!("reply must be push, wait, or none"))?,
+                ),
+                None => None,
+            };
+            anyhow::ensure!(
+                reply_mode != Some(zeron_proto::chat_wait::ReplyMode::Push)
+                    || self.zeron.origin().chat_id.is_some(),
+                "reply: push needs a chat to deliver into; this server does not speak for one (use wait)"
+            );
+            let wait = args.wait
+                || args.mode == Some(delegation::Mode::Wait)
+                || reply_mode == Some(zeron_proto::chat_wait::ReplyMode::Wait);
+            let push_reply = reply_mode == Some(zeron_proto::chat_wait::ReplyMode::Push);
             let worktree = match (&worktree_base, &space) {
                 (Some(base), Some(space)) => Some(zeron_proto::WorktreeSpec {
                     repo_path: space.path.clone(),
@@ -1750,13 +1769,25 @@ impl Tools {
             .and_then(|id| spaces.iter().find(|s| s.id == id));
         let baseline = session_for(&sessions, &chat);
         self.ensure_within_reach(&chat, args.peer).await?;
+        let reply_mode = match args.reply.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
+            Some(raw) => Some(
+                zeron_proto::chat_wait::ReplyMode::parse(raw)
+                    .ok_or_else(|| anyhow::anyhow!("reply must be push, wait, or none"))?,
+            ),
+            None => None,
+        };
+        anyhow::ensure!(
+            reply_mode != Some(zeron_proto::chat_wait::ReplyMode::Push)
+                || self.zeron.origin().chat_id.is_some(),
+            "reply: push needs a chat to deliver into; this server does not speak for one (use wait)"
+        );
         // (`async` and `wait` say how to wait, as create_chat's mode does.)
         let (mode, wait) = match args.mode.as_deref().unwrap_or("auto") {
             "async" => ("auto", false),
             "wait" => ("auto", true),
             mode => (mode, args.wait),
         };
-        let push_reply = args.reply.as_deref().map(str::trim) == Some("push");
+        let wait = wait || reply_mode == Some(zeron_proto::chat_wait::ReplyMode::Wait);
         let body = self.attribute(&chat, text).await;
         let mut result = json!({
             "chatId": chat.id,
@@ -1784,7 +1815,10 @@ impl Tools {
         result["sent"] = delivered.receipt;
         if let Some(task) = &task {
             task.describe(&mut result, wait);
-        } else if push_reply && self.zeron.origin().chat_id.is_some() {
+        } else if !wait
+            && self.zeron.origin().chat_id.is_some()
+            && reply_mode != Some(zeron_proto::chat_wait::ReplyMode::None)
+        {
             let never_ran = baseline.is_none();
             result["reply"] = self.expect_reply(&chat, baseline.clone(), never_ran).await;
         }
@@ -2930,6 +2964,7 @@ mod tests {
                 device_id: Some("dev-local".into()),
                 side_chats_only: false,
                 waits_on_background: false,
+                delegation: Default::default(),
             },
         );
         let created = tools
@@ -3031,6 +3066,7 @@ mod tests {
                 device_id: Some("dev-local".into()),
                 side_chats_only: false,
                 waits_on_background: false,
+                delegation: Default::default(),
             },
         );
         tools.agent.set_coordinator(Some(coordinator_agent(1)));
@@ -3171,6 +3207,7 @@ mod tests {
                 device_id: Some("dev-local".into()),
                 side_chats_only: false,
                 waits_on_background: false,
+                delegation: Default::default(),
             },
         );
         tools.agent.set_coordinator(Some(coordinator_agent(2)));
@@ -3407,10 +3444,7 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("please review"));
-        assert!(
-            prompt.contains("`send_message`, chat chat-beta-2.]"),
-            "{prompt}"
-        );
+        assert!(prompt.contains("tool, chat chat-beta-2.]"), "{prompt}");
         assert_eq!(params["command"]["request"]["cwd"], "/repo/comet");
         assert_eq!(params["command"]["request"]["harness"], "claude-code");
         assert_eq!(params["command"]["request"]["model"], "opus");
@@ -3597,7 +3631,7 @@ mod tests {
         let chats = tools.zeron.chats().await.unwrap();
         let asking = session_row(&chats[0].id, SessionStatus::AwaitingInput);
         let refused = tools
-            .deliver(&chats[0], None, &[], Some(&asking), "x".into(), "auto")
+            .deliver(&chats[0], None, &[], Some(&asking), "x".into(), "auto", "m-1".into())
             .await
             .err()
             .expect("auto refuses a chat waiting for an answer")
@@ -3607,7 +3641,7 @@ mod tests {
         }
         assert!(world.writes.lock().unwrap().is_empty());
         let unknown = tools
-            .deliver(&chats[0], None, &[], None, "x".into(), "nudge")
+            .deliver(&chats[0], None, &[], None, "x".into(), "nudge", "m-2".into())
             .await
             .err()
             .expect("an unknown mode")

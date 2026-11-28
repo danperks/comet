@@ -112,6 +112,7 @@ async fn run_turn(core: &EngineCore, chat_id: &str, cwd: &str, prompt: &str) {
         mcp: None,
         access: Default::default(),
         extra_mcp: Vec::new(),
+        zeron_mcp_only: false,
         plan: false,
         code_mode: false,
     };

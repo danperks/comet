@@ -458,6 +458,7 @@ mod tests {
             env: Default::default(),
             access: Default::default(),
             extra_mcp: Vec::new(),
+            zeron_mcp_only: false,
             plan: false,
             code_mode: false,
         }

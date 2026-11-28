@@ -1195,6 +1195,7 @@ mod tests {
             running_subagents: 0,
             background_tasks: Vec::new(),
             waiting: None,
+            blocked_on_wait: false,
         }
     }
 
@@ -1509,6 +1510,7 @@ mod tests {
         session.last_turn_outcome = Some(zeron_proto::entities::NativeTurnOutcome {
             status: zeron_proto::agent::DoneStatus::Interrupted,
             finished_at: session.updated_at,
+            resumes: false,
         });
         session
     }

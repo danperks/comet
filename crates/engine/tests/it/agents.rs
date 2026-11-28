@@ -789,6 +789,7 @@ fn run_prompt(prompt: &str, cwd: &std::path::Path) -> SessionCommandPayload {
             worktree: None,
             mcp: None,
             extra_mcp: Vec::new(),
+            zeron_mcp_only: false,
             env: Default::default(),
         },
         message_id: format!("m-{prompt}"),

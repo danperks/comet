@@ -39,6 +39,7 @@ fn session(chat_id: &str, device_id: &str, status: SessionStatus) -> Session {
         running_subagents: 0,
         background_tasks: Vec::new(),
         waiting: None,
+        blocked_on_wait: false,
     }
 }
 

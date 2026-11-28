@@ -49,7 +49,8 @@ after delegating, carry on with other work or end your turn; do not poll `get_ch
 `wait_for_turn`, or run a shell sleep to wait. For a quick question whose answer you need \
 first, use `reply: wait` (or `wait: true`). To wait on chats you did not just message, `sleep` \
 with `untilChats` wakes you when one ends a turn. \
-For parallel work, start every chat before waiting on any: `create_chats` or `send_messages`.\n\
+For parallel work, start every chat before waiting on any: `create_chats` or `send_messages` \
+(or `wait: false`, then `wait_for_turn`).\n\
 \n\
 Where `show_visual` is offered and a chart, table, diagram, dashboard, or 3D view would say \
 more than prose, show one with it before your final reply, and don't restate it there. Show \

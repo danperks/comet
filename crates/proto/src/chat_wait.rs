@@ -338,6 +338,7 @@ mod tests {
             running_subagents: 0,
             background_tasks: Vec::new(),
             waiting: None,
+            blocked_on_wait: false,
         }
     }
 
@@ -389,6 +390,7 @@ mod tests {
         stopped.last_turn_outcome = Some(NativeTurnOutcome {
             status: DoneStatus::Interrupted,
             finished_at: at(10),
+            resumes: false,
         });
         assert_eq!(
             TurnWatch::default().observe(Some(&baseline), Some(&stopped), at(11)),

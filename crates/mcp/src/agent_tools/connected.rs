@@ -130,6 +130,7 @@ mod tests {
             device_id: Some("dev-local".into()),
             side_chats_only: false,
             waits_on_background: false,
+            delegation: Default::default(),
         }
     }
 

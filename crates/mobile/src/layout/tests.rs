@@ -1802,6 +1802,7 @@ fn a_decision_the_agent_asked_is_a_card_answered_in_the_transcript() {
                 subagent_tail: None,
                 preview_paths: Vec::new(),
                 review: None,
+                chats: Vec::new(),
             }],
             created_at: 0,
             device_id: String::new(),

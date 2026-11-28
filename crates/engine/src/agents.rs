@@ -2212,6 +2212,7 @@ mod tests {
                 plan: false,
                 code_mode: false,
                 extra_mcp: Vec::new(),
+                zeron_mcp_only: false,
             }
         }
 
