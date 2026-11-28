@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "dev": "npm run card-assets && wrangler dev --port 27640 --var AUTH_MODE:dev",
+    "dev:selfhost": "wrangler dev --config wrangler.selfhost.jsonc --port 8787 --ip 127.0.0.1 --local --persist-to ./data",
     "card-assets": "node scripts/card-assets.mjs",
     "deploy": "npm run card-assets && wrangler deploy",
     "build": "npm run card-assets && wrangler deploy --dry-run --outdir dist",

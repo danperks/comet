@@ -15,15 +15,27 @@ mod cloud;
 pub(crate) mod companions;
 mod providers;
 pub use providers::UsageWindowInfo;
+mod agent_notify;
+mod agents;
+mod host_bridge;
+mod machines;
+mod pills;
+mod plan;
 mod session;
+mod session_list;
 mod voice;
 pub use voice::*;
+mod slash;
+mod sleep;
+mod turn_recovery;
 mod types;
+mod workspace_delta;
 
 use std::sync::Arc;
 
 use zeron_client as zc;
 
+pub use agents::*;
 pub use cloud::*;
 pub use session::*;
 pub use types::*;
@@ -163,6 +175,8 @@ impl CoreClient {
     }
 
     pub fn archived_sessions(&self) -> Vec<SessionRow> {
+        // Archived chats stay on disk until this list asks for them.
+        self.client.warm_archive();
         rows(&self.client.workspace().archived)
     }
 
@@ -185,12 +199,16 @@ impl CoreClient {
             .collect()
     }
 
-    /// Any chat row (archived and child chats included).
+    /// Any chat row (archived and child chats included; a cold archived
+    /// chat is warmed).
     pub fn session_row(&self, chat_id: String) -> Option<SessionRow> {
-        self.client
-            .workspace()
-            .session(&chat_id)
-            .map(|r| (&**r).into())
+        let row = |w: &zc::WorkspaceSnapshot| w.session(&chat_id).map(|r| (&**r).into());
+        row(&self.client.workspace()).or_else(|| {
+            self.client
+                .warm_chat(&chat_id)
+                .then(|| row(&self.client.workspace()))
+                .flatten()
+        })
     }
 
     /// Side chats / subagent chats of `parent_id`, recency order.
@@ -261,6 +279,27 @@ impl CoreClient {
             config.plan = current.plan;
         }
         Ok(self.client.set_session_config(&chat_id, &config)?)
+    }
+
+    /// The provider and model the chat's next turn starts on, picked while
+    /// a turn was running; the running turn is untouched.
+    pub fn session_next_config(&self, chat_id: String) -> Option<ChatConfig> {
+        self.client
+            .session_next_config(&chat_id)
+            .as_ref()
+            .map(Into::into)
+    }
+
+    /// Park `config` for the chat's next turn (`None` withdraws the pick).
+    pub fn set_session_next_config(
+        &self,
+        chat_id: String,
+        config: Option<ChatConfig>,
+    ) -> CoreResult<()> {
+        let config: Option<zc::ChatConfig> = config.map(TryInto::try_into).transpose()?;
+        Ok(self
+            .client
+            .set_session_next_config(&chat_id, config.as_ref())?)
     }
 
     pub fn delete_session(&self, chat_id: String) -> CoreResult<()> {

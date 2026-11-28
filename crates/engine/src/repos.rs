@@ -234,6 +234,11 @@ impl Repos {
         self.inner.worktrees.status()
     }
 
+    /// Where new worktrees go on this device: `<root>/<repo>/<name>`.
+    pub(crate) fn worktrees_root(&self) -> PathBuf {
+        self.inner.worktrees.root()
+    }
+
     pub async fn set_worktree_settings(
         &self,
         settings: zeron_proto::WorktreeSettings,
@@ -1477,18 +1482,19 @@ impl Repos {
         self.add_worktree_in_two_steps(repo_path, &path, &branch_name, branch)
             .await?;
         #[cfg(not(windows))]
-        self.git(
-            &[
-                "worktree",
-                "add",
-                "-b",
-                &branch_name,
-                &path.to_string_lossy(),
-                branch,
-            ],
-            Some(repo_path),
-        )
-        .await?;
+        {
+            let destination = path.to_string_lossy();
+            let mut args = self.parallel_checkout(repo_path).await.to_vec();
+            args.extend(["worktree", "add", "-b", &branch_name, &destination, branch]);
+            self.git(&args, Some(repo_path)).await?;
+        }
+        // Before anything runs in it: the ignored files the project asks for
+        // (`.worktreeinclude`), so setup finds them already there.
+        self.seed_worktree_includes(repo_path, &path).await;
+        // A Rust worktree starts with the repository's compiled dependencies
+        // (a copy-on-write clone of the shared build cache); the run it was
+        // made for does not wait for that.
+        crate::worktree_target::seed_in_background(&path);
         let checkout = self.checkout_identity(&path).await?;
         Ok(Worktree {
             repo_path: repo_path.to_string_lossy().to_string(),
@@ -1497,6 +1503,75 @@ impl Repos {
             name,
             checkout_id: Some(checkout.id),
         })
+    }
+
+    /// Git options that write a checkout with one worker per core. Git writes
+    /// one file at a time by default, and where endpoint security answers
+    /// each new file that wait, not the disk, is the time a checkout takes:
+    /// 6,400 files took 12–32 s serially and 3–7 s in parallel. Empty when
+    /// the user's git config already chooses a worker count.
+    #[cfg(any(not(windows), test))]
+    async fn parallel_checkout(&self, repo_path: &Path) -> &'static [&'static str] {
+        let configured = self
+            .git_probe(&["config", "--get", "checkout.workers"], Some(repo_path))
+            .await;
+        match configured {
+            Ok(None) => &["-c", "checkout.workers=0"],
+            _ => &[],
+        }
+    }
+
+    /// Clone the ignored paths that the project checkout's `.worktreeinclude`
+    /// names into the new worktree ([`crate::worktree_include`]). Best
+    /// effort: the worktree is usable without them.
+    async fn seed_worktree_includes(&self, repo_path: &Path, worktree: &Path) {
+        let Ok(root) = self.git(&["rev-parse", "--show-toplevel"], Some(repo_path)).await else {
+            return;
+        };
+        let source = PathBuf::from(root);
+        let include = source.join(crate::worktree_include::INCLUDE_FILE);
+        if !include.is_file() {
+            return;
+        }
+        let started = std::time::Instant::now();
+        // Untracked paths matching the include patterns, then those git
+        // ignores; `--directory` keeps a wholly untracked folder as one entry
+        // and stops git walking into it.
+        let exclude_from = format!("--exclude-from={}", include.display());
+        let list = async |rules: &str| {
+            let args = ["ls-files", "--others", "--ignored", rules, "--directory", "-z"];
+            self.git(&args, Some(&source)).await
+        };
+        let (matched, ignored) = match (list(&exclude_from).await, list("--exclude-standard").await)
+        {
+            (Ok(matched), Ok(ignored)) => (matched, ignored),
+            (Err(err), _) | (_, Err(err)) => {
+                tracing::warn!(worktree = %worktree.display(), error = %err, "could not read .worktreeinclude matches");
+                return;
+            }
+        };
+        let entries = crate::worktree_include::select(&matched, &ignored);
+        if entries.is_empty() {
+            return;
+        }
+        let destination = worktree.to_path_buf();
+        let seeded = tokio::task::spawn_blocking(move || {
+            crate::worktree_include::seed(&source, &destination, &entries)
+        })
+        .await;
+        match seeded {
+            Ok(seeded) => tracing::info!(
+                worktree = %worktree.display(),
+                cloned = seeded.cloned,
+                copied = seeded.copied,
+                skipped = seeded.skipped,
+                elapsed_ms = started.elapsed().as_millis() as u64,
+                "worktree seeded from .worktreeinclude"
+            ),
+            Err(err) => {
+                tracing::warn!(worktree = %worktree.display(), error = %err, "worktree include seeding failed")
+            }
+        }
     }
 
     /// Git's built-in checkout passes `<destination>/.git` in GIT_DIR, whose
@@ -2749,6 +2824,111 @@ mod tests {
             Repos::with_worktrees_root(&tmp.path().join("data2"), "test", code.join("wt"));
         let worktree = sibling.create_worktree(&repo, "main").await.unwrap();
         assert!(Path::new(&worktree.path).starts_with(code.join("wt").join("comet")));
+    }
+
+    #[tokio::test]
+    async fn new_worktree_starts_with_the_ignored_files_worktreeinclude_names() {
+        let tmp = tempfile::tempdir().unwrap();
+        let repo = tmp.path().join("repo");
+        std::fs::create_dir_all(repo.join("apps/web")).unwrap();
+        let repos = Repos::with_worktrees_root(
+            &tmp.path().join("data"),
+            "test",
+            tmp.path().join("worktrees"),
+        );
+        repos
+            .git(&["init", "-b", "main"], Some(&repo))
+            .await
+            .unwrap();
+        std::fs::write(
+            repo.join(".gitignore"),
+            "node_modules/\n.env\n.env.*\ncache/\n",
+        )
+        .unwrap();
+        std::fs::write(repo.join("apps/web/package.json"), "{}\n").unwrap();
+        repos.git(&["add", "."], Some(&repo)).await.unwrap();
+        repos
+            .git(
+                &[
+                    "-c",
+                    "user.name=Test",
+                    "-c",
+                    "user.email=test@example.com",
+                    "commit",
+                    "-m",
+                    "init",
+                ],
+                Some(&repo),
+            )
+            .await
+            .unwrap();
+        // Ignored, in the project checkout only.
+        std::fs::write(repo.join(".env"), "ROOT=1\n").unwrap();
+        std::fs::write(repo.join("apps/web/.env.local"), "WEB=1\n").unwrap();
+        std::fs::create_dir_all(repo.join("node_modules/pkg")).unwrap();
+        std::fs::write(repo.join("node_modules/pkg/index.js"), "module\n").unwrap();
+        std::fs::create_dir_all(repo.join("apps/web/node_modules/dep")).unwrap();
+        std::fs::write(repo.join("apps/web/node_modules/dep/index.js"), "dep\n").unwrap();
+        std::fs::create_dir_all(repo.join("cache")).unwrap();
+        std::fs::write(repo.join("cache/blob"), "not asked for\n").unwrap();
+        // Untracked but not ignored: it would show as a change in the worktree.
+        std::fs::write(repo.join("scratch.env"), "DRAFT=1\n").unwrap();
+
+        // Without the file a worktree has only what git tracks.
+        let bare = repos.create_worktree(&repo, "main").await.unwrap();
+        let bare = Path::new(&bare.path);
+        assert!(bare.join("apps/web/package.json").is_file());
+        assert!(!bare.join(".env").exists());
+        assert!(!bare.join("node_modules").exists());
+
+        std::fs::write(
+            repo.join(".worktreeinclude"),
+            "node_modules/\n.env\n.env.*\n*.env\n",
+        )
+        .unwrap();
+        let seeded = repos.create_worktree(&repo, "main").await.unwrap();
+        let seeded = Path::new(&seeded.path);
+        assert_eq!(std::fs::read_to_string(seeded.join(".env")).unwrap(), "ROOT=1\n");
+        assert_eq!(
+            std::fs::read_to_string(seeded.join("apps/web/.env.local")).unwrap(),
+            "WEB=1\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(seeded.join("node_modules/pkg/index.js")).unwrap(),
+            "module\n"
+        );
+        assert_eq!(
+            std::fs::read_to_string(seeded.join("apps/web/node_modules/dep/index.js")).unwrap(),
+            "dep\n"
+        );
+        assert!(!seeded.join("cache").exists(), "ignored but not included");
+        assert!(!seeded.join("scratch.env").exists(), "included but not ignored");
+        // Nothing brought over shows as a change.
+        assert_eq!(
+            repos
+                .git(&["status", "--porcelain"], Some(seeded))
+                .await
+                .unwrap(),
+            ""
+        );
+    }
+
+    #[tokio::test]
+    async fn worktree_checkout_is_parallel_unless_git_config_chooses() {
+        let (_tmp, repos, repo) = two_step_fixture(0).await;
+        let probe = ["config", "--get", "checkout.workers"];
+        // A count in the machine's own git config reads as chosen too.
+        if repos.git_probe(&probe, Some(&repo)).await.unwrap().is_none() {
+            assert_eq!(
+                repos.parallel_checkout(&repo).await,
+                ["-c", "checkout.workers=0"]
+            );
+        }
+        repos
+            .git(&["config", "checkout.workers", "1"], Some(&repo))
+            .await
+            .unwrap();
+        assert!(repos.parallel_checkout(&repo).await.is_empty());
     }
 
     async fn two_step_fixture(hook_exit: u8) -> (tempfile::TempDir, Repos, PathBuf) {

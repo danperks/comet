@@ -11,12 +11,32 @@ struct StagedImage: Identifiable, Equatable {
 
 /// How a message sent during a running turn is delivered.
 enum DeliveryMode: String {
-    /// Waits in the shared queue for the turn to end (default).
+    /// Waits in the shared queue for the turn to end (default). The Rust
+    /// client parks it; the host drains it once the turn is over.
     case queue
-    /// Injected mid-turn when the harness supports it.
+    /// Injected mid-turn when the harness supports it. Explicit (long-press).
     case steer
-    /// Stops the turn, then sends.
+    /// Stop the live turn and run this message now. Same idea as desktop
+    /// "Send now": `stop_turn` plus a new run, not the user's Stop (which
+    /// cancels work sent during the stopped turn). Explicit (long-press).
     case interrupt
+}
+
+/// Which delivery a composer control asks for. The primary tap never touches
+/// a live turn: idle it sends, working it queues. Steer and Send now are
+/// explicit choices on the long-press menu. A queued row's own Send button
+/// is the explicit "run this now".
+enum ComposerDelivery {
+    static func primary(action: ComposerBar.Action) -> DeliveryMode? {
+        switch action {
+        case .send, .queue: return .queue
+        case .stop: return nil
+        }
+    }
+
+    /// The Send button on a queued row: stop the live turn and run that row
+    /// now (desktop "Send now"), never a steer.
+    static var queueRowSend: DeliveryMode { .interrupt }
 }
 
 /// A context chip in the composer toolbar (model, effort, branch…).
@@ -65,11 +85,12 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     var onFocusChange: ((Bool) -> Void)?
     /// `@` file search (nil disables mentions).
     var mentionSearch: ((String) async -> [FileMatch])?
+    /// Chats the `@` menu offers above the files (ChatMentions.swift).
+    var chatMentionSearch: ((String) -> [ChatMentionCandidate])?
 
     // State
     var running = false { didSet { if running != oldValue { refreshAction(animated: true) } } }
     var canSteer = false { didSet { refreshAction(animated: false) } }
-    var preferredDelivery: DeliveryMode = .queue { didSet { refreshAction(animated: false) } }
     var placeholder = "Message" { didSet { placeholderLabel.text = placeholder } }
     var chips: [ComposerChip] = [] { didSet { if chips != oldValue { rebuildChips() } } }
     /// Chips with a menu open it on tap (native, glassy, lazily loaded).
@@ -109,7 +130,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     private var mentionQuery: (range: NSRange, query: String)?
     private var mentionTask: Task<Void, Never>?
 
-    private let font = Fonts.ui(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
+    private let font = Fonts.exact(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
     private var maxLines: Int {
         // Resting capsule previews at most two lines of a draft.
         if !isCard { return 2 }
@@ -272,6 +293,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         suggestions.isHidden = true
         suggestions.translatesAutoresizingMaskIntoConstraints = false
         suggestions.onPick = { [weak self] file in self?.insertMention(file) }
+        suggestions.onPickChat = { [weak self] chat in self?.insertChatMention(chat) }
         refreshAction(animated: false)
     }
 
@@ -345,13 +367,20 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
             setSuggestionsVisible(false)
             return
         }
+        // Chats are already in memory: show them now, with the last files
+        // until this query's search answers.
+        let chats = chatMentionSearch?(q.query) ?? []
+        if !chats.isEmpty {
+            suggestions.show(suggestions.files, chats: chats)
+            setSuggestionsVisible(true)
+        }
         mentionTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(120))
             guard !Task.isCancelled, let self, let search = self.mentionSearch else { return }
             let files = await search(q.query)
             guard !Task.isCancelled, self.mentionQuery?.query == q.query else { return }
-            self.suggestions.show(files)
-            self.setSuggestionsVisible(!files.isEmpty)
+            self.suggestions.show(files, chats: chats)
+            self.setSuggestionsVisible(!files.isEmpty || !chats.isEmpty)
         }
     }
 
@@ -380,19 +409,46 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         textChanged()
     }
 
+    private func insertChatMention(_ chat: ChatMentionCandidate) {
+        guard let q = mentionQuery else { return }
+        UISelectionFeedbackGenerator().selectionChanged()
+        let token = mentions.token(for: chat) + " "
+        textView.text = (textView.text as NSString).replacingCharacters(in: q.range, with: token)
+        textView.selectedRange = NSRange(location: q.range.location + (token as NSString).length, length: 0)
+        mentionQuery = nil
+        setSuggestionsVisible(false)
+        textChanged()
+    }
+
+    /// `@file` tokens at the cursor for workspace paths picked outside the
+    /// `@` menu (the file browser's Add to chat); they encode like picks.
+    func insertFileMentions(_ files: [FileMatch]) {
+        guard !files.isEmpty else { return }
+        let ns = textView.text as NSString
+        var range = textView.selectedRange
+        if range.location == NSNotFound || range.upperBound > ns.length { range = NSRange(location: ns.length, length: 0) }
+        let before = range.location > 0 ? ns.substring(with: NSRange(location: range.location - 1, length: 1)) : ""
+        let lead = before.isEmpty || before == " " || before == "\n" ? "" : " "
+        let insert = lead + files.map { mentions.token(for: $0) }.joined(separator: " ") + " "
+        textView.text = ns.replacingCharacters(in: range, with: insert)
+        textView.selectedRange = NSRange(location: range.location + (insert as NSString).length, length: 0)
+        textChanged()
+        styleMentions()
+    }
+
     /// Accent the live `@tokens`; everything else is plain body text.
     private func styleMentions() {
-        guard !mentions.tokens.isEmpty, textView.markedTextRange == nil else { return }
+        guard !mentions.allTokens.isEmpty, textView.markedTextRange == nil else { return }
         let selected = textView.selectedRange
         let base: [NSAttributedString.Key: Any] = [.font: font, .foregroundColor: Palette.text]
         let styled = NSMutableAttributedString(string: textView.text, attributes: base)
         let ns = textView.text as NSString
-        for token in mentions.tokens.keys {
+        for token in mentions.allTokens {
             var search = NSRange(location: 0, length: ns.length)
             while true {
                 let r = ns.range(of: token, options: [], range: search)
                 if r.location == NSNotFound { break }
-                styled.addAttributes([.foregroundColor: Palette.accent, .font: Fonts.ui(.sansMedium, font.pointSize)], range: r)
+                styled.addAttributes([.foregroundColor: Palette.accent, .font: Fonts.exact(.sansMedium, font.pointSize)], range: r)
                 search = NSRange(location: r.upperBound, length: ns.length - r.upperBound)
             }
         }
@@ -580,7 +636,6 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
     private func refreshAction(animated: Bool) {
         let action: Action = running ? (hasContent ? .queue : .stop) : .send
         let enabled = action == .stop || hasContent
-        let steering = action == .queue && preferredDelivery == .steer && canSteer
         var config = UIButton.Configuration.filled()
         config.cornerStyle = .capsule
         let symbol: String
@@ -591,8 +646,7 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
             config.baseForegroundColor = enabled ? .white : Palette.tertiary
             config.contentInsets = .zero
         case .queue:
-            // Same look as Send (the long-press menu still offers steer /
-            // stop-and-send); only the accessibility label says "Queue".
+            // Same look as Send. The tap queues; long-press steers or sends now.
             symbol = "arrow.up"
             config.baseBackgroundColor = Palette.accent
             config.baseForegroundColor = .white
@@ -619,18 +673,17 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         }
         switch action {
         case .send: actionButton.accessibilityLabel = "Send message"
-        case .queue: actionButton.accessibilityLabel = steering ? "Steer" : "Queue message"
+        case .queue: actionButton.accessibilityLabel = "Queue message"
         case .stop: actionButton.accessibilityLabel = "Stop response"
         }
-        // Long-press offers the other delivery modes mid-turn.
+        // The tap queues. Long-press holds the explicit ways into the live
+        // turn: steer (when the harness takes it) and Send now (stop + run).
         if action == .queue {
-            var items: [UIMenuElement] = [
-                UIAction(title: "Queue for next turn", image: UIImage(systemName: "text.line.last.and.arrowtriangle.forward")) { [weak self] _ in self?.send(.queue) },
-            ]
+            var items: [UIMenuElement] = []
             if canSteer {
                 items.append(UIAction(title: "Steer now", subtitle: "Deliver into the running turn", image: UIImage(systemName: "arrow.turn.down.right")) { [weak self] _ in self?.send(.steer) })
             }
-            items.append(UIAction(title: "Stop and send", image: UIImage(systemName: "stop.circle"), attributes: .destructive) { [weak self] _ in self?.send(.interrupt) })
+            items.append(UIAction(title: "Send now", subtitle: "Stop the running turn and run this", image: UIImage(systemName: "stop.circle"), attributes: .destructive) { [weak self] _ in self?.send(.interrupt) })
             actionButton.menu = UIMenu(title: "While the agent works", children: items)
             actionButton.showsMenuAsPrimaryAction = false
         } else {
@@ -643,10 +696,10 @@ final class ComposerBar: UIView, UITextViewDelegate, UIGestureRecognizerDelegate
         case .stop:
             UIImpactFeedbackGenerator(style: .rigid).impactOccurred()
             onStop?()
-        case .send:
-            send(.queue)
-        case .queue:
-            send(canSteer ? preferredDelivery : (preferredDelivery == .steer ? .queue : preferredDelivery))
+        case .send, .queue:
+            if let mode = ComposerDelivery.primary(action: currentAction) {
+                send(mode)
+            }
         }
     }
 

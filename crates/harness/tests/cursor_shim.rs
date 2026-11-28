@@ -732,6 +732,22 @@ async fn native_steering_waits_for_tool_completion_but_not_turn_completion() {
 }
 
 #[tokio::test]
+async fn steer_while_the_run_waits_on_background_subagents_goes_in_natively() {
+    use tokio::io::AsyncWriteExt;
+    let fixture = SessionFixture::new();
+    let (mut child, mut stdin, mut lines) = fixture.start("background-wait", false).await;
+    while frame(&mut lines).await["ev"] != "text" {}
+    stdin
+        .write_all(b"{\"op\":\"steer\",\"prompt\":\"while-you-wait\"}\n")
+        .await
+        .unwrap();
+    assert_eq!(frame(&mut lines).await["text"], "NATIVE:while-you-wait");
+    assert_eq!(frame(&mut lines).await["ev"], "steered");
+    assert_eq!(frame(&mut lines).await["status"], "finished");
+    finish(&mut child, stdin).await;
+}
+
+#[tokio::test]
 async fn newer_steers_submit_while_earlier_delivery_is_unacknowledged() {
     use tokio::io::AsyncWriteExt;
     let fixture = SessionFixture::new();

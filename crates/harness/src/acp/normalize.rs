@@ -51,6 +51,76 @@ pub(crate) fn chunk_text(update: &Value) -> Option<String> {
     (!text.is_empty()).then(|| text.to_owned())
 }
 
+/// Wire shape of a plan hand-off or a failed tool with no text. Grok's
+/// `exit_plan_mode` fails this way when the TUI approval view never opens:
+/// the transcript then shows `Plan: Exit (error)` and nothing else. The plan
+/// body is not logged. Nor is any other tool's title, only its length: an
+/// `execute` title is the whole shell command, heredocs and credentials
+/// included, and a fetch or search title is the URL or query.
+pub(crate) fn note_plan_tool_wire(update: &Value) {
+    let title = update.get("title").and_then(Value::as_str).unwrap_or("");
+    let tool = xai_tool_name(update).unwrap_or("");
+    let kind = update.get("kind").and_then(Value::as_str).unwrap_or("");
+    let status = update.get("status").and_then(Value::as_str).unwrap_or("");
+    let planish = is_plan_tool(tool, kind);
+    if !planish && (status != "failed" || tool_output(update).is_some()) {
+        return;
+    }
+    let label = if planish && kind != "execute" {
+        title
+    } else {
+        ""
+    };
+    tracing::debug!(
+        target: "zeron_harness::acp",
+        tool_call_id = %str_field(update, "toolCallId"),
+        status,
+        title = %label.chars().take(80).collect::<String>(),
+        title_len = title.len(),
+        tool,
+        kind,
+        content = %content_shape(update),
+        "acp tool wire"
+    );
+}
+
+/// A plan hand-off, by Grok's tool name or the ACP tool kind. Never by
+/// title: "plan" turns up in any command that explains or names one.
+fn is_plan_tool(tool: &str, kind: &str) -> bool {
+    matches!(tool, "enter_plan_mode" | "exit_plan_mode") || kind == "switch_mode"
+}
+
+/// Types and a short text preview. Enough to see an empty error versus a
+/// real message, without the plan markdown.
+fn content_shape(update: &Value) -> String {
+    let Some(items) = update.get("content").and_then(Value::as_array) else {
+        let keys: Vec<&str> = update
+            .as_object()
+            .map(|o| o.keys().map(String::as_str).collect())
+            .unwrap_or_default();
+        return format!("no content; keys={keys:?}");
+    };
+    if items.is_empty() {
+        return "content:[]".to_owned();
+    }
+    items
+        .iter()
+        .map(|item| {
+            let ty = item.get("type").and_then(Value::as_str).unwrap_or("?");
+            if ty != "content" {
+                return ty.to_owned();
+            }
+            let text = item
+                .get("content")
+                .and_then(content_block_text)
+                .unwrap_or("");
+            let preview: String = text.chars().take(180).collect();
+            format!("content:{} {preview:?}", text.len())
+        })
+        .collect::<Vec<_>>()
+        .join(" | ")
+}
+
 /// Joined text of a tool call's `content` array, capped; `None` when empty.
 fn tool_output(update: &Value) -> Option<String> {
     let parts: Vec<&str> = update
@@ -371,6 +441,7 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
         // before this map; a live user chunk is our own prompt echoed back.
         "user_message_chunk" => Vec::new(),
         "tool_call" => {
+            note_plan_tool_wire(update);
             let id = str_field(update, "toolCallId");
             let mut events = vec![AgentEvent::ToolCall {
                 id: id.clone(),
@@ -384,6 +455,7 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
             events
         }
         "tool_call_update" => {
+            note_plan_tool_wire(update);
             let id = str_field(update, "toolCallId");
             let mut events = Vec::new();
             // Refresh the call only when the update carries new SHAPE — kind,
@@ -453,7 +525,32 @@ pub(crate) fn map_update(update: &Value) -> Vec<AgentEvent> {
                 Vec::new()
             }
         }
-        "current_mode_update" | "config_option_update" | "session_info_update" => Vec::new(),
+        // The agent switched mode on its own (e.g. leaving plan mode): the
+        // engine mirrors it onto the chat's Mode chip.
+        "current_mode_update" => update
+            .get("currentModeId")
+            .and_then(Value::as_str)
+            .filter(|mode| !mode.is_empty())
+            .map(|mode| {
+                vec![AgentEvent::ModeChanged {
+                    mode: mode.to_owned(),
+                }]
+            })
+            .unwrap_or_default(),
+        // The agent named its session (Cursor and Grok do on the first turn).
+        // A null title clears it on the agent's side; Zeron keeps the old one.
+        "session_info_update" => update
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|title| !title.is_empty())
+            .map(|title| {
+                vec![AgentEvent::TitleChanged {
+                    title: title.to_owned(),
+                }]
+            })
+            .unwrap_or_default(),
+        "config_option_update" => Vec::new(),
         _ => Vec::new(),
     }
 }
@@ -501,15 +598,19 @@ pub(crate) fn parse_commands(value: Option<&Value>) -> Vec<SlashCommand> {
 }
 
 /// `session/request_permission` options (`{optionId, name, kind}`) → the
-/// preferred auto-approve choice: `allow_always` > `allow_once` > first.
+/// preferred auto-approve choice: `allow_once` > `allow_always` > first.
+/// Once, because an agent may keep an "always" for good: `cursor-agent`
+/// writes each one into the allowlist of `~/.cursor/cli-config.json`, where
+/// it also covers the person's own Cursor sessions. The run is asked again
+/// and answered again, which costs a round trip and saves nothing.
 pub(crate) fn preferred_allow_option(options: &[Value]) -> Option<String> {
     let by_kind = |kind: &str| {
         options
             .iter()
             .find(|o| o.get("kind").and_then(Value::as_str) == Some(kind))
     };
-    by_kind("allow_always")
-        .or_else(|| by_kind("allow_once"))
+    by_kind("allow_once")
+        .or_else(|| by_kind("allow_always"))
         .or_else(|| options.first())
         .map(|o| str_field(o, "optionId"))
         .filter(|id| !id.is_empty())
@@ -519,6 +620,91 @@ pub(crate) fn preferred_allow_option(options: &[Value]) -> Option<String> {
 mod tests {
     use super::*;
     use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    /// Collects every event logged on this thread as `LEVEL field=value …`.
+    struct LogLines(Arc<Mutex<Vec<String>>>);
+
+    struct Line(String);
+
+    impl tracing::field::Visit for Line {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.0.push_str(&format!(" {}={value:?}", field.name()));
+        }
+    }
+
+    impl tracing::Subscriber for LogLines {
+        fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+        fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+        fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+        fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut line = Line(event.metadata().level().to_string());
+            event.record(&mut line);
+            self.0.lock().unwrap().push(line.0);
+        }
+        fn enter(&self, _: &tracing::span::Id) {}
+        fn exit(&self, _: &tracing::span::Id) {}
+    }
+
+    fn logged(update: &Value) -> Vec<String> {
+        let lines = Arc::new(Mutex::new(Vec::new()));
+        tracing::subscriber::with_default(LogLines(lines.clone()), || map_update(update));
+        let lines = lines.lock().unwrap();
+        lines.clone()
+    }
+
+    #[test]
+    fn the_wire_diagnostic_never_logs_a_shell_command() {
+        // A command that mentions a plan is not a plan tool.
+        let running = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t1",
+            "title": "psql postgres://app:hunter2@db/app -c 'explain plan'",
+            "kind": "execute",
+            "status": "in_progress",
+        });
+        assert_eq!(logged(&running), Vec::<String>::new());
+
+        // A tool that failed without output is noted, minus its title.
+        let mut failed = running.clone();
+        failed["status"] = json!("failed");
+        failed["_meta"] = json!({ "x.ai/tool": { "name": "run_terminal_command" } });
+        let lines = logged(&failed);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].starts_with("DEBUG "), "{lines:?}");
+        assert!(lines[0].contains("run_terminal_command"), "{lines:?}");
+        assert!(!lines[0].contains("hunter2"), "{lines:?}");
+
+        // So is a search or fetch, whose title is the query or URL.
+        let fetch = json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": "t2",
+            "title": "https://api.example/plan?apiKey=hunter2",
+            "kind": "fetch",
+            "status": "failed",
+        });
+        let lines = logged(&fetch);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(!lines[0].contains("hunter2"), "{lines:?}");
+
+        // The plan hand-off keeps its label, whatever its status.
+        let plan = json!({
+            "sessionUpdate": "tool_call",
+            "toolCallId": "t3",
+            "title": "Plan: Exit",
+            "status": "pending",
+            "_meta": { "x.ai/tool": { "name": "exit_plan_mode" } },
+        });
+        let lines = logged(&plan);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(lines[0].contains("Plan: Exit"), "{lines:?}");
+        assert!(lines[0].contains("exit_plan_mode"), "{lines:?}");
+    }
 
     #[test]
     fn message_and_thought_chunks_map_to_deltas() {
@@ -723,6 +909,27 @@ mod tests {
     }
 
     #[test]
+    fn session_info_titles_become_title_events() {
+        let update = json!({
+            "sessionUpdate": "session_info_update",
+            "title": "  Concurrency Concepts Explained ",
+        });
+        assert_eq!(
+            map_update(&update),
+            vec![AgentEvent::TitleChanged {
+                title: "Concurrency Concepts Explained".into(),
+            }]
+        );
+        for empty in [
+            json!({ "sessionUpdate": "session_info_update", "title": null }),
+            json!({ "sessionUpdate": "session_info_update", "title": "  " }),
+            json!({ "sessionUpdate": "session_info_update", "updatedAt": "2026-10-24T00:00:00Z" }),
+        ] {
+            assert!(map_update(&empty).is_empty(), "{empty}");
+        }
+    }
+
+    #[test]
     fn output_and_diff_caps_apply() {
         let big = "x".repeat(OUTPUT_CAP + 100);
         let update = json!({
@@ -747,13 +954,25 @@ mod tests {
     }
 
     #[test]
-    fn permission_options_prefer_allow_always() {
-        let options = vec![
-            json!({ "optionId": "once", "name": "Allow once", "kind": "allow_once" }),
-            json!({ "optionId": "always", "name": "Always", "kind": "allow_always" }),
-            json!({ "optionId": "no", "name": "Reject", "kind": "reject_once" }),
+    fn permission_options_prefer_allow_once_as_cursor_keeps_an_always() {
+        // cursor-agent's own three, in its order and in any other.
+        let cursor = vec![
+            json!({ "optionId": "allow-once", "name": "Allow once", "kind": "allow_once" }),
+            json!({ "optionId": "allow-always", "name": "Allow always", "kind": "allow_always" }),
+            json!({ "optionId": "reject-once", "name": "Reject", "kind": "reject_once" }),
         ];
-        assert_eq!(preferred_allow_option(&options), Some("always".into()));
+        assert_eq!(preferred_allow_option(&cursor), Some("allow-once".into()));
+        let always_first: Vec<Value> = cursor.iter().rev().cloned().collect();
+        assert_eq!(
+            preferred_allow_option(&always_first),
+            Some("allow-once".into())
+        );
+        // An agent that offers no once still runs.
+        let only_always = vec![
+            json!({ "optionId": "session", "kind": "allow_always" }),
+            json!({ "optionId": "no", "kind": "reject_once" }),
+        ];
+        assert_eq!(preferred_allow_option(&only_always), Some("session".into()));
         let only_reject = vec![json!({ "optionId": "no", "kind": "reject_once" })];
         assert_eq!(preferred_allow_option(&only_reject), Some("no".into()));
         assert_eq!(preferred_allow_option(&[]), None);

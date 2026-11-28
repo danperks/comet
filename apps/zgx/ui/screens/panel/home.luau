@@ -32,6 +32,7 @@ local Icon = require("@ds/icon")
 local Tile = require("@ds/tile")
 local Tooltip = require("@ds/tooltip")
 local sessions = require("@account/sessions")
+local forge_agents = require("@account/forge_agents")
 local route = require("@app/screens/shell/route")
 local boundary = require("@app/screens/shell/boundary")
 local store = require("@app/screens/chat/store")
@@ -40,6 +41,10 @@ local api = require("@app/screens/panel/home_api")
 local Previews = require("@app/screens/panel/previews")
 -- Which finished lanes you've seen (their tabs in front).
 local lanes_seen = require("@app/screens/panel/lanes_seen")
+-- (Forge: `plan-view`.)
+local Plan = require("@app/screens/panel/plan")
+-- Forge: the Screen tab (the `screen-share` patch).
+local ForgeScreen = require("@app/screens/panel/forge_screen_pane")
 
 local M = {}
 
@@ -1246,11 +1251,62 @@ M.Page = ui.component(function(props: Props): Node
 			fork(sid)
 		end })
 	end
+	-- Forge: the chat's host's screen (screens/panel/forge_screen_pane).
+	if sid then
+		table.insert(choices, ForgeScreen.choice(sid, props.open_plugin_tab) :: any)
+	end
 	local letters: { [string]: () -> () } = {}
 	local rows: { Node } = {}
 	for _, c in choices do
 		letters[c.key] = c.run
 		table.insert(rows, PanelHome.Choice { id = c.id, icon = c.icon, label = locale.t(c.label), key = c.key, on_click = c.run })
+	end
+	-- Forge: an Agent's coordinator chat offers its pane (Board, Memory,
+	-- Settings: screens/panel/forge_agent_pane), as the old desktop's "+".
+	if sid then
+		local function agent(): any
+			return forge_agents.for_chat(sid)
+		end
+		local function open_agent()
+			local a = agent()
+			if a then
+				(require :: any)("@app/screens/panel/forge_agent_pane").open(a)
+			end
+		end
+		-- (Its letter is the home's only in an Agent's chat: passed on, else.)
+		letters["A"] = function()
+			if agent() then
+				open_agent()
+			else
+				passed:set({ key = "A", n = passed:peek().n + 1 })
+			end
+		end
+		table.insert(
+			rows,
+			ui.show(function(): boolean
+				return agent() ~= nil
+			end, PanelHome.Choice { id = "panel-open-agent", icon = "bot", label = locale.t("forge.agents.pane.choice"), key = "A", on_click = open_agent })
+		)
+	end
+	-- (Forge: `plan-view`.) The chat's Plan tab, once it holds a write-up
+	-- (until then no row, and its letter goes where any other does).
+	if sid then
+		local function open_plan()
+			Plan.open(sid)
+		end
+		letters["P"] = function()
+			if Plan.has(sid, true) then
+				open_plan()
+			else
+				passed:set({ key = "P", n = passed:peek().n + 1 })
+			end
+		end
+		table.insert(
+			rows,
+			ui.show(function(): boolean
+				return Plan.has(sid)
+			end, PanelHome.Choice { id = "panel-open-plan", icon = "checklist", label = locale.t("panel.empty.plan"), key = "P", on_click = open_plan })
+		)
 	end
 	-- Its letters heard while it's here (one home at a time: the last made).
 	local mine: Live = {

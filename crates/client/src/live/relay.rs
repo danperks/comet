@@ -17,6 +17,7 @@ use crate::error::{ClientError, Result};
 use crate::rpc::ProgressFn;
 use crate::{lock, now_ms};
 
+
 /// Default unary deadline (engine forward DEFAULT); long ones below.
 const CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// Raw bytes per UploadChunk slice (≈680k base64 chars — under Cloudflare's
@@ -132,6 +133,11 @@ impl Relay {
         for (_, token) in lock(&self.watches).drain() {
             token.cancel();
         }
+    }
+
+    /// Backgrounding: close the links with nothing in flight.
+    pub(crate) fn drop_idle_links(&self) -> usize {
+        self.links.drop_idle_links()
     }
 
     /// Presence says `device_id` is alive again: dial immediately next time.

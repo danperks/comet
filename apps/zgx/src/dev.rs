@@ -2,8 +2,9 @@
 //! alone, never in a release or the beta. Each one lets whoever sets the
 //! environment past a decision the user makes:
 //! - `ZERON_ZGX_DEV_PLUGINS` loads unsigned plugins with all they ask for;
-//! - `ZERON_ZGX_REVIEW` / `ZERON_ZGX_TEMPLATE_REVIEW` serve devtools (click,
-//!   type) on a consent window;
+//! - `ZERON_ZGX_REVIEW` / `ZERON_ZGX_TEMPLATE_REVIEW` /
+//!   `ZERON_ZGX_COMPUTER_USE_REVIEW` serve devtools (click, type) on a
+//!   consent window;
 //! - `ZGX_INSPECT_SOCKET` serves devtools on the main window.
 //!
 //! An agent (or anything else) launching Zeron sets its environment, so a
@@ -19,6 +20,7 @@ pub const SWITCHES: &[&str] = &[
     "ZERON_ZGX_DEV_SERVICE",
     "ZERON_ZGX_REVIEW",
     "ZERON_ZGX_TEMPLATE_REVIEW",
+    "ZERON_ZGX_COMPUTER_USE_REVIEW",
     "ZGX_INSPECT_SOCKET",
 ];
 

@@ -689,7 +689,7 @@ fn logins_value() -> Value {
 /// The sign-in an agent's Add account starts: an agent signing into several
 /// providers starts its first (crates/proto/src/providers.rs
 /// `login_options`), the one the shipping app lists first.
-fn login_provider(id: &str) -> Option<&'static str> {
+pub(crate) fn login_provider(id: &str) -> Option<&'static str> {
     match id {
         "opencode" => Some("openai"),
         "pi" | "hermes" => Some("openai-codex"),
@@ -699,7 +699,7 @@ fn login_provider(id: &str) -> Option<&'static str> {
 
 /// A page the browser may open for a sign-in: the web, or this Mac's own
 /// loopback (crates/ui/src/settings/accounts.rs `is_openable_login_url`).
-fn openable(url: &str) -> bool {
+pub(crate) fn openable(url: &str) -> bool {
     !url.chars().any(char::is_control)
         && (url.starts_with("https://")
             || url.starts_with("http://127.0.0.1:")
@@ -2391,7 +2391,7 @@ pub(crate) fn reload() {
 
 /// `params` addressed to `target` (`targetDeviceId`), or as they are for
 /// this Mac's engine.
-fn addressed_to(target: Option<&str>, mut params: Json) -> Json {
+pub(crate) fn addressed_to(target: Option<&str>, mut params: Json) -> Json {
     if let (Some(target), Some(object)) = (target, params.as_object_mut()) {
         object.insert("targetDeviceId".into(), json!(target));
     }

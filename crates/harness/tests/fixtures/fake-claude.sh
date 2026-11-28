@@ -367,7 +367,7 @@ case "$first" in
 
 *scenario:typed-fork-replay*)
   # The typed `/fanout` capture (claude/live-2.1.310-typed-forked-command.jsonl)
-  # in two parts, for crates/engine/tests/claude_subagents.rs: the fork's start
+  # in two parts, for crates/engine/tests/it/claude_subagents.rs: the fork's start
   # and its agents' starts, then a hold while the fork "runs" (until the test
   # drops `release` in the cwd, 20 s at most), then everything the CLI holds
   # back until the fork is over.

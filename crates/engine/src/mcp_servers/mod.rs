@@ -17,6 +17,7 @@ pub mod local_store;
 pub mod oauth;
 pub mod presets;
 mod requests;
+pub mod slack_unfurl;
 pub mod vault_client;
 
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -78,6 +79,7 @@ pub fn handles(method: &str) -> bool {
             | methods::REQUEST_MCP_CHANGE
             | methods::GET_MCP_REQUEST
             | methods::RESOLVE_MCP_REQUEST
+            | zeron_proto::slack_link::methods::UNFURL_SLACK_LINK
     )
 }
 
@@ -106,6 +108,21 @@ struct OAuthClientOverride {
     client_id: Option<String>,
     client_secret: Option<String>,
     scopes: Vec<String>,
+}
+
+enum VaultUpsertError {
+    Unconfigured,
+    Other(String),
+}
+
+impl From<vault_client::VaultClientError> for VaultUpsertError {
+    fn from(err: vault_client::VaultClientError) -> Self {
+        if err.is_vault_unconfigured() {
+            Self::Unconfigured
+        } else {
+            Self::Other(err.message)
+        }
+    }
 }
 
 struct VaultState {
@@ -397,6 +414,16 @@ impl McpServers {
                     let mut state = lock(&self.vault);
                     state.disabled = view.disabled;
                     state.connections = view.connections;
+                    *lock(&self.vault_listed_at) = Some(Instant::now());
+                }
+                Err(err) if err.is_vault_unconfigured() => {
+                    tracing::debug!(
+                        error = %err,
+                        "mcp_servers: edge has no vault configured; using local storage"
+                    );
+                    let mut state = lock(&self.vault);
+                    state.disabled = true;
+                    state.connections.clear();
                     *lock(&self.vault_listed_at) = Some(Instant::now());
                 }
                 Err(err) => {
@@ -698,6 +725,14 @@ impl McpServers {
     ) -> Result<RpcReply, RpcError> {
         match method {
             methods::WATCH_MCP_SERVERS => Ok(RpcReply::Stream(self.watch_stream(zeron_rpc::caller()))),
+            zeron_proto::slack_link::methods::UNFURL_SLACK_LINK => {
+                let p: zeron_proto::slack_link::UnfurlSlackLinkParams = parse_params(params)?;
+                let preview = self
+                    .unfurl_slack_link(&p.url)
+                    .await
+                    .map_err(RpcError::Failed)?;
+                to_unary(&preview)
+            }
             methods::LIST_MCP_SERVERS => {
                 let caller = zeron_rpc::caller();
                 to_unary(&shown_to(&caller, self.snapshot()))
@@ -899,11 +934,24 @@ impl McpServers {
                 };
 
                 if let Some(vault) = vault {
-                    self.upsert_vault_server(&vault, &id, name, &raw_url, req)
-                        .await?;
-                    // If the server previously lived in local_store, remove the local copy.
-                    let _ = self.local_store.delete(&id);
-                    return Ok(self.publish_snapshot());
+                    match self
+                        .upsert_vault_server(&vault, &id, name.clone(), &raw_url, req.clone())
+                        .await
+                    {
+                        Ok(()) => {
+                            // If the server previously lived in local_store, remove the local copy.
+                            let _ = self.local_store.delete(&id);
+                            return Ok(self.publish_snapshot());
+                        }
+                        Err(VaultUpsertError::Unconfigured) => {
+                            let mut state = lock(&self.vault);
+                            state.disabled = true;
+                            state.connections.clear();
+                            *lock(&self.vault_listed_at) = Some(Instant::now());
+                            drop(state);
+                        }
+                        Err(VaultUpsertError::Other(err)) => return Err(err),
+                    }
                 }
 
                 self.upsert_local_remote_server(&id, name, &raw_url, req)?;
@@ -927,8 +975,8 @@ impl McpServers {
         name: String,
         url: &str,
         req: UpsertMcpServerRequest,
-    ) -> Result<(), String> {
-        let label = requested_account_label(&req)?;
+    ) -> Result<(), VaultUpsertError> {
+        let label = requested_account_label(&req).map_err(VaultUpsertError::Other)?;
         let transport_str = match req.transport {
             McpTransport::Sse => "sse",
             _ => "http",
@@ -958,7 +1006,7 @@ impl McpServers {
             lock(&self.oauth_overrides).remove(id);
         }
 
-        let new_material = build_vault_static_material(&req)?;
+        let new_material = build_vault_static_material(&req).map_err(VaultUpsertError::Other)?;
 
         // Vault PUT clears stored envelope when `material` is omitted. If we
         // are updating an existing Vault server with the same authKind and no
@@ -978,7 +1026,7 @@ impl McpServers {
             let updated = vault
                 .update_connection(id, &patch)
                 .await
-                .map_err(|e| e.message)?;
+                .map_err(VaultUpsertError::from)?;
             self.upsert_vault_cache(updated);
             return Ok(());
         }
@@ -1019,7 +1067,7 @@ impl McpServers {
         let created = vault
             .put_connection(id, &put_req)
             .await
-            .map_err(|e| e.message)?;
+            .map_err(VaultUpsertError::from)?;
         self.upsert_vault_cache(created);
         Ok(())
     }

@@ -21,6 +21,8 @@ return function(props: Props): Node
 	return Onboarding.Step {
 		step = props.step,
 		count = props.count,
+		-- (A self-hosted server has neither: this is its first step, and
+		-- there is no account to leave.)
 		back = if state.path:peek() == "signed_in"
 			then Onboarding.Quiet {
 				label = ui.t("onboarding.appearance.sign_out") :: any,
@@ -28,6 +30,7 @@ return function(props: Props): Node
 					auth.sign_out(actions.signed_out)
 				end,
 			}
+			elseif state.path:peek() == "self_hosted" then nil
 			else Onboarding.Back { on_click = props.on_back },
 		continue = { label = ui.t("common.continue") :: any, on_click = props.on_continue },
 		Onboarding.Form {

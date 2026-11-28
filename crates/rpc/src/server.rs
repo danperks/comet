@@ -214,18 +214,76 @@ pub async fn serve_ws_listener(listener: TcpListener, service: Arc<dyn RpcServic
 /// [`crate::agent_allowed`] methods and are served as
 /// [`crate::Caller::Agent`].
 pub async fn serve_ws_listener_scoped(listener: TcpListener, service: Arc<dyn RpcService>, tokens: IpcTokens) {
+    serve_ipc_listener(listener, service, tokens, None).await
+}
+
+/// Plain HTTP served on the IPC port beside the WebSocket RPC. A connection
+/// whose first request line names a path [`LocalHttp::claims`] is handed over
+/// whole instead of going through the WebSocket handshake. The handler checks
+/// every request itself: Origin, and the bearer via
+/// [`crate::ipc_auth::bearer_scope`].
+#[async_trait::async_trait]
+pub trait LocalHttp: Send + Sync {
+    fn claims(&self, path: &str) -> bool;
+    async fn serve(&self, stream: TcpStream, tokens: Arc<IpcTokens>);
+}
+
+/// [`serve_ws_listener_scoped`], with `http` taking the connections it claims.
+pub async fn serve_ipc_listener(
+    listener: TcpListener,
+    service: Arc<dyn RpcService>,
+    tokens: IpcTokens,
+    http: Option<Arc<dyn LocalHttp>>,
+) {
     let tokens = Arc::new(tokens);
     loop {
         match listener.accept().await {
             Ok((stream, peer)) => {
                 tracing::debug!(%peer, "rpc: connection accepted");
-                tokio::spawn(serve_ws_socket(stream, service.clone(), tokens.clone()));
+                let (service, tokens, http) = (service.clone(), tokens.clone(), http.clone());
+                tokio::spawn(async move {
+                    if let Some(http) = http
+                        && request_path(&stream).await.is_some_and(|path| http.claims(&path))
+                    {
+                        let _ = stream.set_nodelay(true);
+                        http.serve(stream, tokens).await;
+                        return;
+                    }
+                    serve_ws_socket(stream, service, tokens).await
+                });
             }
             Err(err) => {
                 tracing::warn!(error = %err, "rpc: accept failed");
                 tokio::time::sleep(std::time::Duration::from_millis(100)).await;
             }
         }
+    }
+}
+
+/// The path on a connection's first request line, read without consuming it
+/// (the WebSocket handshake still sees every byte). `None` when the client
+/// sends no complete request line within a few seconds.
+async fn request_path(stream: &TcpStream) -> Option<String> {
+    let mut buf = [0u8; 2048];
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(5);
+    let mut seen = 0;
+    loop {
+        let n = tokio::time::timeout_at(deadline, stream.peek(&mut buf)).await.ok()?.ok()?;
+        if n == 0 {
+            return None;
+        }
+        if let Some(end) = buf[..n].iter().position(|b| *b == b'\n') {
+            let line = std::str::from_utf8(&buf[..end]).ok()?;
+            return line.split_whitespace().nth(1).map(str::to_owned);
+        }
+        if n == buf.len() {
+            return None;
+        }
+        // `peek` returns at once while the bytes it already saw are buffered.
+        if n == seen {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        seen = n;
     }
 }
 

@@ -11,6 +11,22 @@
 //! release even when it's older. The engine follows the new bundle by
 //! itself once nothing runs.
 //!
+//! One nobody is there to restart for installs by itself too (the fleet's
+//! desktops sit open for days: [`AWAY`]): once a downloaded update has
+//! waited through 15 minutes without a key or the pointer, the app
+//! installs it and comes back on it, as "Restart to update" would, but for
+//! the engine, which is left running (its chats carry on, and it moves to
+//! the new bundle's once they're quiet). Not while a file has unsaved
+//! edits (`about.unsaved`, from screens/files/workspace), which a restart
+//! would lose. macOS only (the idle time is the window server's), and only
+//! with automatic updates on (`ZERON_AUTO_UPDATE`).
+//!
+//! A self-hosted install's feed is its own edge's (`ZERON_EDGE_URL`:
+//! scripts/publish-fleet.sh), which has one channel: "Get beta updates"
+//! isn't offered there. Its versions are the fleet's stamps
+//! (`0.3.10.202611200900`: the workspace's and when it was built), which
+//! compare as versions do.
+//!
 //! **A development build** has no bundle to update: the page shows the
 //! engine's updater (the engine on this computer, which knows its version and the
 //! newest release and updates an install it manages), as before.
@@ -28,12 +44,18 @@
 //!                    { version }; rejects with unmanaged, current, offline,
 //!                    held or failed
 //!   about.channel(beta)  get beta updates or not; rejects with why not
+//!   about.unsaved(on)    a file in this window has unsaved edits, or none
+//!                        does any more
 
 use std::{
-    cell::RefCell,
+    cell::{Cell, RefCell},
     path::PathBuf,
-    rc::Rc,
-    sync::OnceLock,
+    rc::{Rc, Weak},
+    sync::{
+        OnceLock,
+        atomic::{AtomicBool, Ordering},
+    },
+    time::Duration,
 };
 
 use serde_json::{Value as Json, json};
@@ -60,10 +82,20 @@ struct About {
     desktop: RefCell<Option<Rc<Desktop>>>,
     /// To quit for "Restart to update".
     windows: RefCell<Option<WindowFactory>>,
+    /// Each window's word on whether a file in it has unsaved edits
+    /// (`about.unsaved`), for as long as the window is there.
+    unsaved: RefCell<Vec<Weak<Cell<bool>>>>,
 }
 
 /// How long a restart to update waits on the engine going with it.
 const ENGINE_STOP_PATIENCE: std::time::Duration = std::time::Duration::from_secs(8);
+
+/// No key and no pointer for this long: nobody is at the computer.
+const AWAY: Duration = Duration::from_secs(15 * 60);
+
+/// This quit installs an update with nobody there, and the app comes
+/// straight back ([`installing_while_away`]).
+static INSTALLING_WHILE_AWAY: AtomicBool = AtomicBool::new(false);
 
 thread_local! {
     static ABOUT: Rc<About> = Rc::default();
@@ -115,6 +147,12 @@ struct Desktop {
     flow: RefCell<Flow>,
     /// Why "Get beta updates" couldn't turn on, after a try.
     note: RefCell<Option<String>>,
+    /// Whether the feed has channels to choose between ([`offers_channels`]).
+    channels: bool,
+    /// Wakes the wait for nobody to be here ([`Desktop::install_when_away`]),
+    /// while there is one: an update is staged, or the last unsaved edit
+    /// was saved.
+    nudge: RefCell<Option<zgx::task::LatestSender<()>>>,
 }
 
 impl Desktop {
@@ -145,7 +183,9 @@ impl Desktop {
                 Err(error) => eprintln!("zeron-zgx: updates: couldn't leave the beta channel: {error}"),
             }
         }
-        let edge = crate::auth::endpoint().edge;
+        let account = crate::auth::endpoint();
+        let channels = offers_channels(install.follows_channels(), account.name);
+        let edge = account.edge;
         let checker = {
             let _runtime = tokio().enter();
             Updater::spawn_desktop(edge.clone())
@@ -161,7 +201,66 @@ impl Desktop {
             status: RefCell::default(),
             flow: RefCell::new(Flow::Idle),
             note: RefCell::default(),
+            channels,
+            nudge: RefCell::default(),
         }))
+    }
+
+    /// Whether an update is downloaded and waiting to be installed.
+    fn staged(&self) -> bool {
+        matches!(*self.flow.borrow(), Flow::Ready { .. })
+    }
+
+    /// Installs a staged update once nobody has been at the computer for
+    /// [`AWAY`], and comes back on it. One wait for the app's life, asleep
+    /// until there's something to wait for: an update staged (a nudge),
+    /// then the moment the person could first have been away that long;
+    /// held by unsaved edits until they're saved (a nudge again). Called
+    /// whenever either changes: it nudges the wait, or starts it (the
+    /// first time, or when the last went with the window it ran on).
+    fn install_when_away(self: &Rc<Self>) {
+        if !self.automatic || !cfg!(target_os = "macos") {
+            return;
+        }
+        if self.nudge.borrow().as_ref().is_some_and(|wait| wait.send(())) {
+            return;
+        }
+        let (tell, mut nudged) = zgx::task::latest::<()>();
+        *self.nudge.borrow_mut() = Some(tell);
+        let me = self.clone();
+        engine::get().spawn(async move {
+            loop {
+                match away_step(me.staged(), unsaved_edits(), user_idle()) {
+                    Away::Hold => {
+                        if nudged.recv().await.is_none() {
+                            return;
+                        }
+                    }
+                    Away::Wait(wait) => zgx::timer::sleep(wait).await,
+                    Away::Install => break,
+                }
+            }
+            let about = ABOUT.with(Rc::clone);
+            match me.install_for_restart() {
+                Ok(version) => {
+                    eprintln!("zeron-zgx: updates: nobody's here: installed {version}, coming back on it");
+                    publish();
+                    INSTALLING_WHILE_AWAY.store(true, Ordering::SeqCst);
+                    // (The engine stays up: what it's running carries on, and
+                    // it follows the new bundle once that's quiet.)
+                    if let Some(windows) = about.windows.borrow().as_ref() {
+                        windows.quit();
+                    }
+                }
+                Err(message) => {
+                    // (Said on the page, as a failed "Restart to update" is.
+                    // Not tried again by itself: the next download is.)
+                    eprintln!("zeron-zgx: updates: installing with nobody here failed: {message}");
+                    me.nudge.borrow_mut().take();
+                    publish();
+                }
+            }
+        });
     }
 
     fn self_updating(&self) -> bool {
@@ -236,6 +335,8 @@ impl Desktop {
                 }
             };
             publish();
+            // Staged: installed by itself if nobody comes back to restart.
+            me.install_when_away();
         });
     }
 
@@ -276,7 +377,7 @@ impl Desktop {
         let status = status.as_ref();
         let channel = zeron_update::channel::read(&self.data_dir).channel;
         fields.push(("self_updating", Value::Bool(self.self_updating())));
-        fields.push(("channels", Value::Bool(self.install.follows_channels())));
+        fields.push(("channels", Value::Bool(self.channels)));
         fields.push(("channel", Value::from(channel.as_str())));
         // (The floor is macOS's alone.)
         if matches!(self.install, InstallKind::MacApp { .. }) {
@@ -315,6 +416,77 @@ pub fn install_on_quit() {
     if let Some(desktop) = ABOUT.with(|a| a.desktop.borrow().clone()) {
         desktop.install_on_quit();
     }
+}
+
+/// Whether this quit is the app installing an update with nobody there:
+/// it comes straight back, so nothing is asked about what's running (the
+/// question would wait on someone who isn't here, and the update with it).
+pub fn installing_while_away() -> bool {
+    INSTALLING_WHILE_AWAY.load(Ordering::SeqCst)
+}
+
+/// Whether "Get beta updates" is offered: an install that follows the
+/// channel on record, on Zeron's own feed. A self-hosted edge's feed
+/// (scripts/publish-fleet.sh) is one channel: choosing beta there would
+/// ask it for releases it doesn't have, and find none from then on.
+fn offers_channels(follows_channels: bool, account: &str) -> bool {
+    follows_channels && account != "self-hosted"
+}
+
+/// What the wait for nobody to be here does next.
+#[derive(Debug, PartialEq)]
+enum Away {
+    /// Nothing to do until told otherwise: no update staged, or unsaved
+    /// edits a restart would lose.
+    Hold,
+    /// Someone was here this recently: look again once they could have
+    /// been away long enough.
+    Wait(Duration),
+    Install,
+}
+
+/// With an update `staged`, a file's edits `unsaved` or not, and the
+/// computer untouched for `idle`.
+fn away_step(staged: bool, unsaved: bool, idle: Duration) -> Away {
+    if !staged {
+        Away::Hold
+    } else if idle < AWAY {
+        Away::Wait(AWAY - idle)
+    } else if unsaved {
+        Away::Hold
+    } else {
+        Away::Install
+    }
+}
+
+/// Whether a file in any window has unsaved edits (windows that have
+/// closed say nothing).
+fn unsaved_edits() -> bool {
+    ABOUT.with(|a| {
+        let mut windows = a.unsaved.borrow_mut();
+        windows.retain(|window| window.strong_count() > 0);
+        windows.iter().any(|window| window.upgrade().is_some_and(|unsaved| unsaved.get()))
+    })
+}
+
+/// How long since a key was pressed or the pointer moved, anywhere on
+/// this Mac (the window server's count for the session).
+#[cfg(target_os = "macos")]
+fn user_idle() -> Duration {
+    #[link(name = "CoreGraphics", kind = "framework")]
+    unsafe extern "C" {
+        fn CGEventSourceSecondsSinceLastEventType(state: i32, event_type: u32) -> f64;
+    }
+    // SAFETY: a plain C call that reads a counter; no pointers.
+    // (kCGEventSourceStateCombinedSessionState, kCGAnyInputEventType.)
+    let seconds = unsafe { CGEventSourceSecondsSinceLastEventType(0, u32::MAX) };
+    Duration::try_from_secs_f64(seconds).unwrap_or_default()
+}
+
+/// Elsewhere an update waits for a quit or "Restart to update".
+#[cfg(not(target_os = "macos"))]
+fn user_idle() -> Duration {
+    Duration::ZERO
 }
 
 fn publish() {
@@ -423,6 +595,21 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
                 Ok(answer) => Ok(Value::record([("version", Value::from(answer["version"].as_str().unwrap_or("")))])),
                 Err(error) => Err(apply_outcome(&error).to_string()),
             }
+        }
+    });
+    // Whether a file in this window has unsaved edits: an update isn't
+    // installed by itself while one does (`install_when_away`). The
+    // window's own word, gone with the window.
+    let unsaved = Rc::new(Cell::new(false));
+    about.unsaved.borrow_mut().push(Rc::downgrade(&unsaved));
+    let a = about.clone();
+    host.action("about.unsaved", move |on| {
+        let was = unsaved.replace(on.truthy());
+        // (Saved: what waited on it looks again.)
+        if was && !on.truthy()
+            && let Some(desktop) = a.desktop.borrow().clone()
+        {
+            desktop.install_when_away();
         }
     });
     let a = about.clone();
@@ -669,6 +856,83 @@ mod tests {
         assert!(!value.field("self_updating").is_some_and(Value::truthy));
         assert!(!value.field("channels").is_some_and(Value::truthy));
         assert_eq!(value.field("app_version").map(|v| v.to_json()).as_deref(), Some(format!("\"{APP_VERSION}\"").as_str()));
+    }
+
+    /// An update staged with nobody at the computer installs once they've
+    /// been away for a quarter of an hour; until then it looks again when
+    /// they could first have been; and never over unsaved edits.
+    #[test]
+    fn a_staged_update_installs_once_nobody_is_here() {
+        let minutes = |m: u64| Duration::from_secs(m * 60);
+        // Nothing staged: nothing to wait for, however long it's been.
+        assert_eq!(away_step(false, false, minutes(60)), Away::Hold);
+        // Someone was here four minutes ago: again in eleven.
+        assert_eq!(away_step(true, false, minutes(4)), Away::Wait(minutes(11)));
+        assert_eq!(away_step(true, false, Duration::ZERO), Away::Wait(AWAY));
+        // Away long enough.
+        assert_eq!(away_step(true, false, AWAY), Away::Install);
+        assert_eq!(away_step(true, false, minutes(600)), Away::Install);
+        // Unsaved edits hold it, until they're saved (a nudge), and it's
+        // still a wait while someone's only just left.
+        assert_eq!(away_step(true, true, minutes(600)), Away::Hold);
+        assert_eq!(away_step(true, true, minutes(14)), Away::Wait(minutes(1)));
+    }
+
+    /// A window's unsaved edits count while the window is there.
+    #[test]
+    fn unsaved_edits_are_each_window_s_while_it_s_open() {
+        let about = ABOUT.with(Rc::clone);
+        assert!(!unsaved_edits());
+        let (one, other) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(true)));
+        about.unsaved.borrow_mut().extend([Rc::downgrade(&one), Rc::downgrade(&other)]);
+        assert!(unsaved_edits());
+        other.set(false);
+        assert!(!unsaved_edits());
+        one.set(true);
+        assert!(unsaved_edits());
+        // Its window closed: its edits went with it.
+        drop(one);
+        assert!(!unsaved_edits());
+        assert_eq!(about.unsaved.borrow().len(), 1);
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn idle_time_reads_from_the_window_server() {
+        assert!(user_idle() < Duration::from_secs(365 * 24 * 60 * 60));
+    }
+
+    /// A self-hosted edge's feed has one channel; Zeron's own offers beta
+    /// to an install that follows the channel on record.
+    #[test]
+    fn a_self_hosted_feed_offers_no_beta_channel() {
+        assert!(offers_channels(true, "production"));
+        assert!(!offers_channels(true, "self-hosted"));
+        assert!(!offers_channels(false, "production"));
+    }
+
+    /// The fleet's builds are stamped `<workspace>.<YYYYMMDDHHMM>`
+    /// (scripts/publish-fleet.sh): a stable version, newer than the
+    /// workspace's own and than an earlier stamp, to every comparison this
+    /// page and its updater make.
+    #[test]
+    fn the_fleet_s_version_stamps_compare_as_versions() {
+        let (earlier, later) = ("0.3.10.202611200900", "0.3.10.202611201430");
+        assert_eq!(Channel::of_version(later), Channel::Stable);
+        assert!(zeron_update::version_newer(later, earlier));
+        assert!(!zeron_update::version_newer(earlier, later));
+        assert!(zeron_update::version_newer(earlier, "0.3.10"));
+        assert!(zeron_update::version_newer("0.3.11.202611210000", later));
+        // Another device moved this one on to the later build.
+        assert!(already_there(later, later, earlier));
+        assert!(!already_there(earlier, later, earlier));
+        let status = json!({ "currentVersion": later, "update": { "state": "updated", "targetVersion": later } });
+        assert_eq!(moved_on_to(&status, earlier).as_deref(), Some(later));
+        assert_eq!(moved_on_to(&status, later), None);
+        // The feed's offer to a running build.
+        let manifest = zeron_update::Manifest { version: later.into(), ..Default::default() };
+        assert!(zeron_update::offer(&manifest, earlier, Channel::Stable, Some(earlier), None).installs());
+        assert!(!zeron_update::offer(&manifest, later, Channel::Stable, Some(later), None).installs());
     }
 
     #[test]

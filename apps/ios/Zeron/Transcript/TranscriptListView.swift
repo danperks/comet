@@ -95,10 +95,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     private var visuals: [String: VisualView] = [:]
     private var memoryObserver: NSObjectProtocol?
     private var mathObserver: NSObjectProtocol?
+    private var lifecycleObservers: [NSObjectProtocol] = []
 
     deinit {
         if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
         if let mathObserver { NotificationCenter.default.removeObserver(mathObserver) }
+        lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
     }
     private var cacheOrder: [ModelKey] = []
     private var knownKeys = Set<UInt64>()
@@ -118,6 +120,38 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     /// Following the tail: new content keeps the bottom in view.
     private(set) var following = true
+
+    /// Extra height under the last laid-out row (the running-subagents card).
+    var trailingHeight: CGFloat = 0 {
+        didSet {
+            guard trailingHeight != oldValue else { return }
+            refreshRunway()
+            setNeedsLayout()
+        }
+    }
+    /// Placed at the end of the transcript content, on the message column.
+    /// Nil hides it.
+    weak var trailingCard: UIView? {
+        didSet {
+            oldValue?.removeFromSuperview()
+            if let trailingCard { addSubview(trailingCard) }
+        }
+    }
+    /// Space between the last row and the trailing card (desktop `SPACE_MD`).
+    static let trailingGap: CGFloat = 12
+    /// The column changed width (rotation, Dynamic Type): the trailing card's
+    /// owner re-measures it.
+    var onColumnChange: (() -> Void)?
+
+    /// The message column rows lay their content on (Rust `column_width`:
+    /// `MARGIN_X` each side, capped at `READING_WIDTH` and centered), in this
+    /// view's coordinates. Anything placed beside the rows aligns to it.
+    var columnRect: CGRect {
+        let margin = 18 * textScale
+        let width = min(max(layoutWidth - margin * 2, 40), 768 * textScale)
+        let x = max((layoutWidth - width) / 2, margin).rounded(.down)
+        return CGRect(x: x, y: 0, width: width, height: 0)
+    }
     var onFollowChange: ((Bool) -> Void)?
     /// A row's button was tapped (`sign-in` on an error card).
     var onAction: ((String) -> Void)?
@@ -125,6 +159,8 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var onSubagent: ((String, String, Bool) -> Void)?
     /// An agent message's sender caption was tapped (the sending chat's id).
     var onOpenChat: ((String) -> Void)?
+    /// A link to a file on the chat's host (a path, `file://`, `zeron-file:`).
+    var onOpenFile: ((TranscriptFileLink) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
     /// An attachment's picture, for an image chip opened full size.
@@ -183,7 +219,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     /// Resolve the prompt row and the height the runway holds for `frame`.
     private func contentHeight(for frame: LayoutFrame) -> CGFloat {
-        let natural = CGFloat(frame.totalHeight())
+        let natural = CGFloat(frame.totalHeight()) + trailingHeight
         if let before = queuedTurn {
             let n = Int(frame.rowCount())
             for i in stride(from: n - 1, through: max(0, n - 12), by: -1) {
@@ -291,6 +327,18 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             guard let self else { return }
             MathSettings.apply(to: self.engine)
         }
+        let center = NotificationCenter.default
+        lifecycleObservers = [
+            center.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                Self.backgrounded = true
+                guard let self, self.spring != nil else { return }
+                self.stopSpring()
+                if self.following, !self.isTracking { self.contentOffset.y = self.maxOffsetY }
+            },
+            center.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { _ in
+                Self.backgrounded = false
+            },
+        ]
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -312,13 +360,22 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     override func layoutSubviews() {
         super.layoutSubviews()
         let scale = UIFontMetrics(forTextStyle: .body).scaledValue(for: 17) / 17
+        var columnChanged = false
         if layoutWidth != viewportWidth || scale != textScale {
             viewportWidth = layoutWidth
             textScale = scale
             engine.setViewport(width: Float(layoutWidth), textScale: Float(scale))
+            columnChanged = true
         }
         layoutRows()
         refreshRunway()
+        if let trailingCard {
+            let column = columnRect
+            let y = max(0, contentSize.height - trailingHeight) + Self.trailingGap
+            trailingCard.frame = CGRect(x: column.minX, y: y, width: column.width, height: max(0, trailingHeight - Self.trailingGap))
+            trailingCard.isHidden = trailingHeight < 1
+        }
+        if columnChanged { onColumnChange?() }
         reportDistance()
     }
 
@@ -378,11 +435,38 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     func scrollToBottom(animated: Bool) {
         setFollowing(true)
         if animated {
-            startSpring()
+            startSpring(fast: true)
         } else {
             stopSpring()
             contentOffset.y = maxOffsetY
         }
+    }
+
+    /// The key of the first row laid out for transcript entry `entryId`
+    /// (stable across frames, unlike its index).
+    func rowKey(forEntry entryId: String) -> UInt64? {
+        guard let frame = current, let i = frame.indexOfEntry(entryId: entryId) else { return nil }
+        return frame.placement(index: i)?.key
+    }
+
+    /// The row's top edge (where its message starts) is inside the visible
+    /// band — between the bar's edge effect and the composer.
+    func rowTopIsInView(key: UInt64) -> Bool {
+        guard let frame = current, let i = frame.indexOf(key: key), let p = frame.placement(index: i) else { return false }
+        let top = contentOffset.y + adjustedContentInset.top
+        let bottom = contentOffset.y + bounds.height - adjustedContentInset.bottom
+        return CGFloat(p.y) >= top - 1 && CGFloat(p.y) < bottom
+    }
+
+    /// Put the row (its turn gap included) at the top of the visible area,
+    /// leaving the tail. False when the row isn't in the current frame.
+    @discardableResult
+    func scrollToRow(key: UInt64, animated: Bool) -> Bool {
+        guard let frame = current, let i = frame.indexOf(key: key), let p = frame.placement(index: i) else { return false }
+        setFollowing(false)
+        let target = min(maxOffsetY, max(-adjustedContentInset.top, CGFloat(p.y) - adjustedContentInset.top))
+        setContentOffset(CGPoint(x: contentOffset.x, y: target), animated: animated && !UIAccessibility.isReduceMotionEnabled)
+        return true
     }
 
     /// The system scroll-edge effect only engages after an on-screen scroll;
@@ -584,7 +668,9 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     /// in the direction of travel first.
     private func prefetch(frame: LayoutFrame, around band: ClosedRange<CGFloat>) {
         let ahead = bounds.height * 1.5
-        let down = panGestureRecognizer.velocity(in: self).y <= 0
+        // Direction of travel only matters mid-gesture; spring ticks and
+        // streaming frames (most layout passes) head for the tail.
+        let down = !(isTracking || isDecelerating) || panGestureRecognizer.velocity(in: self).y <= 0
         let ranges = down
             ? [(band.upperBound, band.upperBound + ahead), (band.lowerBound - ahead / 2, band.lowerBound)]
             : [(band.lowerBound - ahead, band.lowerBound), (band.upperBound, band.upperBound + ahead / 2)]
@@ -617,18 +703,58 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     // MARK: Follow spring
 
-    private func startSpring() {
-        guard spring == nil else { return }
+    /// The display link is alive only while there is distance to close.
+    var isSpringRunning: Bool { spring != nil }
+
+    /// Glide to the tail. Nothing to do when the tail is already in place
+    /// (a streaming frame that changed text but not height), or off screen /
+    /// backgrounded, where it lands at once: a spring nobody sees still
+    /// holds the panel at its top rate.
+    ///
+    /// The streaming follow runs at the panel's base rate: the critically
+    /// damped approach is frame-rate independent (`dt` from the link), and
+    /// 120 Hz for every token of a reply was the display's main cost. A
+    /// user's own jump (`scrollToBottom(animated:)`) asks for the full
+    /// ProMotion range for its short glide.
+    private func startSpring(fast: Bool = false) {
+        let delta = maxOffsetY - contentOffset.y
+        guard abs(delta) >= 0.5 else { return stopSpring() }
+        guard window != nil, !Self.backgrounded else {
+            stopSpring()
+            contentOffset.y = maxOffsetY
+            return
+        }
+        if let spring {
+            if fast { spring.preferredFrameRateRange = Self.fastRange }
+            return
+        }
         let link = CADisplayLink(target: self, selector: #selector(springTick(_:)))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = fast ? Self.fastRange : Self.followRange
         link.add(to: .main, forMode: .common)
         lastSpringTick = CACurrentMediaTime()
         spring = link
     }
 
+    private static let followRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
+    private static let fastRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+
     private func stopSpring() {
         spring?.invalidate()
         spring = nil
+    }
+
+    /// The app is in the background (PiP, a voice call, the delivery
+    /// grace task keep the process running): springs land at once.
+    private static var backgrounded = UIApplication.shared.applicationState == .background
+
+    override func didMoveToWindow() {
+        super.didMoveToWindow()
+        // Under a pushed screen the frames keep coming; the tail lands
+        // without a spring and glides again once back on screen.
+        if window == nil, spring != nil {
+            stopSpring()
+            if following, !isTracking { contentOffset.y = maxOffsetY }
+        }
     }
 
     @objc private func springTick(_ link: CADisplayLink) {
@@ -670,8 +796,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     @objc private func tapped(_ tap: UITapGestureRecognizer) {
         let point = tap.location(in: self)
         guard let row = visible.values.first(where: { !$0.isHidden && $0.frame.contains(point) }),
-              let url = row.link(at: tap.location(in: row))
+              let target = row.linkTarget(at: tap.location(in: row))
         else { return }
+        if let onOpenFile, let file = TranscriptFileLink(target) {
+            onOpenFile(file)
+            return
+        }
+        guard let url = URL(string: target) else { return }
         rowView(row, open: url)
     }
 
@@ -697,6 +828,12 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     func rowView(_ view: RowView, open url: URL) {
         guard let vc = findViewController() else { return }
         // An image chip opens its upload full size, as its thumbnail did.
+        // An agent's `[title](zeron-chat:<id>)`, or a conversation deep link,
+        // opens that chat here. Routing through the system would leave the app.
+        if let id = ZeronDeepLink.inAppChatId(url), let target = ZeronDeepLink.url(chatId: id) {
+            DeepLinkRouter.shared.open(target)
+            return
+        }
         if url.scheme == "zeron-preview" {
             guard let reference = URLComponents(url: url, resolvingAgainstBaseURL: false)?
                 .queryItems?.first(where: { $0.name == "ref" })?.value
@@ -715,13 +852,25 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             onOpenChat?(id)
             return
         }
-        if url.scheme == "http" || url.scheme == "https" {
-            let safari = SFSafariViewController(url: url)
-            safari.preferredControlTintColor = Palette.accent
-            vc.present(safari, animated: true)
-        } else {
+        switch SlackPermalink.handoff(for: url) {
+        case .slackApp:
+            // Universal links hand the https permalink to Slack when the app is installed.
+            // SFSafariViewController never does that handoff.
+            UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { [weak vc] opened in
+                guard !opened, let vc else { return }
+                DispatchQueue.main.async { Self.presentBrowser(url, from: vc) }
+            }
+        case .inAppBrowser:
+            Self.presentBrowser(url, from: vc)
+        case .system:
             UIApplication.shared.open(url)
         }
+    }
+
+    private static func presentBrowser(_ url: URL, from vc: UIViewController) {
+        let safari = SFSafariViewController(url: url)
+        safari.preferredControlTintColor = Palette.accent
+        vc.present(safari, animated: true)
     }
 
     func rowView(_ view: RowView, imageFor reference: String, into imageView: UIImageView) {
@@ -819,7 +968,7 @@ final class SelectTextViewController: UIViewController {
         let tv = UITextView()
         tv.text = text
         tv.isEditable = false
-        tv.font = mono ? Fonts.ui(.mono, 14) : Fonts.ui(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
+        tv.font = mono ? Fonts.exact(.mono, UIFontMetrics(forTextStyle: .body).scaledValue(for: 14)) : Fonts.exact(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
         tv.textColor = Palette.text
         tv.backgroundColor = .clear
         tv.textContainerInset = UIEdgeInsets(top: 16, left: 14, bottom: 32, right: 14)

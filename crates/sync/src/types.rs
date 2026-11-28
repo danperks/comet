@@ -26,6 +26,18 @@ pub enum SyncError {
     Closed,
 }
 
+/// A doc id the engine may open as a chat: edge-room shaped
+/// ([`zeron_proto::chat_mentions::is_plain_chat_id`], the edge's `ID_RE`,
+/// so `/chat2/{id}/ws` can exist) and not the registry doc, which fits the
+/// shape but belongs to the workspace host. Rollback copies
+/// (`{chat}.pre-chat2`) and canvas page bodies (`canvas/…`) fail the shape.
+/// Opening anything else as a chat ran the chat2 adopt over it: the boot
+/// prewarm opened `registry1.pre-chat2`, saved `registry1.pre-chat2.pre-chat2`,
+/// and dialled a room the edge 404s forever (2026-11-06).
+pub fn is_chat_doc_id(id: &str) -> bool {
+    id != zeron_doc::REGISTRY_DOC_ID && zeron_proto::chat_mentions::is_plain_chat_id(id)
+}
+
 /// Per-dial WebSocket URL provider — consulted before EVERY connection attempt,
 /// including background reconnects, so a short-lived auth token embedded in the
 /// URL (`?token=…`) is re-read fresh rather than frozen at first connect.

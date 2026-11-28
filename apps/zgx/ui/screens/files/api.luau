@@ -17,6 +17,8 @@
 --   api.watch(key, target)         its changes from now on, in `api.events`
 --   api.unwatch(key)
 --   api.frames(key, since)         a folder's kept frames past `since`, now
+--   api.unsaved(on)                tells the host a file has unsaved edits,
+--                                  or that none does any more
 --
 -- `api.events:get()` is `{ [key] = next }`: each watched folder's next
 -- frame number, `n` counting up per folder. Its frames stay with the host
@@ -142,6 +144,14 @@ end
 
 function M.unwatch(key: string)
 	ui.invoke("files.unwatch", key)
+end
+
+-- Whether a file has unsaved edits now, said to the host as it changes
+-- (src/about.rs `about.unsaved`): an update isn't installed by itself, the
+-- app restarting with nobody there, while there are edits to lose.
+function M.unsaved(on: boolean)
+	-- (A host with no updates of its own, a test's, has nobody to tell.)
+	pcall(ui.invoke, "about.unsaved", on)
 end
 
 return M

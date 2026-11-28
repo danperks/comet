@@ -336,11 +336,12 @@ impl SessionsEngine {
             // servers, the chat's origin and the host's credentials.
             let side_chats_only = self.inner.side_chats_only(chat_id, harness_id);
             let delegation = self.inner.delegation(chat_id);
-            let (mcp, grant) =
-                match self
-                    .inner
-                    .zeron_mcp(chat_id, side_chats_only, harness.wakes_on_background())
-                {
+            let (mcp, grant) = match self.inner.zeron_mcp(
+                chat_id,
+                side_chats_only,
+                harness.wakes_on_background(),
+                harness.mcp_call_limit(),
+            ) {
                     Some((server, grant)) => (Some(server), grant),
                     None => (None, None),
                 };
@@ -455,14 +456,6 @@ impl SessionsEngine {
     /// The chats with a warm start (tests, diagnostics).
     pub fn warm_chats(&self) -> Vec<String> {
         lock(&self.inner.warm).keys().cloned().collect()
-    }
-
-    fn scratch_root(&self) -> std::path::PathBuf {
-        self.inner
-            .scratch_root
-            .get()
-            .cloned()
-            .unwrap_or_else(|| crate::repos::home_dir().join(".zeron").join("scratch"))
     }
 
     /// Stops the warm start once its lease runs out unrenewed.

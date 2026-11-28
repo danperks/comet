@@ -31,6 +31,7 @@ mod about;
 #[cfg(all(windows, feature = "beta"))]
 mod windows_install;
 mod acp_registry;
+mod agent_tools;
 mod agents;
 mod appshots;
 mod auth;
@@ -46,7 +47,22 @@ mod engine_update;
 mod editor_menu;
 mod favicons;
 mod files;
+mod forge_agent_lines;
+mod forge_running_children;
+mod forge_subagent_wait;
+mod forge_transcript_import;
 mod fonts;
+mod forge_agents;
+mod forge_cursor;
+mod forge_link_previews;
+mod forge_machines;
+mod forge_opus_lock;
+mod forge_pr_links;
+mod forge_prs;
+mod forge_session_list;
+mod forge_sign_in;
+mod forge_space_icons;
+mod forge_sounds;
 mod github;
 mod haptics;
 mod heap;
@@ -58,11 +74,14 @@ mod math;
 mod mcp;
 mod menu_bar;
 mod mermaid;
+mod pairing;
 mod plugins;
+mod pr_watch_load;
 mod previews;
 mod projects;
 mod quit_prompt;
 mod relaunch;
+mod screen_share;
 mod session_home;
 mod sessions;
 mod settings;
@@ -325,7 +344,8 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Where a launch opens (`opening`). Asking for `intro` still plays it.
     if matches!(screen, Screen::Intro) && !asked_for_intro {
         let session = auth::session_exists();
-        match opening(session, session && finished_setup_before(), welcomed(), onboarded()) {
+        let finished_before = session && finished_setup_before() && has_hosted_account(auth::endpoint().open_edge());
+        match opening(session, finished_before, welcomed(), onboarded()) {
             Opening::Intro => {}
             Opening::Welcome => WELCOME.store(true, std::sync::atomic::Ordering::Relaxed),
             Opening::Setup => screen = Screen::Onboarding,
@@ -385,14 +405,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     })?;
     // Quitting with "Keep Zeron running after you quit" off: the engine
     // stops once its work is done, asking first about any still running
-    // (src/quit_prompt.rs). (Not for a relaunch: the app is coming back.)
-    if !relaunch::asked() {
+    // (src/quit_prompt.rs). (Not for a relaunch: the app is coming back.
+    // Nor for an update installed with nobody here, src/about.rs: it comes
+    // back too, and there's nobody to ask.)
+    if !relaunch::asked() && !about::installing_while_away() {
         quit_prompt::after_quit();
     }
     // Quitting: no speech model left loaded (Metal's device, a C++ static,
     // aborts the app at exit if one is; zeron_voice also does this at exit,
     // for a quit that never comes back here, as macOS's ⌘Q).
     zeron_voice::release_models();
+    // Forge: no screen share outlives the window that showed it.
+    screen_share::after_quit();
     // Quitting: an update downloaded and never restarted for installs now,
     // so the next launch is on it (src/about.rs).
     about::install_on_quit();
@@ -654,6 +678,13 @@ fn welcome_due(finished_before: bool, welcomed: bool) -> bool {
     finished_before && !welcomed
 }
 
+/// Whether the account is one of Zeron's hosted ones, with a username and a
+/// card to welcome it with. An open self-hosted edge's isn't: someone who
+/// had Zeron there opens the main window, never the welcome.
+fn has_hosted_account(open_edge: bool) -> bool {
+    !open_edge
+}
+
 /// Whether setup was finished in the Zeron app's own interface before this
 /// one replaced it (its `onboardingCompleted` in the data dir's
 /// ui-settings.json, crates/ui settings.rs): someone who has used Zeron isn't
@@ -831,12 +862,21 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
     mermaid::install(&host);
     // A slider's detents tapped under the trackpad (src/haptics.rs).
     haptics::install(&host);
+    // Forge (sound-pack): the Cuelume interface cues (src/forge_sounds.rs).
+    forge_sounds::install(&host);
     // The engine's account (src/auth.rs), this Mac's agents (src/agents.rs)
     // and GitHub for Cloud (src/github.rs): every window but the intro's.
     if entry != "intro.luau" {
         auth::install(cx, &host);
         agents::install(&host);
         mcp::install(&host);
+        // Forge: Cursor's source and its CLI's sign-in (src/forge_cursor.rs).
+        forge_cursor::install(&host);
+        // Forge: a machine's vitals, for the Machines page
+        // (src/forge_machines.rs).
+        forge_machines::install(&host);
+        // Forge: a signed-out agent's sign-in, from its chat (src/forge_sign_in.rs).
+        forge_sign_in::install(&host);
         acp_registry::install(cx, &host);
         github::install(cx, &host);
         // Cloud and Billing (src/cloud.rs): Settings' pages, the new chat's
@@ -844,6 +884,17 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         cloud::install(cx, &host);
         // The sessions behind the main window (src/sessions.rs).
         sessions::install(cx, &host);
+        // Forge: Zeron Agents, their registry and prompts (src/forge_agents.rs).
+        forge_agents::install(&host);
+        // Forge: what a linked pull request is doing, for its glyph in a
+        // reply (src/forge_pr_links.rs).
+        forge_pr_links::install(cx, &host);
+        // Forge: a draft's addresses as chips saying their pages' titles
+        // (src/forge_link_previews.rs; off unless Settings turns it on).
+        forge_link_previews::install(&host);
+        // Forge: the sidebar's view choices follow the account
+        // (src/forge_session_list.rs).
+        forge_session_list::install(&host);
         // What there is to update, on every device (src/updates.rs).
         updates::install(&host);
         // Adding a project, removing one (src/projects.rs).
@@ -854,6 +905,9 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         completion::install(&host);
         // What a tool row opens to: its whole output or diff, fetched.
         tool_details::install(&host);
+        // What an agent's tools need from the person here: a secret, a
+        // wake, consent, a link opened, a banner (src/agent_tools).
+        agent_tools::install(cx, &host);
         // Appshots: the frontmost window, captured on its shortcut.
         appshots::install(cx, &host);
         // The panel's terminal tabs (src/terminal.rs).
@@ -872,11 +926,19 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         // The installed fonts, for Settings → Appearance's font pickers
         // (src/fonts.rs).
         fonts::install(&host);
+        // Forge: Settings → Import, the chats this machine's other tools
+        // kept (src/forge_transcript_import.rs).
+        forge_transcript_import::install(&host);
         // Settings → About & updates: versions and the engine's updater
         // (src/about.rs).
         about::install(cx, &host);
+        // Settings → Devices' pairing code on a self-hosted edge
+        // (src/pairing.rs).
+        pairing::install(&host);
         // `zeron://` links the system handed the app (src/links.rs).
         links::install(&host);
+        // Forge: screen sharing (src/screen_share).
+        screen_share::install(cx, &host);
         // Your imported VS Code themes (src/themes.rs).
         themes::install(cx, &host);
     }
@@ -1451,5 +1513,17 @@ mod welcome_tests {
         assert_eq!(opening(true, false, false, false), Opening::Setup);
         assert_eq!(opening(true, true, false, true), Opening::Welcome);
         assert_eq!(opening(true, true, true, true), Opening::Main);
+    }
+
+    /// A fleet Mac that had the old app on a self-hosted edge with no
+    /// sign-in has no username or card to be welcomed with: it opens the
+    /// main window, and a new one goes through setup without the intro.
+    #[test]
+    fn an_open_edge_is_never_welcomed() {
+        use super::{Opening, has_hosted_account, opening};
+        let finished_before = |open_edge: bool| has_hosted_account(open_edge);
+        assert_eq!(opening(true, finished_before(true), false, true), Opening::Main);
+        assert_eq!(opening(true, finished_before(false), false, true), Opening::Welcome);
+        assert_eq!(opening(true, false, false, false), Opening::Setup);
     }
 }

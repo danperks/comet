@@ -28,8 +28,13 @@ use crate::source_control::{
     CheckoutSourceContext, parse_git_remote,
 };
 
-const WITH_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(2 * 60);
-const WITHOUT_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(45);
+/// Open PRs are the only ones re-checked. Four minutes keeps a watched
+/// checkout under ~15 GraphQL calls an hour (the account limit is 5,000/h,
+/// shared by every device and every `gh` invocation).
+const WITH_CHANGE_REQUEST_TTL: Duration = Duration::from_secs(4 * 60);
+/// A checkout with no known PR, or a merged/closed one, is not asked again.
+/// A later subscription that carries a PR URL starts a fresh lookup.
+const SETTLED_HOLD: Duration = Duration::from_secs(24 * 60 * 60);
 const FAILURE_INITIAL_BACKOFF: Duration = Duration::from_secs(20);
 const FAILURE_MAX_BACKOFF: Duration = Duration::from_secs(15 * 60);
 /// How often a checkout whose git directories aren't watched (the watch
@@ -38,11 +43,6 @@ const CONTEXT_POLL_INTERVAL: Duration = Duration::from_secs(15);
 /// Git changes several of its files at once (a checkout writes HEAD, the
 /// index and a reflog): a burst of events is one look, this long after it.
 const GIT_EVENT_SETTLE: Duration = Duration::from_millis(250);
-/// A checkout on its repository's default branch: a pull request whose head
-/// is that branch is rare (a release pull request), so it is asked about
-/// seldom. Every chat started in a project's main folder sits there, and each
-/// was asking GitHub every 45 s.
-const DEFAULT_BRANCH_TTL: Duration = Duration::from_secs(10 * 60);
 
 /// What one provider question is of. Checkouts of one repository on one
 /// branch ask GitHub the same thing, so they share the answer: `scope` is
@@ -55,16 +55,18 @@ pub struct ChangeRequestCacheKey {
     pub branch: String,
     pub upstream_ref: String,
     pub remote: String,
+    /// Empty when the watch has no stamped PR. A later URL is a new entry,
+    /// so it is looked up once instead of sitting behind the no-PR hold.
+    pub known_pr_url: String,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Timing {
     with_change_request_ttl: Duration,
-    without_change_request_ttl: Duration,
+    settled_hold: Duration,
     failure_initial_backoff: Duration,
     failure_max_backoff: Duration,
     context_poll_interval: Duration,
-    default_branch_ttl: Duration,
     git_event_settle: Duration,
 }
 
@@ -72,11 +74,10 @@ impl Default for Timing {
     fn default() -> Self {
         Self {
             with_change_request_ttl: WITH_CHANGE_REQUEST_TTL,
-            without_change_request_ttl: WITHOUT_CHANGE_REQUEST_TTL,
+            settled_hold: SETTLED_HOLD,
             failure_initial_backoff: FAILURE_INITIAL_BACKOFF,
             failure_max_backoff: FAILURE_MAX_BACKOFF,
             context_poll_interval: CONTEXT_POLL_INTERVAL,
-            default_branch_ttl: DEFAULT_BRANCH_TTL,
             git_event_settle: GIT_EVENT_SETTLE,
         }
     }
@@ -324,7 +325,35 @@ impl CheckoutChangeRequests {
             .checkout_identity(cwd)
             .await
             .map_err(|_| ChangeRequestError::RepositoryUnavailable)?;
-        Ok(self.watch_checkout_for_branch(cwd.to_owned(), identity, branch.map(str::to_owned)))
+        Ok(self.watch_checkout_for_branch(
+            cwd.to_owned(),
+            identity,
+            branch.map(str::to_owned),
+            None,
+        ))
+    }
+
+    /// Same as [`Self::watch_for_branch`], but `known_pr_url` is a PR already
+    /// spotted for this chat (a Forge `prUrl`, or a URL the session has
+    /// seen). Without one, the watch never calls `gh`.
+    pub async fn watch_known_pull_request(
+        &self,
+        cwd: &Path,
+        branch: Option<&str>,
+        known_pr_url: Option<&str>,
+    ) -> Result<BoxStream<'static, CheckoutChangeRequestStatus>, ChangeRequestError> {
+        let identity = self
+            .inner
+            .repos
+            .checkout_identity(cwd)
+            .await
+            .map_err(|_| ChangeRequestError::RepositoryUnavailable)?;
+        Ok(self.watch_checkout_for_branch(
+            cwd.to_owned(),
+            identity,
+            branch.map(str::to_owned),
+            known_pr_url.map(str::to_owned),
+        ))
     }
 
     #[cfg(test)]
@@ -333,7 +362,17 @@ impl CheckoutChangeRequests {
         cwd: PathBuf,
         identity: CheckoutIdentity,
     ) -> BoxStream<'static, CheckoutChangeRequestStatus> {
-        self.watch_checkout_for_branch(cwd, identity, None)
+        self.watch_checkout_for_branch(cwd, identity, None, None)
+    }
+
+    #[cfg(test)]
+    fn watch_known(
+        &self,
+        cwd: PathBuf,
+        identity: CheckoutIdentity,
+        url: &str,
+    ) -> BoxStream<'static, CheckoutChangeRequestStatus> {
+        self.watch_checkout_for_branch(cwd, identity, None, Some(url.to_owned()))
     }
 
     fn watch_checkout_for_branch(
@@ -341,12 +380,14 @@ impl CheckoutChangeRequests {
         cwd: PathBuf,
         identity: CheckoutIdentity,
         requested_branch: Option<String>,
+        known_pr_url: Option<String>,
     ) -> BoxStream<'static, CheckoutChangeRequestStatus> {
         let state = SubscriptionState {
             service: self.clone(),
             cwd,
             identity,
             requested_branch,
+            known_pr_url,
             lease: None,
             last_emitted: None,
             git: None,
@@ -386,11 +427,18 @@ impl CheckoutChangeRequests {
                         source.branch.remote_url.as_deref(),
                     );
                 }
-                let key = cache_key(&state.identity.id, &source);
+                let key = cache_key(
+                    &state.identity.id,
+                    &source,
+                    state.known_pr_url.as_deref().unwrap_or(""),
+                );
                 if state.lease.as_ref().map(|lease| &lease.key) != Some(&key) {
                     state.lease = Some(state.service.acquire(key.clone()));
                 }
-                let (snapshot, next_refresh) = state.service.refresh(&key, &source).await;
+                let (snapshot, next_refresh) = state
+                    .service
+                    .refresh(&key, &source, state.known_pr_url.as_deref())
+                    .await;
                 if let Some(mut snapshot) = snapshot {
                     // (The answer may be another checkout's of the same
                     // repository and branch: told as this one's.)
@@ -556,6 +604,7 @@ impl CheckoutChangeRequests {
         &self,
         key: &ChangeRequestCacheKey,
         source: &CheckoutSourceContext,
+        known_pr_url: Option<&str>,
     ) -> (Option<CheckoutChangeRequestStatus>, Option<Instant>) {
         let entry = {
             let entries = self
@@ -575,16 +624,35 @@ impl CheckoutChangeRequests {
             );
         }
 
-        match self.inner.lookup.resolve_github_source(source).await {
-            Ok(change_request) => {
-                let on_default_branch = source.default_branch.as_deref()
-                    == Some(source.branch.head_branch.as_str());
-                let ttl = if on_default_branch {
-                    self.inner.timing.default_branch_ttl
-                } else if change_request.is_some() {
+        // No stamped PR: do not ask GitHub. Branch discovery was the quota
+        // burn (~6 `gh pr list` calls a minute per watched checkout).
+        let Some(url) = known_pr_url.filter(|url| !url.is_empty()) else {
+            return self.settle_without_provider(source, &mut state);
+        };
+        // A link to another repository is not this checkout's PR. Drop it
+        // before `gh`, and do not ask again (same hold as a missing PR).
+        if !url_matches_checkout(url, source) {
+            return self.settle_without_provider(source, &mut state);
+        }
+
+        match self.inner.lookup.resolve_known_url(url).await {
+            Ok(mut change_request) => {
+                // One view is enough to learn the head. A different branch
+                // (an agent discussing some other PR in this repo) must not
+                // badge, and must not be asked again.
+                if change_request.as_ref().is_some_and(|pr| {
+                    !head_matches_checkout(&source.branch.local_branch, &pr.head_ref)
+                }) {
+                    change_request = None;
+                }
+                let open = change_request
+                    .as_ref()
+                    .is_some_and(|pr| pr.state == zeron_proto::ChangeRequestState::Open);
+                let ttl = if open {
                     self.inner.timing.with_change_request_ttl
                 } else {
-                    self.inner.timing.without_change_request_ttl
+                    // Missing, merged, or closed: one answer, then stop.
+                    self.inner.timing.settled_hold
                 };
                 let snapshot = CheckoutChangeRequestStatus {
                     checkout_id: String::new(),
@@ -631,9 +699,56 @@ impl CheckoutChangeRequests {
         }
     }
 
+    fn settle_without_provider(
+        &self,
+        source: &CheckoutSourceContext,
+        state: &mut CacheState,
+    ) -> (Option<CheckoutChangeRequestStatus>, Option<Instant>) {
+        let snapshot = CheckoutChangeRequestStatus {
+            checkout_id: String::new(),
+            device_id: self.inner.device_id.clone(),
+            cwd: source.checkout_root.to_string_lossy().into_owned(),
+            branch: source.branch.local_branch.clone(),
+            change_request: None,
+            updated_at: chrono::Utc::now(),
+        };
+        if state.last_success.is_none() {
+            state.last_success = Some(snapshot.clone());
+        }
+        state.next_refresh = Instant::now() + self.inner.timing.settled_hold;
+        (state.last_success.clone(), Some(state.next_refresh))
+    }
+
     pub fn shutdown(&self) {
         self.inner.shutdown.cancel();
     }
+}
+
+/// True when `url` names the checkout remote's owner/repo. A URL that is
+/// not a PR, or that names another repo, is not worth a `gh` call. When the
+/// checkout has no parsed remote, the URL is allowed through so the one
+/// view can still run.
+fn url_matches_checkout(url: &str, source: &CheckoutSourceContext) -> bool {
+    let Some(pr) = zeron_proto::pr::parse_pr_url(url) else {
+        return false;
+    };
+    match (source.branch.owner.as_deref(), source.branch.repository.as_deref()) {
+        (Some(owner), Some(repo)) => {
+            pr.owner.eq_ignore_ascii_case(owner) && pr.repo.eq_ignore_ascii_case(repo)
+        }
+        _ => true,
+    }
+}
+
+/// `gh pr view` reports `headRefName`. Fork PRs come back as `owner:branch`;
+/// the checkout's local branch matches the part after the colon.
+fn head_matches_checkout(local_branch: &str, head_ref: &str) -> bool {
+    let local = local_branch.trim();
+    if local.is_empty() {
+        return false;
+    }
+    let head = head_ref.trim();
+    head == local || head.rsplit_once(':').is_some_and(|(_, branch)| branch == local)
 }
 
 struct DemandLease {
@@ -670,6 +785,7 @@ struct SubscriptionState {
     cwd: PathBuf,
     identity: CheckoutIdentity,
     requested_branch: Option<String>,
+    known_pr_url: Option<String>,
     lease: Option<DemandLease>,
     last_emitted: Option<SemanticStatus>,
     /// The checkout's git dirs, watched while this lasts, and the events
@@ -739,7 +855,11 @@ impl From<&CheckoutChangeRequestStatus> for SemanticStatus {
     }
 }
 
-fn cache_key(checkout_id: &str, source: &CheckoutSourceContext) -> ChangeRequestCacheKey {
+fn cache_key(
+    checkout_id: &str,
+    source: &CheckoutSourceContext,
+    known_pr_url: &str,
+) -> ChangeRequestCacheKey {
     let remote = source
         .branch
         .remote_url
@@ -759,6 +879,7 @@ fn cache_key(checkout_id: &str, source: &CheckoutSourceContext) -> ChangeRequest
         branch: source.branch.local_branch.clone(),
         upstream_ref: source.branch.upstream_ref.clone().unwrap_or_default(),
         remote,
+        known_pr_url: known_pr_url.to_owned(),
     }
 }
 
@@ -828,6 +949,13 @@ mod tests {
             &self,
             _source: &CheckoutSourceContext,
         ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
+            self.resolve_known_url("").await
+        }
+
+        async fn resolve_known_url(
+            &self,
+            _url: &str,
+        ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
             self.resolves.fetch_add(1, Ordering::AcqRel);
             self.results
                 .lock()
@@ -884,11 +1012,10 @@ mod tests {
     fn fast_timing() -> Timing {
         Timing {
             with_change_request_ttl: Duration::from_millis(15),
-            without_change_request_ttl: Duration::from_millis(10),
+            settled_hold: Duration::from_secs(60),
             failure_initial_backoff: Duration::from_secs(1),
             failure_max_backoff: Duration::from_secs(2),
             context_poll_interval: Duration::from_millis(5),
-            default_branch_ttl: Duration::from_secs(60),
             git_event_settle: Duration::from_millis(5),
         }
     }
@@ -901,6 +1028,7 @@ mod tests {
             PathBuf::from("/checkout"),
             identity(),
             Some("feature/sidebar".into()),
+            Some(pull_request(90).url),
         );
         let snapshot = stream.next().await.expect("opening snapshot");
         assert_eq!(snapshot.branch, "feature/sidebar");
@@ -910,8 +1038,9 @@ mod tests {
     async fn two_subscribers_share_one_provider_query() {
         let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
         let service = service(lookup.clone(), Timing::default());
-        let mut first = service.watch_checkout(PathBuf::from("/chat-a"), identity());
-        let mut second = service.watch_checkout(PathBuf::from("/chat-b"), identity());
+        let url = pull_request(90).url;
+        let mut first = service.watch_known(PathBuf::from("/chat-a"), identity(), &url);
+        let mut second = service.watch_known(PathBuf::from("/chat-b"), identity(), &url);
 
         let (first, second) = tokio::join!(first.next(), second.next());
 
@@ -943,11 +1072,12 @@ mod tests {
     async fn a_stalled_subscriber_does_not_hold_up_its_path() {
         let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
         let service = service(lookup.clone(), Timing::default());
-        let mut stalled = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let url = pull_request(90).url;
+        let mut stalled = service.watch_known(PathBuf::from("/checkout"), identity(), &url);
         // Start an inspection, then stop polling it partway through.
         assert!(futures::poll!(stalled.next()).is_pending());
 
-        let mut live = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut live = service.watch_known(PathBuf::from("/checkout"), identity(), &url);
         let status = tokio::time::timeout(Duration::from_secs(1), live.next())
             .await
             .expect("the live subscriber finishes the shared inspection")
@@ -959,12 +1089,14 @@ mod tests {
 
     #[tokio::test]
     async fn branch_change_moves_to_a_new_cache_key() {
-        let lookup = FakeLookup::new(
-            source("feature/one"),
-            [Ok(Some(pull_request(1))), Ok(Some(pull_request(2)))],
-        );
+        let mut first_pr = pull_request(1);
+        first_pr.head_ref = "feature/one".into();
+        let mut second_pr = pull_request(2);
+        second_pr.head_ref = "feature/two".into();
+        let lookup = FakeLookup::new(source("feature/one"), [Ok(Some(first_pr)), Ok(Some(second_pr))]);
         let service = service(lookup.clone(), fast_timing());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut stream =
+            service.watch_known(PathBuf::from("/checkout"), identity(), &pull_request(1).url);
         let first = stream.next().await.unwrap();
         lookup.set_source(source("feature/two"));
 
@@ -980,21 +1112,106 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn successful_none_clears_a_previous_pull_request() {
+    async fn other_repo_url_never_calls_github() {
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
+        let service = service(lookup.clone(), fast_timing());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            "https://github.com/other/repo/pull/3",
+        );
+        let snapshot = stream.next().await.unwrap();
+        assert!(snapshot.change_request.is_none());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(lookup.resolve_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn wrong_head_branch_is_dropped_after_one_view() {
+        let mut pr = pull_request(90);
+        pr.head_ref = "some-other-branch".into();
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pr.clone())), Ok(Some(pr))]);
+        let service = service(lookup.clone(), fast_timing());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            "https://github.com/acme/zeron/pull/90",
+        );
+        let snapshot = stream.next().await.unwrap();
+        assert!(snapshot.change_request.is_none());
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(lookup.resolve_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn fork_head_owner_prefix_still_matches() {
+        let mut pr = pull_request(90);
+        pr.head_ref = "fork-owner:feature/status".into();
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pr))]);
+        let service = service(lookup, Timing::default());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            "https://github.com/acme/zeron/pull/90",
+        );
+        let snapshot = stream.next().await.unwrap();
+        assert_eq!(snapshot.change_request.unwrap().number, 90);
+    }
+
+    #[tokio::test]
+    async fn no_known_pull_request_never_calls_github() {
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
+        let service = service(lookup.clone(), fast_timing());
+        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let snapshot = stream.next().await.unwrap();
+        assert!(snapshot.change_request.is_none());
+
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(lookup.resolve_count(), 0);
+    }
+
+    #[tokio::test]
+    async fn known_open_pull_request_is_refreshed_on_its_ttl() {
         let lookup = FakeLookup::new(
             source("feature/status"),
-            [Ok(Some(pull_request(90))), Ok(None)],
+            std::iter::repeat_with(|| Ok(Some(pull_request(90)))).take(6),
         );
-        let service = service(lookup, fast_timing());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let service = service(lookup.clone(), fast_timing());
+        let mut stream = service.watch_checkout_for_branch(
+            PathBuf::from("/checkout"),
+            identity(),
+            None,
+            Some(pull_request(90).url),
+        );
         assert!(stream.next().await.unwrap().change_request.is_some());
+        // Identical open snapshots are not re-emitted, but the watch still
+        // asks again once the open-PR TTL elapses.
+        let _ = tokio::time::timeout(Duration::from_millis(50), stream.next()).await;
+        let resolves = lookup.resolve_count();
+        assert!(
+            (2..=4).contains(&resolves),
+            "open PR should be re-checked on the short TTL, got {resolves}"
+        );
+    }
 
-        let cleared = tokio::time::timeout(Duration::from_millis(100), stream.next())
-            .await
-            .unwrap()
-            .unwrap();
-
-        assert_eq!(cleared.change_request, None);
+    #[tokio::test]
+    async fn merged_pull_request_is_not_asked_again() {
+        let mut merged = pull_request(90);
+        merged.state = ChangeRequestState::Merged;
+        let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(merged))]);
+        let service = service(lookup.clone(), fast_timing());
+        let mut stream = service.watch_checkout_for_branch(
+            PathBuf::from("/checkout"),
+            identity(),
+            None,
+            Some(pull_request(90).url),
+        );
+        assert_eq!(
+            stream.next().await.unwrap().change_request.unwrap().state,
+            ChangeRequestState::Merged
+        );
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        assert_eq!(lookup.resolve_count(), 1);
     }
 
     #[tokio::test]
@@ -1008,7 +1225,11 @@ mod tests {
             ],
         );
         let service = service(lookup.clone(), fast_timing());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            &pull_request(90).url,
+        );
         assert_eq!(
             stream.next().await.unwrap().change_request.unwrap().number,
             90
@@ -1033,7 +1254,11 @@ mod tests {
             ],
         );
         let service = service(lookup.clone(), fast_timing());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            &pull_request(90).url,
+        );
         let first = stream.next().await.unwrap();
 
         assert!(
@@ -1043,7 +1268,11 @@ mod tests {
         );
         assert_eq!(lookup.resolve_count(), 2);
 
-        let mut later = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut later = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            &pull_request(90).url,
+        );
         let cached = later.next().await.unwrap();
         assert_eq!(cached.change_request, first.change_request);
         assert_eq!(lookup.resolve_count(), 2);
@@ -1062,22 +1291,22 @@ mod tests {
         );
         let timing = Timing {
             with_change_request_ttl: Duration::from_millis(1),
-            without_change_request_ttl: Duration::from_millis(1),
+            settled_hold: Duration::from_secs(60),
             failure_initial_backoff: Duration::from_millis(1),
             failure_max_backoff: Duration::from_millis(1),
             context_poll_interval: Duration::from_millis(1),
-            default_branch_ttl: Duration::from_millis(1),
             git_event_settle: Duration::from_millis(1),
         };
         let service = service(lookup.clone(), timing);
-        let key = cache_key("checkout-1", &source);
+        let url = pull_request(90).url;
+        let key = cache_key("checkout-1", &source, &url);
         let _lease = service.acquire(key.clone());
 
-        let (first, _) = service.refresh(&key, &source).await;
+        let (first, _) = service.refresh(&key, &source, Some(&url)).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
-        let (after_auth, _) = service.refresh(&key, &source).await;
+        let (after_auth, _) = service.refresh(&key, &source, Some(&url)).await;
         tokio::time::sleep(Duration::from_millis(2)).await;
-        let (after_rate_limit, _) = service.refresh(&key, &source).await;
+        let (after_rate_limit, _) = service.refresh(&key, &source, Some(&url)).await;
 
         assert_eq!(after_auth, first);
         assert_eq!(after_rate_limit, first);
@@ -1117,7 +1346,11 @@ mod tests {
             [Ok(Some(pull_request(90))), Ok(Some(pull_request(91)))],
         );
         let service = service(lookup.clone(), fast_timing());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            &pull_request(90).url,
+        );
         stream.next().await.unwrap();
         drop(stream);
 
@@ -1126,7 +1359,11 @@ mod tests {
 
         // Stale by now: a later observer asks again (and the stale entry
         // nobody watched is gone).
-        let mut renewed = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut renewed = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            &pull_request(90).url,
+        );
         let renewed_status = renewed.next().await.unwrap();
         assert_eq!(renewed_status.change_request.unwrap().number, 91);
         assert_eq!(lookup.resolve_count(), 2);
@@ -1137,8 +1374,9 @@ mod tests {
     async fn a_watch_that_goes_and_comes_back_within_its_ttl_asks_nothing() {
         let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
         let service = service(lookup.clone(), Timing::default());
+        let url = pull_request(90).url;
         for _ in 0..20 {
-            let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+            let mut stream = service.watch_known(PathBuf::from("/checkout"), identity(), &url);
             assert_eq!(stream.next().await.unwrap().change_request.unwrap().number, 90);
         }
         assert_eq!(lookup.resolve_count(), 1);
@@ -1153,9 +1391,10 @@ mod tests {
             root: PathBuf::from("/clone"),
             git_dir: PathBuf::from("/clone/.git"),
         };
-        let mut first = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let url = pull_request(90).url;
+        let mut first = service.watch_known(PathBuf::from("/checkout"), identity(), &url);
         let first = first.next().await.unwrap();
-        let mut second = service.watch_checkout(PathBuf::from("/clone"), other);
+        let mut second = service.watch_known(PathBuf::from("/clone"), other, &url);
         let second = second.next().await.unwrap();
         assert_eq!(lookup.resolve_count(), 1);
         assert_eq!(second.change_request, first.change_request);
@@ -1167,9 +1406,10 @@ mod tests {
     async fn the_default_branch_is_asked_about_seldom() {
         let lookup = FakeLookup::new(source("main"), [Ok(None), Ok(None)]);
         let service = service(lookup.clone(), fast_timing());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut stream =
+            service.watch_known(PathBuf::from("/checkout"), identity(), &pull_request(90).url);
         assert_eq!(stream.next().await.unwrap().change_request, None);
-        // Many of the 10 ms no-PR TTLs later, still the one question.
+        // Many of the 15 ms open-PR TTLs later, still the one question.
         assert!(
             tokio::time::timeout(Duration::from_millis(80), stream.next())
                 .await
@@ -1182,7 +1422,11 @@ mod tests {
     async fn shutdown_ends_an_active_stream() {
         let lookup = FakeLookup::new(source("feature/status"), [Ok(Some(pull_request(90)))]);
         let service = service(lookup, Timing::default());
-        let mut stream = service.watch_checkout(PathBuf::from("/checkout"), identity());
+        let mut stream = service.watch_known(
+            PathBuf::from("/checkout"),
+            identity(),
+            &pull_request(90).url,
+        );
         stream.next().await.unwrap();
 
         service.shutdown();
@@ -1236,18 +1480,23 @@ mod tests {
     async fn a_watched_checkout_runs_git_again_only_when_its_git_files_change() {
         let (_dir, identity) = checkout_on_disk("feature/one");
         let git_dir = identity.git_dir.clone();
+        // (Each PR is its branch's: another head's would not be told.)
+        let on = |number, head: &str| ChangeRequestSummary {
+            head_ref: head.into(),
+            ..pull_request(number)
+        };
         let lookup = FakeLookup::new(
             source("feature/one"),
-            [Ok(Some(pull_request(1))), Ok(Some(pull_request(2)))],
+            [Ok(Some(on(1, "feature/one"))), Ok(Some(on(2, "feature/two")))],
         );
         let timing = Timing {
             with_change_request_ttl: Duration::from_secs(60),
-            without_change_request_ttl: Duration::from_secs(60),
             git_event_settle: Duration::from_millis(20),
             ..fast_timing()
         };
         let service = service(lookup.clone(), timing);
-        let mut stream = service.watch_checkout(identity.root.clone(), identity);
+        let mut stream =
+            service.watch_known(identity.root.clone(), identity, &pull_request(1).url);
         assert_eq!(stream.next().await.unwrap().branch, "feature/one");
         until_watched(&service).await;
         // (The watch's own rescan as it went live settles first.)
@@ -1303,7 +1552,8 @@ mod tests {
             ..fast_timing()
         };
         let service = service(lookup.clone(), timing);
-        let mut stream = service.watch_checkout(identity.root.clone(), identity);
+        let mut stream =
+            service.watch_known(identity.root.clone(), identity, &pull_request(1).url);
         // (Nothing to emit: driven by a task of its own.)
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
         tokio::spawn(async move {

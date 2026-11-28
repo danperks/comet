@@ -5,11 +5,12 @@ use chrono::Utc;
 use zeron_doc::RegistryDoc;
 use zeron_proto::{
     ChangeRequestState, ChangeRequestSummary, Chat, ChatConfig, CheckoutChangeRequestStatus,
-    ChildKind, ConversationSourceContext, Device, HarnessId, ReasoningLevel, SandboxLevel, Session,
-    SessionStatus, SessionWaiting, SidebarPinChange, SidebarSectionChange, Space, WaitingKind,
-    WaitingOn,
+    ChildKind, ConversationSourceContext, Device, HarnessId, MessageAuthor, ReasoningLevel,
+    SandboxLevel, Session, SessionStatus, SessionWaiting, SidebarPinChange, SidebarSectionChange,
+    Space, WaitingKind, WaitingOn,
 };
 
+use super::agents;
 use crate::client::ms;
 use crate::config::DemoFixture;
 use crate::rpc::capability;
@@ -24,12 +25,16 @@ pub(crate) struct DemoChat {
     pub device: &'static str,
     pub title: &'static str,
     pub preview: &'static str,
+    /// Who wrote `preview`; a worker that only has its brief is `User`.
+    pub author: MessageAuthor,
     pub harness: HarnessId,
     pub model: &'static str,
     pub reasoning: ReasoningLevel,
     pub branch: Option<&'static str>,
     pub pr: Option<(u64, ChangeRequestState, &'static str)>,
     pub status: Option<SessionStatus>,
+    /// Turn start for a live `status` (the running-children card's elapsed).
+    pub started_ago_ms: i64,
     pub last_ago_ms: i64,
     pub created_ago_ms: i64,
     pub seen: bool,
@@ -85,12 +90,14 @@ pub(crate) fn chats() -> Vec<DemoChat> {
         device,
         title,
         preview,
+        author: MessageAuthor::Assistant,
         harness: ClaudeCode,
         model: "claude-fable-5",
         reasoning: XHigh,
         branch: None,
         pr: None,
         status: None,
+        started_ago_ms: 95_000,
         last_ago_ms: HOUR,
         created_ago_ms: DAY,
         seen: true,
@@ -339,6 +346,115 @@ pub(crate) fn chats() -> Vec<DemoChat> {
                 "α = 0.2 over inter-append gaps",
             )
         },
+        // Agents' coordinators (listed under Agents) and their workers.
+        DemoChat {
+            model: "claude-opus-5",
+            last_ago_ms: 20 * MIN,
+            created_ago_ms: 3 * DAY,
+            seen: false,
+            ..chat(
+                agents::RELEASE_CHAT,
+                None,
+                MAC,
+                "Release train",
+                "t-5 is out of attempts, so I asked you about it.",
+            )
+        },
+        DemoChat {
+            model: "claude-opus-5",
+            last_ago_ms: 12 * MIN,
+            created_ago_ms: 2 * DAY,
+            ..chat(
+                agents::TRIAGE_CHAT,
+                None,
+                VPS,
+                "Issue triage",
+                "Started a worker on #812.",
+            )
+        },
+        DemoChat {
+            model: "claude-opus-5",
+            last_ago_ms: DAY,
+            created_ago_ms: DAY,
+            ..chat(
+                agents::DOCS_CHAT,
+                None,
+                MAC,
+                "Docs gardener",
+                "Paused until the release ships.",
+            )
+        },
+        DemoChat {
+            parent: Some(agents::RELEASE_CHAT),
+            branch: Some("zeron/relay-flake"),
+            status: Some(SessionStatus::Working),
+            last_ago_ms: MIN,
+            created_ago_ms: HOUR,
+            ..chat(
+                agents::WORKER_FLAKY,
+                Some("space-zeron"),
+                MAC,
+                agents::FLAKY_TITLE,
+                "Making the test wait on the link state.",
+            )
+        },
+        DemoChat {
+            parent: Some(agents::RELEASE_CHAT),
+            branch: Some("zeron/changelog-links"),
+            status: Some(SessionStatus::Working),
+            started_ago_ms: 12 * MIN,
+            last_ago_ms: 2 * MIN,
+            created_ago_ms: 12 * MIN,
+            ..chat(
+                agents::WORKER_LINKS,
+                Some("space-zeron"),
+                VPS,
+                agents::LINKS_TITLE,
+                "Rewriting the relative links in CHANGELOG.md to point at the tagged tree.",
+            )
+        },
+        DemoChat {
+            parent: Some(agents::RELEASE_CHAT),
+            branch: Some("zeron/release-notes"),
+            status: Some(SessionStatus::Working),
+            author: MessageAuthor::User,
+            started_ago_ms: 20_000,
+            last_ago_ms: 20_000,
+            created_ago_ms: 20_000,
+            ..chat(
+                agents::WORKER_NOTES,
+                Some("space-zeron"),
+                MAC,
+                agents::NOTES_TITLE,
+                "You are a worker for Release train, a Zeron Agent, on one task.",
+            )
+        },
+        DemoChat {
+            parent: Some(agents::RELEASE_CHAT),
+            branch: Some("zeron/catalog-bump"),
+            last_ago_ms: 90 * MIN,
+            created_ago_ms: 2 * HOUR,
+            ..chat(
+                agents::WORKER_CATALOG,
+                Some("space-zeron"),
+                MAC,
+                agents::CATALOG_TITLE,
+                "The check passes.",
+            )
+        },
+        DemoChat {
+            parent: Some(agents::TRIAGE_CHAT),
+            status: Some(SessionStatus::Working),
+            last_ago_ms: MIN,
+            created_ago_ms: 10 * MIN,
+            ..chat(
+                agents::WORKER_TRIAGE,
+                Some("space-edge"),
+                VPS,
+                "t-1: Reproduce #812: hibernation drops the flush",
+                "Reproducing under wrangler dev.",
+            )
+        },
         DemoChat {
             parent: Some("chat-veil"),
             harness: Codex,
@@ -576,7 +692,9 @@ pub(crate) fn seed(
                 access: Default::default(),
                 plan: false,
             }),
+            next_config: None,
             last_message_preview: Some(demo.preview.into()),
+            last_message_author: Some(demo.author),
             last_message_at: Some(ms(last)),
             created_at: ms(now - demo.created_ago_ms.max(demo.last_ago_ms + MIN)),
             harness_session_id: None,
@@ -600,7 +718,7 @@ pub(crate) fn seed(
                 chat_id: demo.id.into(),
                 device_id: demo.device.into(),
                 status,
-                started_at: Some(ms(now - 95_000)),
+                started_at: Some(ms(now - demo.started_ago_ms)),
                 updated_at: Utc::now(),
                 waiting: demo
                     .waiting_on
@@ -634,6 +752,9 @@ pub(crate) fn seed(
                 updated_at: Utc::now(),
             });
         }
+    }
+    for agent in agents::rows(now) {
+        doc.upsert_agent(&agent)?;
     }
     doc.reconcile_sidebar_pins(true)?;
     let mut after: Option<String> = None;

@@ -18,11 +18,11 @@
 //! - `session/prompt` owns the turn: its response's `stopReason` ends the
 //!   turn (`cancelled` → Interrupted, `refusal` → Errored, else Completed).
 //! - `session/update` notifications normalize per [`normalize::map_update`].
-//! - Permission requests auto-accept with the agent's preferred allow option
-//!   in full access; an agent that honors other access modes (Antigravity)
-//!   is kept in its asking session mode and each permission is decided per
-//!   [`permission`]. Question-shaped requests block on the engine's input
-//!   bridge.
+//! - Permission requests auto-accept once (never "always", which an agent
+//!   may keep) in full access; an agent that honors other access modes
+//!   (Antigravity, Cursor) is kept asking and each permission is decided
+//!   per [`permission`]. Question-shaped requests block on the engine's
+//!   input bridge.
 //! - Steering: agents advertising `_session/steering` get mid-turn injection;
 //!   others queue steers and deliver them as the next `session/prompt` at the
 //!   turn boundary. The session stays parked between turns while the
@@ -35,6 +35,10 @@
 mod antigravity_eligibility;
 mod antigravity_paths;
 mod ccpa_thoughts;
+pub(crate) mod cursor_agent;
+mod cursor_ext;
+pub mod cursor_sessions;
+mod cursor_subagents;
 mod devin_models;
 mod hermes_names;
 /// How long Hermes's model names may take to read before the list goes
@@ -67,11 +71,13 @@ use crate::jsonrpc::{Incoming, RpcClient};
 pub(crate) use crate::process::owned as child;
 use crate::process::{Command, Stdio};
 use crate::scratch::ScratchDir;
+use crate::turn_tail::TurnTail;
 use crate::{
     CancellationToken, Harness, HarnessError, RunControls, Signal, TurnControl, send_signal,
     shutdown_child,
 };
 use child::Child;
+use cursor_subagents::CursorSubagents;
 use normalize::{map_update, parse_commands, preferred_allow_option};
 use subagent::SubagentTracker;
 use subagent_devin::DevinTracker;
@@ -85,15 +91,23 @@ const ANTIGRAVITY_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(90);
 const CONTROL_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// `session/load`'s own budget, on top of the handshake's: it replays the
 /// whole transcript, which on a long chat takes far longer than the rest of
-/// setup. Past it the run errors and keeps the session for the next message:
-/// a slow load is no reason to give up the conversation's context.
+/// setup. It bounds a silence, not the whole load: each replayed update
+/// restarts it, so a long replay that keeps arriving finishes. Past it the
+/// run errors and keeps the session for the next message: a slow load is no
+/// reason to give up the conversation's context.
 const SESSION_LOAD_TIMEOUT: Duration = Duration::from_secs(90);
+/// Ceiling on a whole `session/load`, however steadily it replays.
+const SESSION_LOAD_CEILING: Duration = Duration::from_secs(600);
 /// A stopped turn normally settles `cancelled` within moments. An agent still
 /// holding the prompt past this is wedged on the cancel (a tool that ignores
 /// it, a dead model stream): the turn is closed as stopped and the process
 /// retired, and the next message restores the session in a fresh one.
 const DEFAULT_STOP_TIMEOUT: Duration = Duration::from_secs(12);
 
+// The engine serves known command catalogs while this probe refreshes them, so
+// only a workspace's first open waits on it. Cursor's spawn plus session/new
+// took ~5s idle and over 10s on a loaded machine.
+const MIN_COMMAND_DISCOVERY_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-agent configuration: which binary to spawn and what to tell the picker.
 struct AcpAgentSpec {
     id: HarnessId,
@@ -171,9 +185,13 @@ struct AcpAgentSpec {
     /// A prompt cancelled before it produced anything vanishes from the
     /// agent's history (Grok, verified live); preemption re-sends its text.
     drops_unstarted_cancelled_prompt: bool,
+    /// The agent sends `session_info_update` with a title during a new
+    /// session's first turn (Cursor and Grok, verified live).
+    emits_titles: bool,
     /// The access modes the agent honors. Beyond full access an agent must
-    /// have a session mode that asks before acting (see [`ASKING_MODES`]):
-    /// one that approves on its own never sends the permission to decide.
+    /// ask before acting, in a session mode that does (see [`ASKING_MODES`])
+    /// or in every mode (Cursor): one that approves on its own never sends
+    /// the permission to decide.
     access_modes: &'static [AccessMode],
 }
 
@@ -307,6 +325,7 @@ fn grok_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: true,
+        emits_titles: true,
         // Grok Build's own Auto permission mode (`_meta.autoMode` on the
         // session, see `with_permission_meta`): its safety classifier lets
         // safe actions through and what it escalates is asked of the person
@@ -398,6 +417,7 @@ fn devin_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
+        emits_titles: false,
         // Only Devin's `bypass` mode value is known; which of its others
         // asks before every command and edit is not.
         access_modes: FULL_ACCESS_ONLY,
@@ -437,6 +457,7 @@ fn registry_spec(agent: zeron_proto::RegistryAgent, name: &str) -> AcpAgentSpec 
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
+        emits_titles: false,
         access_modes: &[AccessMode::Supervised, AccessMode::FullAccess],
     }
 }
@@ -468,6 +489,7 @@ fn fx_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
+        emits_titles: false,
         access_modes: &[AccessMode::Supervised, AccessMode::FullAccess],
     }
 }
@@ -550,6 +572,7 @@ fn hermes_spec() -> AcpAgentSpec {
         skill_dirs: Vec::new,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
+        emits_titles: false,
         // Hermes advertises no session mode, and nothing shows it asking
         // before every command and edit.
         access_modes: FULL_ACCESS_ONLY,
@@ -1766,6 +1789,7 @@ fn antigravity_spec() -> AcpAgentSpec {
         skill_dirs: antigravity_skill_dirs,
         hidden_commands: &[],
         drops_unstarted_cancelled_prompt: false,
+        emits_titles: false,
         // agy_acp_server's mode select is default / auto_edit / yolo: full
         // access runs `yolo`, the others stay in `default`, which asks, and
         // each permission is decided here. No plan mode is advertised.
@@ -2179,7 +2203,9 @@ pub struct AcpHarness {
     spec: AcpAgentSpec,
     executable: Option<PathBuf>,
     /// Override of the agent's on-disk sessions root (grok's
-    /// `~/.grok/sessions`), where subagent transcripts are tailed from.
+    /// `~/.grok/sessions`), where subagent transcripts are tailed from; for
+    /// Cursor, where its discovery probes' sessions are removed from
+    /// ([`cursor_sessions`]).
     sessions_root: Option<PathBuf>,
     /// Grace between `session/cancel` and SIGTERM.
     interrupt_grace: Duration,
@@ -3615,6 +3641,12 @@ impl AcpHarness {
                 let mut lines = crate::lossy_lines::lossy_lines(stderr);
                 while let Ok(Some(line)) = lines.next_line().await {
                     tracing::debug!(target: "zeron_harness::acp", "stderr: {line}");
+                    if stderr_is_plan_failure(&line) {
+                        // Default engine logs are info. The plan-exit failure
+                        // string ("no local view", "exit-plan-mode-resume")
+                        // only arrives on grok's stderr.
+                        tracing::info!(target: "zeron_harness::acp", "grok stderr: {line}");
+                    }
                     tail.push(&line);
                     if is_sign_in_prompt(harness, &line) {
                         prompted.cancel();
@@ -3630,6 +3662,32 @@ impl AcpHarness {
         Ok((guards, child, stderr_tail, sign_in_prompted))
     }
 
+    /// The session a discovery probe is about to open. `cursor-agent` keeps
+    /// every session it opens on disk, so Cursor's is removed once the probe
+    /// is over ([`cursor_sessions`]).
+    fn probe_session(&self) -> cursor_sessions::ProbeSession {
+        cursor_sessions::ProbeSession::new(
+            (self.spec.id == HarnessId::Cursor)
+                .then(|| self.sessions_root.clone().or_else(cursor_sessions::root))
+                .flatten(),
+        )
+    }
+
+    /// The advertised models a run reads its model id against: the catalog
+    /// already loaded, and a probe only when there is none. Each probe is an
+    /// agent start and a session, too much to spend on every run.
+    pub(crate) async fn models_for_run(&self) -> Result<Vec<Model>, HarnessError> {
+        let loaded = self
+            .model_context()
+            .ok()
+            .flatten()
+            .and_then(|context| self.models_cache.cached_for(context.key()));
+        match loaded {
+            Some(models) => Ok(models),
+            None => self.models().await,
+        }
+    }
+
     /// Short-lived discovery run for [`Harness::commands`]: initialize, scan
     /// the response, then try one unauthenticated `session/new` and wait
     /// briefly for `available_commands_update`. Best-effort — an agent that
@@ -3639,6 +3697,7 @@ impl AcpHarness {
         &self,
         cwd: Option<&std::path::Path>,
     ) -> Result<Vec<SlashCommand>, HarnessError> {
+        let probe = self.probe_session();
         let (_guards, mut child, _stderr, sign_in_prompted) = self
             .spawn_agent(
                 cwd.and_then(|p| p.to_str()),
@@ -3671,7 +3730,8 @@ impl AcpHarness {
                 let session = client
                     .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
                     .await;
-                if session.is_ok() {
+                if let Ok(session) = &session {
+                    probe.opened(session);
                     // The update usually arrives within milliseconds of the
                     // session response; 2s bounds a quiet agent.
                     let deadline = tokio::time::sleep(Duration::from_secs(2));
@@ -3705,7 +3765,10 @@ impl AcpHarness {
         };
         let discovery =
             unless_sign_in_prompted(discovery, &sign_in_prompted, self.spec.display_name);
-        let result = tokio::time::timeout(self.model_discovery_timeout, discovery).await;
+        let deadline = self
+            .model_discovery_timeout
+            .max(MIN_COMMAND_DISCOVERY_TIMEOUT);
+        let result = tokio::time::timeout(deadline, discovery).await;
         client.close_stdin_for_teardown();
         child.shutdown(self.kill_grace).await;
         match result {
@@ -3720,6 +3783,7 @@ impl AcpHarness {
     /// wire is the source of truth — the spec's static catalog only enriches
     /// matching entries and names the pick when the agent advertises nothing.
     async fn discover_models(&self) -> Result<Vec<Model>, HarnessError> {
+        let probe = self.probe_session();
         // (A Cloud machine's credential keys for this agent: crate::catalog_env.)
         let env = crate::catalog_env::get(self.id());
         let (_guards, mut child, stderr_tail, sign_in_prompted) = self
@@ -3742,11 +3806,22 @@ impl AcpHarness {
             client
                 .request("initialize", initialize_params(self.spec.id))
                 .await?;
+            // The CLI lists every model's parameters without a session.
+            if self.spec.id == HarnessId::Cursor
+                && let Some(models) = cursor_agent::list_models(&client).await
+            {
+                return Ok(models);
+            }
             let cwd = crate::executable::home_or_current_dir();
             let session = client
                 .request("session/new", json!({ "cwd": cwd, "mcpServers": [] }))
                 .await?;
-            let mut models = models_from_session(&session, &(self.spec.models)());
+            probe.opened(&session);
+            let mut models = if self.spec.id == HarnessId::Cursor {
+                cursor_agent::models_from_session(&session, &(self.spec.models)())
+            } else {
+                models_from_session(&session, &(self.spec.models)())
+            };
             if self.spec.id == HarnessId::Hermes {
                 hermes_names::fold_context_variants(&mut models);
                 hermes_names::keep_runnable(&mut models);
@@ -4173,6 +4248,18 @@ impl Harness for AcpHarness {
         // quiet watchdog must not park a still-pending model request either.
         true
     }
+    fn emits_titles(&self, _request: &RunRequest) -> bool {
+        self.spec.emits_titles
+    }
+    /// `session/new` and `session/load` carry the run's servers
+    /// (`mcpServers`), and these agents start them with the session — which
+    /// can fail and still open: cursor-agent gives a stdio server 60s to
+    /// answer `initialize`, then drops it for the life of the session.
+    /// Only the agents seen to launch a server as the session opens; one
+    /// that connects later, or not at all, would read as broken.
+    fn connects_mcp_at_start(&self) -> bool {
+        matches!(self.spec.id, HarnessId::Cursor | HarnessId::Grok)
+    }
     /// `session/cancel` settles the prompt `cancelled`; the agent process
     /// and its session take the next `session/prompt`.
     fn stops_turn_in_place(&self) -> bool {
@@ -4203,10 +4290,12 @@ impl Harness for AcpHarness {
             && self.access_for(live) == self.access_for(next)
             && (next.model.is_some() || live.model.is_none())
             && (next.reasoning.is_some() || live.reasoning.is_none())
-            && live
-                .model_options
-                .keys()
-                .all(|key| next.model_options.contains_key(key))
+            && live.model_options.keys().all(|key| {
+                next.model_options.contains_key(key)
+                    // Cursor's session mode is chosen on every switch, `agent`
+                    // when the chat names none: leaving plan mode drops it.
+                    || (self.spec.id == HarnessId::Cursor && key == cursor_agent::MODE)
+            })
     }
 
     fn supports_steering(&self) -> bool {
@@ -4218,10 +4307,14 @@ impl Harness for AcpHarness {
     fn reasoning_levels(&self) -> &[ReasoningLevel] {
         self.spec.reasoning_levels
     }
-    /// Per agent (see `AcpAgentSpec::access_modes`). None of them advertises
-    /// a plan session mode, so plan mode is not offered.
+    /// Per agent (see `AcpAgentSpec::access_modes`).
     fn access_modes(&self) -> &[AccessMode] {
         self.spec.access_modes
+    }
+    /// Only `cursor-agent` has a plan session mode Zeron selects
+    /// ([`cursor_agent::session_mode`]).
+    fn supports_plan(&self) -> bool {
+        self.spec.id == HarnessId::Cursor
     }
 
     /// The agent's own CLI, not the adapter: `claude` counts as installed even
@@ -4497,6 +4590,19 @@ impl AcpHarness {
                 self.spec.display_name
             ))
         })?;
+        // A CLI set to approve on its own would never send a permission.
+        if self.spec.id == HarnessId::Cursor
+            && !access.is_full_access()
+            && let Some(approval_mode) = self
+                .sessions_root
+                .clone()
+                .or_else(cursor_sessions::root)
+                .as_deref()
+                .and_then(Path::parent)
+                .and_then(cursor_agent::unasked_approval_mode)
+        {
+            return Err(cursor_agent::never_asks(&approval_mode, access));
+        }
         let (guards, mut child, stderr_tail, sign_in_prompted) = match spawned {
             Some(spawned) => spawned,
             None => {
@@ -4695,6 +4801,10 @@ fn initialize_params(harness: HarnessId) -> Value {
         // update, all of which DevinTracker can route. Do not advertise the
         // separate subagentControl extension: Zeron has no matching UI yet.
         capabilities["_meta"] = json!({ "cognition.ai/subagentSupport": true });
+    }
+    if harness == HarnessId::Cursor {
+        capabilities["_meta"] = cursor_agent::client_meta();
+        cursor_subagents::advertise(&mut capabilities);
     }
     // No `_meta.clientType` here. Grok's is added only for an Auto run, by
     // `run_initialize_params`: a client type that can show a prompt turns
@@ -5102,9 +5212,10 @@ fn config_option_sets(
             // never): pick the no-prompts mode when the agent offers one.
             // claude-agent-acp calls it `bypassPermissions`, codex-acp
             // `agent-full-access` (approvalPolicy "never" +
-            // danger-full-access sandbox), Devin `bypass`. Cursor instead
-            // exposes agent/plan/ask — those arrive as a Traits "Mode" option
-            // and win when the run selected one.
+            // danger-full-access sandbox), Devin `bypass`. A mode the run
+            // selected itself (a Traits "Mode" option) wins. Cursor's
+            // agent/plan/ask never get here: `cursor_agent::session_mode`
+            // has chosen between them by then.
             ("select", Some("mode")) if access.is_full_access() => model_options
                 .get("mode")
                 .and_then(Value::as_str)
@@ -5159,17 +5270,19 @@ fn config_option_sets(
 /// Per-agent subagent correlation: Devin maps tagged ACP updates inline
 /// (`cognition.ai/subagent_*` lifecycle on ordinary `session/update`s),
 /// Grok tails child transcripts from disk (inert for agents that never
-/// emit its `subagent_*` extension). Both produce the same
+/// emit its `subagent_*` extension), Cursor streams each child as an ACP
+/// session of its own (see [`cursor_subagents`]). All produce the same
 /// [`AgentEvent::Subagent`] contract.
 enum SubagentObserver {
     Devin(DevinTracker),
     Grok(SubagentTracker),
+    Cursor(CursorSubagents),
 }
 
 impl SubagentObserver {
     fn observe(&mut self, update: &Value) {
         match self {
-            SubagentObserver::Devin(_) => {}
+            SubagentObserver::Devin(_) | SubagentObserver::Cursor(_) => {}
             SubagentObserver::Grok(tracker) => tracker.observe(update),
         }
     }
@@ -5177,7 +5290,26 @@ impl SubagentObserver {
     fn finish_open(&mut self, status: DoneStatus) -> Vec<AgentEvent> {
         match self {
             SubagentObserver::Devin(tracker) => tracker.finish_open(status),
+            SubagentObserver::Cursor(tracker) => tracker.finish_open(status),
             SubagentObserver::Grok(_) => Vec::new(),
+        }
+    }
+
+    /// The session `params` names when it is one of the run's Cursor
+    /// subagents, else `own`.
+    fn session_for<'a>(&self, params: &'a Value, own: &'a str) -> &'a str {
+        match self {
+            SubagentObserver::Cursor(tracker) => tracker.session_for(params, own),
+            _ => own,
+        }
+    }
+
+    /// A Cursor run's subagents, which its `cursor/*` requests are read
+    /// against (see [`cursor_ext`]).
+    fn cursor(&mut self) -> Option<&mut CursorSubagents> {
+        match self {
+            SubagentObserver::Cursor(tracker) => Some(tracker),
+            _ => None,
         }
     }
 }
@@ -5194,6 +5326,9 @@ fn session_update_events(
     session_id: &str,
     subagents: &mut SubagentObserver,
 ) -> Vec<AgentEvent> {
+    if let SubagentObserver::Cursor(tracker) = subagents {
+        return tracker.map(method, params);
+    }
     if params.get("sessionId").and_then(Value::as_str) != Some(session_id) {
         return Vec::new();
     }
@@ -5208,6 +5343,17 @@ fn session_update_events(
         },
         "_x.ai/session_notification" => {
             subagents.observe(update);
+            let kind = update
+                .get("sessionUpdate")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if kind_mentions_plan(kind) {
+                tracing::info!(
+                    target: "zeron_harness::acp",
+                    kind,
+                    "x.ai session notification"
+                );
+            }
             Vec::new()
         }
         _ => Vec::new(),
@@ -5234,8 +5380,26 @@ fn usage_from_response(res: &Result<Value, HarnessError>) -> Option<AgentEvent> 
     })
 }
 
+/// Provider text on a `stopReason: error` turn. Grok puts the sampler
+/// failure on the prompt result or on `_x.ai/session/prompt_complete`
+/// (`agentResult` / `error` / `message`). The generic sentence is only the
+/// fallback when none of those arrive.
+fn turn_error_text(agent_name: &str, resp: &Value) -> String {
+    let detail = ["error", "errorMessage", "message"]
+        .into_iter()
+        .find_map(|key| resp.get(key).and_then(Value::as_str))
+        .or_else(|| resp.get("agentResult").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|text| !text.is_empty());
+    match detail {
+        Some(text) => format!("{agent_name}: {}", crate::redact_secrets(text)),
+        None => "The agent failed to complete the turn.".to_owned(),
+    }
+}
+
 /// Map a finished `session/prompt` result to the run's terminal status.
 fn stop_outcome(
+    agent_name: &str,
     res: &Result<Value, HarnessError>,
     interrupted: bool,
 ) -> (DoneStatus, Option<String>) {
@@ -5244,11 +5408,14 @@ fn stop_outcome(
     }
     match res {
         Ok(resp) => match resp.get("stopReason").and_then(Value::as_str) {
-            Some("cancelled") => (DoneStatus::Interrupted, None),
-            Some("error") => (
-                DoneStatus::Errored,
-                Some("The agent failed to complete the turn.".to_owned()),
-            ),
+            Some("cancelled") => {
+                tracing::info!(
+                    target: "zeron_harness::acp",
+                    "session/prompt stopReason=cancelled"
+                );
+                (DoneStatus::Interrupted, None)
+            }
+            Some("error") => (DoneStatus::Errored, Some(turn_error_text(agent_name, resp))),
             Some("refusal") => (
                 DoneStatus::Errored,
                 Some("The agent refused to continue.".to_owned()),
@@ -5258,6 +5425,36 @@ fn stop_outcome(
             _ => (DoneStatus::Completed, None),
         },
         Err(e) => (DoneStatus::Errored, Some(e.to_string())),
+    }
+}
+
+/// A Cursor turn the CLI settled `end_turn` after writing a provider error
+/// as the reply's last chunk failed with that error (see [`TurnTail`]):
+/// `cursor-agent` wraps the same runtime as the SDK and reports a model
+/// connection it could not bring back the same way (chats b1b440a9,
+/// 2e8aee9a, b3564a4f). Other agents end such turns with `stopReason:
+/// error`; their text is left alone.
+fn finished_on_provider_error(
+    harness: HarnessId,
+    tail: &TurnTail,
+    session_id: &str,
+    status: DoneStatus,
+    error: Option<String>,
+) -> (DoneStatus, Option<String>) {
+    match (status, error) {
+        (DoneStatus::Completed, None) if harness == HarnessId::Cursor => match tail.failure() {
+            Some(error) => {
+                tracing::warn!(
+                    target: "zeron_harness::acp",
+                    session_id,
+                    %error,
+                    "cursor-agent turn finished on a provider error"
+                );
+                (DoneStatus::Errored, Some(error))
+            }
+            None => (DoneStatus::Completed, None),
+        },
+        other => other,
     }
 }
 
@@ -5326,8 +5523,65 @@ impl PromptInput {
     }
 }
 
+fn kind_mentions_plan(kind: &str) -> bool {
+    let kind = kind.to_ascii_lowercase();
+    kind.contains("plan") || kind.contains("exit")
+}
+
+/// Grok prints the plan-approval failure on stderr and the transcript keeps
+/// none of it. These are the phrases from `grok agent stdio` 1.0.70.
+fn stderr_is_plan_failure(line: &str) -> bool {
+    let line = line.to_ascii_lowercase();
+    line.contains("exit_plan")
+        || line.contains("exit-plan")
+        || line.contains("plan approval")
+        || line.contains("no local view")
+}
+
+/// Permission and extension requests. Ordinary auto-approves stay quiet;
+/// a cancel, a method we don't implement, a question, or anything plan-shaped
+/// is the path that has been aborting plan presentation.
+fn note_server_request(method: &str, params: &Value, outcome: &str) {
+    let title = params
+        .pointer("/toolCall/title")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let planish = kind_mentions_plan(title) || kind_mentions_plan(method);
+    if outcome.starts_with("selected:") && !planish {
+        return;
+    }
+    let options = params
+        .get("options")
+        .and_then(Value::as_array)
+        .map(|options| {
+            options
+                .iter()
+                .map(|option| {
+                    format!(
+                        "{}:{}:{}",
+                        option.get("optionId").and_then(Value::as_str).unwrap_or(""),
+                        option.get("kind").and_then(Value::as_str).unwrap_or(""),
+                        option.get("name").and_then(Value::as_str).unwrap_or("")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(",")
+        })
+        .unwrap_or_default();
+    let title: String = title.chars().take(120).collect();
+    let options: String = options.chars().take(300).collect();
+    tracing::info!(
+        target: "zeron_harness::acp",
+        method,
+        outcome,
+        title = %title,
+        options = %options,
+        "acp server request"
+    );
+}
+
 /// Answer a server→client request with full access. Permission requests are
-/// auto-accepted with the agent's preferred allow option — parity with the
+/// auto-accepted, once each ([`preferred_allow_option`]) — parity with the
 /// claude harness's bypassPermissions and the codex harness's approvalPolicy
 /// "never". Everything else (fs, terminal, elicitation) was declined at
 /// initialize, so a stray request gets method-not-found rather than wedging
@@ -5346,16 +5600,22 @@ fn handle_server_request(
                 .cloned()
                 .unwrap_or_default();
             match preferred_allow_option(&options) {
-                Some(option_id) => client.respond(
-                    &id,
-                    json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
-                ),
-                None => client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } })),
+                Some(option_id) => {
+                    note_server_request(method, params, &format!("selected:{option_id}"));
+                    client.respond(
+                        &id,
+                        json!({ "outcome": { "outcome": "selected", "optionId": option_id } }),
+                    );
+                }
+                None => {
+                    note_server_request(method, params, "cancelled");
+                    client.respond(&id, json!({ "outcome": { "outcome": "cancelled" } }));
+                }
             }
             Vec::new()
         }
         _ => {
-            tracing::debug!(target: "zeron_harness::acp", "unhandled server request: {method}");
+            note_server_request(method, params, "method-not-found");
             client.respond_error(&id, -32601, &format!("unsupported method: {method}"));
             Vec::new()
         }
@@ -5393,6 +5653,9 @@ struct PendingQuestions {
     /// Ids not yet answered; whoever removes an id answers it, exactly once.
     unanswered: std::sync::Arc<std::sync::Mutex<Vec<Value>>>,
     tasks: tokio::task::JoinSet<()>,
+    /// Set on a Cursor run, whose `cursor/*` extension requests are answered
+    /// (see [`cursor_ext`]); the ones that ask the person wait here too.
+    cursor: Option<cursor_ext::State>,
 }
 
 impl PendingQuestions {
@@ -5479,6 +5742,7 @@ fn handle_server_request_live(
     params: &Value,
     request_input: &std::sync::Arc<RequestInputFn>,
     session_id: &str,
+    subagents: &mut SubagentObserver,
     questions: &mut PendingQuestions,
     access: AccessMode,
     agent_name: &str,
@@ -5487,14 +5751,28 @@ fn handle_server_request_live(
     // 1.0.89 whether a subagent's Auto-mode escalation is ever forwarded over
     // ACP (a probe saw none; the spawn itself escalated on the parent), so if
     // one is, it is refused here rather than asked about; accepting the ids
-    // `GrokSubagentTracker` knows is the fix.
+    // `GrokSubagentTracker` knows is the fix. A Cursor subagent's session is
+    // the run's: its requests are answered like the run's own.
     if params
         .get("sessionId")
         .and_then(Value::as_str)
-        .is_some_and(|id| id != session_id)
+        .is_some_and(|id| id != subagents.session_for(params, session_id))
     {
         client.respond(&id, json!({"outcome": {"outcome": "cancelled"}}));
         return Vec::new();
+    }
+    if let Some(events) = cursor_ext::handle_request(
+        client,
+        &id,
+        method,
+        params,
+        request_input,
+        questions,
+        subagents.cursor(),
+        access,
+        agent_name,
+    ) {
+        return events;
     }
     if method != "session/request_permission" {
         return handle_server_request(client, id, method, params);
@@ -5518,6 +5796,7 @@ fn handle_server_request_live(
         });
         return Vec::new();
     }
+    note_server_request(method, params, "asking-user");
     let names: Vec<String> = options
         .iter()
         .map(|o| {
@@ -5561,7 +5840,13 @@ fn handle_server_request_live(
             Some(option_id) => {
                 json!({ "outcome": { "outcome": "selected", "optionId": option_id } })
             }
-            None => json!({ "outcome": { "outcome": "cancelled" } }),
+            None => {
+                tracing::info!(
+                    target: "zeron_harness::acp",
+                    "permission question cancelled (no matching answer)"
+                );
+                json!({ "outcome": { "outcome": "cancelled" } })
+            }
         }
     });
     Vec::new()
@@ -5776,15 +6061,24 @@ async fn open_session(
         let mut restore = params.clone();
         restore["sessionId"] = Value::String(resume.clone());
         let mut restored = if method == "session/load" {
+            let ceiling = SESSION_LOAD_CEILING.max(load_timeout);
             tokio::time::timeout(
-                load_timeout,
-                request_draining(client, incoming, access, method, restore.clone()),
+                ceiling,
+                request_draining_until_idle(
+                    client,
+                    incoming,
+                    access,
+                    method,
+                    restore.clone(),
+                    None,
+                    Some(load_timeout),
+                ),
             )
             .await
             .unwrap_or_else(|_| {
                 Err(HarnessError::Protocol(format!(
                     "session/load: the history replay did not finish within {}s",
-                    load_timeout.as_secs()
+                    ceiling.as_secs()
                 )))
             })
         } else {
@@ -6172,6 +6466,20 @@ async fn request_draining_with(
     params: Value,
     on_page: Option<&(dyn Fn(String) + Send + Sync)>,
 ) -> Result<Value, HarnessError> {
+    request_draining_until_idle(client, incoming, access, method, params, on_page, None).await
+}
+
+/// [`request_draining_with`], failing once the agent has sent nothing for
+/// `idle`.
+async fn request_draining_until_idle(
+    client: &RpcClient,
+    incoming: &mut mpsc::Receiver<Incoming>,
+    access: AccessMode,
+    method: &'static str,
+    params: Value,
+    on_page: Option<&(dyn Fn(String) + Send + Sync)>,
+    idle: Option<Duration>,
+) -> Result<Value, HarnessError> {
     let loading_session = matches!(method, "session/new" | "session/load" | "session/resume");
     let requested_session = params
         .get("sessionId")
@@ -6213,17 +6521,29 @@ async fn request_draining_with(
         _ => {}
     };
     let mut fut = prompt_like_request(client.clone(), method, params);
+    let silence = idle.unwrap_or(Duration::ZERO);
+    let quiet = tokio::time::sleep(silence);
+    tokio::pin!(quiet);
     let res = loop {
         tokio::select! {
             res = &mut fut => break res,
             inc = incoming.recv() => match inc {
-                Some(inc) => handle_incoming(inc),
+                Some(inc) => {
+                    handle_incoming(inc);
+                    quiet.as_mut().reset(tokio::time::Instant::now() + silence);
+                }
                 None => {
                     return Err(HarnessError::Protocol(format!(
                         "{method}: agent exited during setup"
                     )));
                 }
             },
+            () = &mut quiet, if idle.is_some() => {
+                return Err(HarnessError::Protocol(format!(
+                    "{method}: the history replay did not finish within {}s of the agent's last update",
+                    silence.as_secs()
+                )));
+            }
         }
     };
     // Responses resolve through the pending map, not the incoming queue, so
@@ -6355,6 +6675,36 @@ async fn select_session_config(
     // effort and speed baked into a saved id apply unless the run chose
     // its own.
     let mut request = request.clone();
+    if rules.harness == HarnessId::Cursor {
+        cursor_agent::normalize_config_options(&mut session_response);
+        // Strict: left in `agent`, a plan run would make its changes.
+        if let Some(mode) = cursor_agent::session_mode(&session_response, &request)? {
+            let response = control_request(
+                client,
+                incoming,
+                rules.access,
+                "session/set_config_option",
+                json!({"sessionId": session_id, "configId": cursor_agent::MODE, "value": mode}),
+            )
+            .await
+            .map_err(|error| {
+                HarnessError::Protocol(format!("Cursor rejected session mode {mode}: {error}"))
+            })?;
+            if let Some(options) = response.get("configOptions") {
+                session_response["configOptions"] = options.clone();
+                cursor_agent::normalize_config_options(&mut session_response);
+            } else if let Some(option) = session_response["configOptions"]
+                .as_array_mut()
+                .and_then(|options| options.iter_mut().find(|o| o["id"] == cursor_agent::MODE))
+            {
+                option["currentValue"] = Value::String(mode);
+            }
+        }
+        // The mode is settled: the chat's own is no second say below.
+        request.model_options.remove(cursor_agent::MODE);
+        let listed = cursor_agent::listed_models(&session_response);
+        cursor_agent::fold_variant_id(&mut request, |id| listed.contains(&id));
+    }
     if rules.harness == HarnessId::Devin
         && let Some(model) = request.model.clone()
     {
@@ -6481,13 +6831,18 @@ async fn select_session_config(
         &request.model_options,
         rules.access,
     );
-    // Devin's and Antigravity 1.5+'s effort/speed choices depend on the
-    // selected model: switch the model first, then choose them from the
+    // Devin's, Antigravity 1.5+'s and Cursor's effort/speed choices depend on
+    // the selected model: switch the model first, then choose them from the
     // updated `configOptions` it returns (e.g. flash lacks `xhigh`, which
-    // only appears after switching to Neon or Hydrogen). Keep any mode switch
-    // computed from the initial session state so a model-switch response that
-    // omits or resets `mode.currentValue` can never skip leaving YOLO.
-    let deferred = matches!(rules.harness, HarnessId::Devin | HarnessId::Antigravity)
+    // only appears after switching to Neon or Hydrogen; Cursor lists only the
+    // current model's parameters, under ids of that model's own). Keep any
+    // mode switch computed from the initial session state so a model-switch
+    // response that omits or resets `mode.currentValue` can never skip
+    // leaving YOLO.
+    let deferred = matches!(
+        rules.harness,
+        HarnessId::Devin | HarnessId::Antigravity | HarnessId::Cursor
+    )
         && sets
             .iter()
             .any(|(id, _)| is_model_config_option(&options_snapshot, id));
@@ -6523,6 +6878,9 @@ async fn select_session_config(
                 Ok(response) => {
                     if let Some(options) = response.get("configOptions") {
                         options_snapshot["configOptions"] = options.clone();
+                        if rules.harness == HarnessId::Cursor {
+                            cursor_agent::normalize_config_options(&mut options_snapshot);
+                        }
                     } else if let Some(value) = payload.get("value")
                         && let Some(option) = options_snapshot["configOptions"]
                             .as_array_mut()
@@ -6709,7 +7067,7 @@ async fn run_session(session: Session) {
     let mut setup_exit = None;
     let mut setup_drain_deadline = None;
     let setup_budget = if request.resume.is_some() {
-        handshake_timeout + session_load_timeout
+        handshake_timeout + SESSION_LOAD_CEILING.max(session_load_timeout)
     } else {
         handshake_timeout
     };
@@ -6860,6 +7218,8 @@ async fn run_session(session: Session) {
     // Grok's subagent lifecycle extension).
     let mut subagents = if harness == HarnessId::Devin {
         SubagentObserver::Devin(DevinTracker::default())
+    } else if harness == HarnessId::Cursor {
+        SubagentObserver::Cursor(CursorSubagents::new(session_id.clone()))
     } else {
         SubagentObserver::Grok(SubagentTracker::new(
             session_id.clone(),
@@ -6941,7 +7301,10 @@ async fn run_session(session: Session) {
     let mut stopping = false;
     // When a stop in flight gives up on the agent (see DEFAULT_STOP_TIMEOUT).
     let mut stop_deadline: Option<tokio::time::Instant> = None;
-    let mut questions = PendingQuestions::default();
+    let mut questions = PendingQuestions {
+        cursor: cursor_ext::State::for_harness(harness),
+        ..Default::default()
+    };
     let mut done_current = false;
     let mut done_after_interrupt = false;
     let mut escalation_target = None;
@@ -6967,6 +7330,9 @@ async fn run_session(session: Session) {
     // ZERON_ACP_QUIET_SETTLE_MS is intentionally no longer honored (#296).
     let mut last_update_at = tokio::time::Instant::now();
     let mut open_tools: std::collections::HashSet<String> = std::collections::HashSet::new();
+    // `cursor-agent` ends a turn whose model connection died with the error
+    // as the reply's last chunk and `stopReason: end_turn` (see `TurnTail`).
+    let mut tail = TurnTail::default();
     // PREVENTION, ahead of all the recovery above: never send a
     // `session/prompt` into a session that is visibly mid SELF-CONTINUED
     // turn — that prompt's reply is what the adapter drops (the verified
@@ -7120,6 +7486,7 @@ async fn run_session(session: Session) {
                                 {
                                     continue;
                                 }
+                                tail.observe(&ev);
                                 if !send(&event_tx, ev).await {
                                     consumer_gone = true;
                                     break;
@@ -7133,7 +7500,7 @@ async fn run_session(session: Session) {
                                 &method,
                                 &params,
                                 &request_input,
-                                &session_id, &mut questions,
+                                &session_id, &mut subagents, &mut questions,
                                 access, agent_name,
                             ) {
                                 if !send(&event_tx, ev).await {
@@ -7177,13 +7544,17 @@ async fn run_session(session: Session) {
                     && !queued_steers.is_empty();
                 preempt_pending = false;
                 if !preempted {
-                    let (status, mut error) = stop_outcome(&res, interrupted || stopped);
+                    let (status, mut error) =
+                        stop_outcome(agent_name, &res, interrupted || stopped);
                     if !interrupted
                         && auth_method.is_some()
                         && res.as_ref().is_err_and(is_auth_required)
                     {
                         error = Some(not_signed_in(agent_name));
                     }
+                    let (status, error) =
+                        finished_on_provider_error(harness, &tail, &session_id, status, error);
+                    tail.reset();
                     done_current = true;
                     if interrupted {
                         done_after_interrupt = true;
@@ -7251,7 +7622,7 @@ async fn run_session(session: Session) {
 
             inc = incoming.recv() => match inc {
                 Some(Incoming::Notification { method, params }) => {
-                    if params.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != session_id) {
+                    if params.get("sessionId").and_then(Value::as_str).is_some_and(|id| id != subagents.session_for(&params, &session_id)) {
                         continue;
                     }
                     last_update_at = tokio::time::Instant::now();
@@ -7321,14 +7692,29 @@ async fn run_session(session: Session) {
                                 .and_then(Value::as_str)
                                 .unwrap_or("end_turn")
                                 .to_owned();
+                            if stop != "end_turn" {
+                                tracing::info!(
+                                    target: "zeron_harness::acp",
+                                    stop_reason = %stop,
+                                    "prompt_complete"
+                                );
+                            }
                             if let Some(old) = turn.take() {
                                 tokio::spawn(async move {
                                     let _ = old.await;
                                 });
                             }
-                            turn = Some(Box::pin(async move {
-                                Ok(json!({ "stopReason": stop }))
-                            }));
+                            // Keep the provider's error text. Grok's
+                            // `PromptCompletePayload` is stopReason,
+                            // agentResult, errorKind (plus cancel fields);
+                            // the RPC result often never arrives.
+                            let mut settled = json!({ "stopReason": stop });
+                            for key in ["error", "errorMessage", "message", "agentResult", "errorKind"] {
+                                if let Some(value) = params.get(key) {
+                                    settled[key] = value.clone();
+                                }
+                            }
+                            turn = Some(Box::pin(async move { Ok(settled) }));
                         }
                     }
                     // Other notifications (other sessions, agent noise) are
@@ -7345,6 +7731,7 @@ async fn run_session(session: Session) {
                         {
                             continue;
                         }
+                        tail.observe(&ev);
                         if !send(&event_tx, ev).await {
                             break 'main;
                         }
@@ -7380,7 +7767,7 @@ async fn run_session(session: Session) {
                         &method,
                         &params,
                         &request_input,
-                        &session_id, &mut questions,
+                        &session_id, &mut subagents, &mut questions,
                         access, agent_name,
                     ) {
                         if !send(&event_tx, ev).await {
@@ -7410,7 +7797,9 @@ async fn run_session(session: Session) {
                         if let Some(usage) = usage_from_response(&res) {
                             let _ = send(&event_tx, usage).await;
                         }
-                        let (status, error) = stop_outcome(&res, interrupted);
+                        let (status, error) = stop_outcome(agent_name, &res, interrupted);
+                        let (status, error) =
+                            finished_on_provider_error(harness, &tail, &session_id, status, error);
                         done_current = true;
                         if interrupted {
                             done_after_interrupt = true;
@@ -7499,7 +7888,7 @@ async fn run_session(session: Session) {
                                         &method,
                                         &params,
                                         &request_input,
-                                &session_id, &mut questions,
+                                &session_id, &mut subagents, &mut questions,
                                 access, agent_name,
                                     ) {
                                         if !send(&event_tx, ev).await {
@@ -8050,6 +8439,69 @@ async fn run_session(session: Session) {
                 }
             },
 
+            // Tool-stall watchdog: a tool_call is still open but the wire has
+            // been silent and the agent has no live child processes. A bash
+            // the harness already lost (killed child, reap, vanished gcloud)
+            // used to pin Working forever — the prompt stall disarms on the
+            // first tool_call, and the engine quiesce refuses to park while
+            // any tool is unresolved. A tool that still has descendants is
+            // legitimately quiet; re-arm and look again. `ZERON_ACP_TOOL_STALL_MS`
+            // overrides; 0 disables. Default 90s.
+            _ = tokio::time::sleep_until(
+                last_update_at
+                    + match std::env::var("ZERON_ACP_TOOL_STALL_MS")
+                        .ok()
+                        .and_then(|v| v.parse::<u64>().ok())
+                    {
+                        Some(0) => Duration::from_secs(u64::MAX / 4),
+                        Some(ms) => Duration::from_millis(ms),
+                        None => Duration::from_secs(90),
+                    },
+            ), if turn.is_some()
+                && !open_tools.is_empty()
+                && !interrupted
+                && std::env::var("ZERON_ACP_TOOL_STALL_MS").ok().as_deref() != Some("0") =>
+            {
+                let pid = child.id();
+                let live = match pid {
+                    Some(pid) => !crate::process::descendants(pid).await.is_empty(),
+                    None => false,
+                };
+                if live {
+                    last_update_at = tokio::time::Instant::now();
+                    continue;
+                }
+                tracing::warn!(
+                    target: "zeron_harness::acp",
+                    open = open_tools.len(),
+                    "{agent_name} tool still open with no wire activity and no child processes; stalling the turn"
+                );
+                let _ = send(
+                    &event_tx,
+                    AgentEvent::Error {
+                        message: format!(
+                            "{agent_name} stopped reporting while a tool was still marked running \
+                             and no tool process was alive. The turn was closed as stalled."
+                        ),
+                    },
+                )
+                .await;
+                done_current = true;
+                let _ = send(
+                    &event_tx,
+                    AgentEvent::Done {
+                        status: DoneStatus::Errored,
+                        result: None,
+                        error: Some(format!(
+                            "{agent_name} stalled — the tool process was gone and the run was closed."
+                        )),
+                        session_id: Some(session_id.clone()),
+                    },
+                )
+                .await;
+                break 'main;
+            },
+
             // Prompt-stall watchdog: a prompt was sent and NOTHING has come
             // back on the wire at all (or for Antigravity, total silence past
             // the bound with no open tools, user questions, CCPA HTTP activity,
@@ -8188,6 +8640,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_provider_error_keeps_non_ascii_text_and_names_its_agent() {
+        let resp = json!({
+            "stopReason": "error",
+            "error": "café — upstream said no: Bearer abc sk-private’s",
+        });
+        assert_eq!(
+            turn_error_text("Devin", &resp),
+            "Devin: café — upstream said no: Bearer [REDACTED] [REDACTED]"
+        );
+    }
+
+    #[test]
     fn unix_browser_suppression_falls_back_to_zerons_noop_mode() {
         let present = std::env::current_exe().unwrap();
         assert_eq!(
@@ -8288,6 +8752,16 @@ mod tests {
             AcpHarness::grok().model_discovery_timeout,
             Duration::from_secs(10)
         );
+    }
+
+    /// The host only waits to hear from its own MCP server where the agent
+    /// starts a run's servers with the session.
+    #[test]
+    fn acp_agents_connect_injected_mcp_servers_at_session_start() {
+        assert!(AcpHarness::grok().connects_mcp_at_start());
+        assert!(AcpHarness::cursor_agent().connects_mcp_at_start());
+        assert!(!AcpHarness::devin().connects_mcp_at_start());
+        assert!(!crate::mock::MockHarness { script: Vec::new() }.connects_mcp_at_start());
     }
 
     fn all_antigravity_auth_methods() -> Value {

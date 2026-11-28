@@ -23,6 +23,8 @@
 local host = require("@app/screens/settings/host")
 local sessions = require("@account/sessions")
 local prefs = require("@app/screens/settings/prefs")
+-- Forge (sound-pack): the chimes' Cuelume versions, and the interface's cues.
+require("@app/screens/settings/forge_sound_pack")
 
 local M = {}
 

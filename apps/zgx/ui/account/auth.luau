@@ -12,6 +12,8 @@
 --                           "signed_in"
 --   auth.user:get()         { id, email, first_name? }, signed in
 --   auth.failure:get()      why the last sign-in didn't finish (below)
+--   auth.open_edge:get()    a self-hosted server with no sign-in
+--   auth.edge:get()         its address, then
 --   auth.sign_in("create" | "existing", function(user, failure) … end)
 --   auth.cancel()           gives up waiting on the browser
 --   auth.sign_out(function() … end)
@@ -28,7 +30,16 @@ export type State = "restoring" | "signed_out" | "waiting" | "signed_in"
 export type Failure = "cancelled" | "denied" | "timed_out" | "offline" | "expired" | "failed"
 export type User = { id: string, email: string, first_name: string? }
 -- `organization_id`: the organization the session works in (Settings').
-export type Account = { state: State, user: User?, failure: Failure?, env: string, organization_id: string? }
+-- `open_edge`: a self-hosted server with no sign-in (below), at `edge`.
+export type Account = {
+	state: State,
+	user: User?,
+	failure: Failure?,
+	env: string,
+	organization_id: string?,
+	open_edge: boolean?,
+	edge: string?,
+}
 
 -- The host's, kept current as the account changes. (A window it gives no
 -- account, the intro's, reads signed out.)
@@ -46,9 +57,23 @@ end)
 M.signed_in = ui.computed(function(): boolean
 	return M.state:get() == "signed_in"
 end)
--- Which Zeron it signs into: "staging", "production" or "custom".
+-- Which Zeron it signs into: "staging", "production", "custom" or
+-- "self-hosted".
 M.env = ui.computed(function(): string
 	return (M.account:get() :: Account).env
+end)
+-- A self-hosted server with no sign-in of its own (`AUTH_MODE=none`): the
+-- engine is the server's one user in its one organization from the start.
+-- Nothing signs in or out, and none of a Zeron account's own things are
+-- behind it (a username, a card, organizations to name and invite to).
+-- Setup and Settings leave those out.
+M.open_edge = ui.computed(function(): boolean
+	return (M.account:get() :: Account).open_edge == true
+end)
+-- Where that server is (its address), on an open edge.
+M.edge = ui.computed(function(): string?
+	local a = M.account:get() :: Account
+	return if a.open_edge == true then a.edge else nil
 end)
 
 -- Each sign-in started; only the last one's answer is passed on (a second

@@ -13,6 +13,7 @@
 //! short — the legacy client's one-shot chat join left chats dark until a
 //! relaunch.
 
+pub(crate) mod catchup;
 pub(crate) mod delivery;
 pub(crate) mod direct;
 pub(crate) mod escort;
@@ -20,24 +21,27 @@ pub(crate) mod held;
 pub(crate) mod path_gate;
 pub(crate) mod relay;
 pub(crate) mod room;
+#[cfg(test)]
+mod tests;
 pub(crate) mod urls;
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
-use zeron_doc::{REGISTRY_DOC_ID, RegistryDoc};
+use zeron_doc::{PersistBatch, REGISTRY_DOC_ID, RegistryDoc};
 use zeron_sync::{
-    DocsStore, RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning, SyncError,
-    UrlProvider,
+    DocsStore, RegistryClient, RegistryEvent, RegistryTransport, RegistryTuning, RegistryWrite,
+    StoreError, SyncError, UrlProvider,
 };
 
 use crate::client::ClientInner;
 use crate::error::{ClientError, Result};
+use crate::workspace::{WorkspaceStore, decode_rows};
 use crate::{lock, now_ms};
 
 /// First-join retry curve (engine workspace_host JOIN_RETRY_*).
@@ -45,11 +49,23 @@ pub(crate) const JOIN_RETRY_BASE: Duration = Duration::from_millis(500);
 pub(crate) const JOIN_RETRY_CAP: Duration = Duration::from_secs(16);
 /// This device's presence beat cadence.
 const PRESENCE_INTERVAL: Duration = Duration::from_secs(15);
-/// Registry snapshot debounce.
-const REGISTRY_SAVE_DEBOUNCE: Duration = Duration::from_secs(1);
+/// Registry save debounce after a local write. A save writes only the rows
+/// changed since the last one (`RegistryDoc::take_persist_batch`), so the
+/// window only batches, it no longer amortizes a whole-registry rewrite.
+const REGISTRY_SAVE_DEBOUNCE: Duration = Duration::from_secs(2);
+/// Remote applies only refresh the warm-start replica on disk; a busy fleet
+/// delivers several a second. They coalesce over this window (a local write
+/// still saves within `REGISTRY_SAVE_DEBOUNCE`; backgrounding flushes at
+/// once). A replica this stale only costs a larger pull from its cursor on
+/// the next launch.
+const REGISTRY_REMOTE_SAVE_DEBOUNCE: Duration = Duration::from_secs(10);
 /// While the OS says there is no path, backoffs park at least this long
 /// (any online event still cuts them short).
 const OFFLINE_PARK: Duration = Duration::from_secs(30);
+/// Backgrounding: how long own writes still in flight (registry ops, room
+/// pushes) may hold their sockets before everything closes regardless.
+pub(crate) const BACKGROUND_DRAIN: Duration = Duration::from_secs(8);
+const BACKGROUND_POLL: Duration = Duration::from_millis(250);
 
 /// Sleep `wait` (jittered), cut short by wake/online events. `false` when
 /// cancelled.
@@ -199,12 +215,22 @@ pub(crate) struct LiveBackend {
     pub(crate) edge: String,
     pub(crate) store: Arc<DocsStore>,
     registry: Mutex<Option<RegistryClient>>,
+    /// Cancels the current registry join/event loop (backgrounding closes
+    /// the socket; the foreground return spawns a fresh loop).
+    registry_cancel: Mutex<CancellationToken>,
+    /// Background/foreground transitions so far: a drain started by an
+    /// older background stands down when the app is back.
+    background_gen: AtomicU64,
+    /// Stale-chat catch-up over the registry's head markers.
+    pub(crate) catchup: catchup::CatchUp,
     /// First-join retry deadline while the registry has never joined.
     registry_retry_at: AtomicI64,
     registry_failure: Mutex<Option<String>>,
     registry_save: Arc<Notify>,
     registry_save_gate: Mutex<()>,
     registry_dirty: Arc<AtomicBool>,
+    /// The pending save holds a local write (save within the short window).
+    registry_dirty_local: Arc<AtomicBool>,
     last_liveness_probe: AtomicI64,
     pub(crate) relay: relay::Relay,
     /// Direct peer connections (terminals), started with the backend.
@@ -217,26 +243,95 @@ pub(crate) struct LiveBackend {
 
 impl LiveBackend {
     /// Open the docs store and restore the registry replica (instant, local).
+    ///
+    /// The replica is read from the per-row table — warm rows only; archived
+    /// chats stay cold on disk until something asks for them. A store still
+    /// holding the legacy `registry1` blob is migrated here, once: parsed,
+    /// its archived chats demoted, and every row written to the table.
     pub(crate) fn open(
         data_dir: &std::path::Path,
         device_id: &str,
     ) -> Result<(DocsStore, RegistryDoc)> {
         std::fs::create_dir_all(data_dir).map_err(|e| ClientError::Storage(e.to_string()))?;
         let store = DocsStore::open(data_dir).map_err(|e| ClientError::Storage(e.to_string()))?;
-        let registry = match store.load_snapshot(REGISTRY_DOC_ID) {
-            Ok(Some(bytes)) => RegistryDoc::from_bytes(&bytes, device_id).unwrap_or_else(|err| {
-                tracing::warn!(error = %err, "registry snapshot unreadable; starting fresh");
-                RegistryDoc::new(device_id.to_owned())
-            }),
-            _ => RegistryDoc::new(device_id.to_owned()),
-        };
+        let registry = Self::load_registry(&store, device_id);
         Ok((store, registry))
     }
 
-    pub(crate) fn new(inner: &Arc<ClientInner>, store: DocsStore) -> Self {
+    fn load_registry(store: &DocsStore, device_id: &str) -> RegistryDoc {
+        let fresh = || {
+            let mut doc = RegistryDoc::new(device_id.to_owned());
+            doc.enable_cold_archive();
+            doc
+        };
+        match store.load_registry() {
+            Ok(Some(load)) => {
+                match RegistryDoc::from_stored(&load.meta, &load.warm, load.cold_ids, device_id) {
+                    Ok(mut doc) => {
+                        // Queued writes to cold chats must show in the
+                        // overlay: those chats start warm.
+                        let pending = doc.cold_ids_with_pending();
+                        if !pending.is_empty() {
+                            match store.load_registry_chat_rows(&pending) {
+                                Ok(rows) => doc.warm_rows(decode_rows(&rows)),
+                                Err(err) => {
+                                    tracing::warn!(error = %err, "registry: cold rows with queued writes not loaded")
+                                }
+                            }
+                        }
+                        doc
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "registry rows unreadable; starting fresh");
+                        fresh()
+                    }
+                }
+            }
+            Ok(None) => match store.load_snapshot(REGISTRY_DOC_ID) {
+                Ok(Some(bytes)) => match RegistryDoc::from_bytes(&bytes, device_id) {
+                    Ok(mut doc) => {
+                        let demoted = doc.demote_archived();
+                        doc.mark_persist_all();
+                        match doc
+                            .take_persist_batch()
+                            .map_err(|err| err.to_string())
+                            .and_then(|batch| {
+                                store.save_registry_batch(&batch).map_err(|err| {
+                                    // The blob stays; the first save retries.
+                                    doc.restore_persist_batch(batch);
+                                    err.to_string()
+                                })
+                            }) {
+                            Ok(write) => tracing::info!(
+                                rows = write.rows,
+                                bytes = write.bytes,
+                                blob_bytes = bytes.len(),
+                                cold_chats = demoted,
+                                "registry: migrated the snapshot blob to per-row storage"
+                            ),
+                            Err(err) => {
+                                tracing::warn!(error = %err, "registry: blob migration failed");
+                            }
+                        }
+                        doc
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "registry snapshot unreadable; starting fresh");
+                        fresh()
+                    }
+                },
+                _ => fresh(),
+            },
+            Err(err) => {
+                tracing::warn!(error = %err, "registry rows unreadable; starting fresh");
+                fresh()
+            }
+        }
+    }
+
+    pub(crate) fn new(inner: &Arc<ClientInner>, store: Arc<DocsStore>) -> Self {
         let bearer = Bearer(Arc::downgrade(inner));
         let edge = inner.config.edge_base().to_owned();
-        let store = Arc::new(store);
         Self {
             relay: relay::Relay::new(inner, &edge, bearer),
             direct: std::sync::OnceLock::new(),
@@ -246,11 +341,15 @@ impl LiveBackend {
             edge,
             store,
             registry: Mutex::new(None),
+            registry_cancel: Mutex::new(inner.cancel.child_token()),
+            background_gen: AtomicU64::new(0),
+            catchup: catchup::CatchUp::new(),
             registry_retry_at: AtomicI64::new(0),
             registry_failure: Mutex::new(None),
             registry_save: Arc::new(Notify::new()),
             registry_save_gate: Mutex::new(()),
             registry_dirty: Arc::new(AtomicBool::new(false)),
+            registry_dirty_local: Arc::new(AtomicBool::new(false)),
             last_liveness_probe: AtomicI64::new(0),
             cancel: inner.cancel.child_token(),
         }
@@ -263,9 +362,9 @@ impl LiveBackend {
     /// Spawn the registry join/event loop, the presence beat, and the
     /// registry saver.
     pub(crate) fn start(&self, inner: &Arc<ClientInner>) {
-        // Signaling first: pairing with a host can then start the moment a
-        // terminal wants it. It dials the edge too, so it waits on the platform's
-        // first path report like every other connect.
+        // Direct peers are constructed once the platform has reported a
+        // path, but dial signaling only when a terminal wants them
+        // (`ViewerPeers::lease`).
         let path = inner.path_gate();
         let weak = Arc::downgrade(inner);
         let cancel = self.cancel.clone();
@@ -284,6 +383,7 @@ impl LiveBackend {
         self.escorts.respawn(inner);
         self.held.resume(inner);
         delivery::start(inner, self.delivery_wake.clone(), self.cancel.clone());
+        self.catchup.start(inner, self.cancel.clone());
     }
 
     /// The direct peers, when they started.
@@ -301,6 +401,85 @@ impl LiveBackend {
         }
         self.relay.shutdown();
         self.flush_registry_now_with(None);
+    }
+
+    /// Whether the registry socket (or its join loop) is up.
+    pub(crate) fn registry_running(&self) -> bool {
+        !lock(&self.registry_cancel).is_cancelled()
+    }
+
+    /// Own registry writes not yet acknowledged by the edge.
+    fn registry_pending(&self, inner: &ClientInner) -> usize {
+        inner.workspace.mutate(|doc| doc.pending_len())
+    }
+
+    /// Backgrounding: let writes in flight finish (bounded by
+    /// [`BACKGROUND_DRAIN`]), then close every socket — rooms, registry,
+    /// idle device links. Nothing is kept warm in the background; the
+    /// foreground return reconnects the registry once and catches up what
+    /// went stale.
+    pub(crate) fn background(&self, inner: &Arc<ClientInner>) {
+        let generation = self.background_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        self.relay.drop_idle_links();
+        // Rooms without pushes in flight close at once.
+        inner.reconcile_rooms();
+        let weak = Arc::downgrade(inner);
+        let cancel = self.cancel.clone();
+        crate::runtime::shared().spawn(async move {
+            let started = tokio::time::Instant::now();
+            loop {
+                let Some(inner) = weak.upgrade() else { return };
+                let Some(live) = inner.live() else { return };
+                if live.background_gen.load(Ordering::Acquire) != generation {
+                    return; // back in front (or backgrounded again) meanwhile
+                }
+                let draining = inner.rooms_with_pending_pushes() > 0
+                    || live.registry_pending(&inner) > 0;
+                if !draining || started.elapsed() >= BACKGROUND_DRAIN {
+                    if draining {
+                        tracing::debug!("background drain window over; closing sockets with writes still in flight");
+                    }
+                    live.close_everything(&inner);
+                    return;
+                }
+                drop(inner);
+                tokio::select! {
+                    _ = cancel.cancelled() => return,
+                    _ = tokio::time::sleep(BACKGROUND_POLL) => {}
+                }
+            }
+        });
+    }
+
+    /// Close the rooms, the registry socket and idle device links now.
+    fn close_everything(&self, inner: &Arc<ClientInner>) {
+        for core in inner.cores() {
+            core.close_room();
+        }
+        self.suspend_registry();
+        self.relay.drop_idle_links();
+    }
+
+    /// Stop the registry loop and shut its socket; `resume_registry`
+    /// starts a fresh one.
+    fn suspend_registry(&self) {
+        lock(&self.registry_cancel).cancel();
+        if let Some(client) = lock(&self.registry).take() {
+            crate::runtime::shared().spawn(client.shutdown());
+        }
+    }
+
+    /// Foreground return: back to one registry socket (a fresh join loop
+    /// when the background closed it), the rooms attached views want, and
+    /// a stale-only catch-up of the rest.
+    pub(crate) fn foreground(&self, inner: &Arc<ClientInner>) {
+        self.background_gen.fetch_add(1, Ordering::AcqRel);
+        if !self.registry_running() && !self.cancel.is_cancelled() {
+            *lock(&self.registry_cancel) = self.cancel.child_token();
+            self.spawn_registry(inner);
+        }
+        inner.reconcile_rooms();
+        self.catchup.schedule_now();
     }
 
     pub(crate) fn registry_posture(&self) -> RegistryPosture {
@@ -337,9 +516,11 @@ impl LiveBackend {
         if let Some(client) = lock(&self.registry).as_ref() {
             client.nudge();
         }
+        self.registry_dirty_local.store(true, Ordering::Release);
         self.mark_registry_dirty();
     }
 
+    /// A remote apply changed the replica: save it, coalesced.
     pub(crate) fn mark_registry_dirty(&self) {
         self.registry_dirty.store(true, Ordering::Release);
         self.registry_save.notify_one();
@@ -400,6 +581,7 @@ impl LiveBackend {
         if !self.registry_dirty.swap(false, Ordering::AcqRel) {
             return;
         }
+        self.registry_dirty_local.store(false, Ordering::Release);
         let Some(inner) = inner else { return };
         if let Err(err) = self.persist_registry(inner) {
             self.registry_dirty.store(true, Ordering::Release);
@@ -407,14 +589,14 @@ impl LiveBackend {
         }
     }
 
-    /// Serialize export and save, so a debounced older export cannot overwrite
-    /// a new chat row persisted before its first command.
+    /// Write the rows changed since the last save (plus the meta document)
+    /// in one transaction. Serialized, so a debounced older batch cannot
+    /// land after a newer one.
     pub(crate) fn persist_registry(&self, inner: &ClientInner) -> Result<()> {
         let _gate = lock(&self.registry_save_gate);
-        let bytes = inner.workspace.mutate(|doc| doc.to_bytes())?;
-        self.store
-            .save_snapshot(REGISTRY_DOC_ID, &bytes)
-            .map_err(|err| ClientError::Storage(err.to_string()))
+        persist_batch(&inner.workspace, |batch| {
+            self.store.save_registry_batch(batch)
+        })
     }
 
     /// Persist the registry now (backgrounding).
@@ -427,6 +609,7 @@ impl LiveBackend {
         let cancel = self.cancel.clone();
         let wake = self.registry_save.clone();
         let dirty = self.registry_dirty.clone();
+        let local = self.registry_dirty_local.clone();
         crate::runtime::shared().spawn(async move {
             loop {
                 // Register before checking so a notify can't slip by.
@@ -437,9 +620,22 @@ impl LiveBackend {
                         _ = wait => {}
                     }
                 }
-                tokio::select! {
-                    _ = cancel.cancelled() => {}
-                    _ = tokio::time::sleep(REGISTRY_SAVE_DEBOUNCE) => {}
+                // Remote applies wait the long window, but a local write
+                // arriving meanwhile shortens it to the short one.
+                let started = tokio::time::Instant::now();
+                loop {
+                    let window = if local.load(Ordering::Acquire) {
+                        REGISTRY_SAVE_DEBOUNCE
+                    } else {
+                        REGISTRY_REMOTE_SAVE_DEBOUNCE
+                    };
+                    let deadline = started + window;
+                    let wait = wake.notified();
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = wait => {}
+                    }
                 }
                 let Some(inner) = weak.upgrade() else { return };
                 let weak_inner = Arc::downgrade(&inner);
@@ -461,7 +657,7 @@ impl LiveBackend {
 
     fn spawn_registry(&self, inner: &Arc<ClientInner>) {
         let weak = Arc::downgrade(inner);
-        let cancel = self.cancel.clone();
+        let cancel = lock(&self.registry_cancel).clone();
         let provider: Arc<dyn UrlProvider> = Arc::new(RegistryUrl {
             bearer: Self::bearer(inner),
             edge: self.edge.clone(),
@@ -518,6 +714,11 @@ impl LiveBackend {
             {
                 let Some(inner) = weak.upgrade() else { return };
                 let Some(live) = inner.live() else { return };
+                if cancel.is_cancelled() {
+                    // Backgrounded while joining: this socket is not wanted.
+                    crate::runtime::shared().spawn(client.shutdown());
+                    return;
+                }
                 live.registry_retry_at.store(0, Ordering::Release);
                 *lock(&live.registry_failure) = None;
                 *lock(&live.registry) = Some(client);
@@ -525,6 +726,10 @@ impl LiveBackend {
             }
             if let Some(inner) = weak.upgrade() {
                 inner.registry_changed();
+                if let Some(live) = inner.live() {
+                    // A (re)join is the moment heads may have moved unseen.
+                    live.catchup.schedule_now();
+                }
             }
             let mut beat = tokio::time::interval(PRESENCE_INTERVAL);
             beat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -549,6 +754,7 @@ impl LiveBackend {
                         match event {
                             Ok(RegistryEvent::Applied | RegistryEvent::Connected) => inner.registry_changed(),
                             Ok(RegistryEvent::Presence) => inner.presence_changed(),
+                            Ok(RegistryEvent::Liveness) => inner.liveness_changed(),
                             Ok(RegistryEvent::Disconnected) => inner.connectivity_changed(),
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => inner.registry_changed(),
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
@@ -631,5 +837,180 @@ pub(crate) mod b64 {
             }
             assert_eq!(super::encode(b"hello"), "aGVsbG8=");
         }
+    }
+}
+
+/// One registry save: the doc's pending batch through `save` (the store).
+/// A batch that fails to save goes back to the doc, so the next attempt
+/// writes the same rows. (Rewriting the store from memory instead would
+/// delete every cold chat: their rows are only on disk.)
+fn persist_batch(
+    workspace: &WorkspaceStore,
+    save: impl FnOnce(&PersistBatch) -> std::result::Result<RegistryWrite, StoreError>,
+) -> Result<()> {
+    let batch = workspace.mutate(|doc| {
+        doc.has_persist_work()
+            .then(|| doc.take_persist_batch())
+            .transpose()
+    })?;
+    let Some(batch) = batch else {
+        return Ok(());
+    };
+    match save(&batch) {
+        Ok(write) => {
+            tracing::debug!(
+                rows = write.rows,
+                bytes = write.bytes,
+                replace_all = batch.replace_all,
+                "registry: persisted"
+            );
+            Ok(())
+        }
+        Err(err) => {
+            workspace.mutate(|doc| doc.restore_persist_batch(batch));
+            Err(ClientError::Storage(err.to_string()))
+        }
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+    use crate::workspace::test_support::settled_registry;
+
+    /// The first open after the upgrade turns the JSON snapshot blob into
+    /// rows (archived chats cold) and drops the blob; the next open reads
+    /// the rows and sees the same workspace.
+    #[test]
+    fn registry_blob_migrates_to_rows_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        let mut original = settled_registry("phone", 50, 20);
+        original
+            .set_chat_seen("chat-0030", chrono::Utc::now())
+            .unwrap(); // a queued op
+        let blob = original.to_bytes().unwrap();
+        store.save_snapshot(REGISTRY_DOC_ID, &blob).unwrap();
+        assert!(store.load_registry().unwrap().is_none());
+
+        let migrated = LiveBackend::load_registry(&store, "phone");
+        assert_eq!(migrated.cold_ids().count(), 20);
+        assert_eq!(migrated.read_chats().unwrap().len(), 30);
+        assert_eq!(migrated.pending_ops_len(), original.pending_ops_len());
+        assert_eq!(migrated.cursor(), original.cursor());
+        assert!(
+            !migrated.has_persist_work(),
+            "the migration wrote everything"
+        );
+        assert!(
+            store.load_snapshot(REGISTRY_DOC_ID).unwrap().is_none(),
+            "blob dropped"
+        );
+        assert_eq!(store.registry_row_count().unwrap(), 100);
+
+        let reopened = LiveBackend::load_registry(&store, "phone");
+        assert_eq!(reopened.cold_ids().count(), 20);
+        assert_eq!(reopened.read_all().unwrap(), migrated.read_all().unwrap());
+        assert_eq!(reopened.pending_ops_len(), original.pending_ops_len());
+
+        // Rows per save after the migration: only what changed.
+        let mut doc = reopened;
+        doc.rename_chat("chat-0040", "Renamed").unwrap();
+        let batch = doc.take_persist_batch().unwrap();
+        assert!(!batch.replace_all);
+        assert!(
+            batch.rows.is_empty(),
+            "a queued write lives in meta until acked"
+        );
+        let write = store.save_registry_batch(&batch).unwrap();
+        assert_eq!(write.rows, 0);
+        assert!(
+            write.bytes < blob.len() / 10,
+            "meta {} vs blob {}",
+            write.bytes,
+            blob.len()
+        );
+    }
+
+    /// A save that fails (disk full, SQLITE_BUSY) is retried as the same
+    /// batch. Cold chats' rows are only on disk, so a retry that replaced
+    /// the store from memory would delete every archived chat.
+    #[test]
+    fn a_failed_registry_save_retries_its_batch_and_keeps_cold_chats() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let mut source = settled_registry("phone", 30, 10);
+        source.demote_archived();
+        source.mark_persist_all();
+        store
+            .save_registry_batch(&source.take_persist_batch().unwrap())
+            .unwrap();
+        let load = store.load_registry().unwrap().unwrap();
+        let mut doc =
+            RegistryDoc::from_stored(&load.meta, &load.warm, load.cold_ids, "phone").unwrap();
+
+        // The server renames a live chat and an archived (cold) one.
+        let renamed = |id: &str| {
+            let stored = store.load_registry_chat_rows(&[id.to_owned()]).unwrap();
+            let mut row = decode_rows(&stored)
+                .into_iter()
+                .find(|row| row.kind == zeron_doc::KIND_CHATS)
+                .unwrap();
+            row.fields.insert("title".into(), "Renamed".into());
+            row.clocks
+                .insert("title".into(), zeron_doc::encode_hlc(9_000_000, 0, "mac"));
+            row
+        };
+        let seq = doc.cursor() + 1;
+        assert!(doc.apply_rows(seq, vec![renamed("chat-0020"), renamed("chat-0003")]));
+        let workspace = WorkspaceStore::new(doc, Some(store.clone()));
+
+        let failed = persist_batch(&workspace, |_| {
+            Err(StoreError::Io(std::io::Error::other("disk full")))
+        });
+        assert!(failed.is_err());
+        assert!(workspace.mutate(|doc| doc.has_persist_work()));
+        persist_batch(&workspace, |batch| {
+            assert!(!batch.replace_all, "the retry is the failed batch again");
+            assert_eq!(batch.rows.len(), 2);
+            store.save_registry_batch(batch)
+        })
+        .unwrap();
+        assert!(!workspace.mutate(|doc| doc.has_persist_work()));
+
+        let load = store.load_registry().unwrap().unwrap();
+        assert_eq!(load.cold_ids.len(), 10, "archived chats are still stored");
+        assert_eq!(store.registry_row_count().unwrap(), 60);
+        let title = |id: &str| {
+            let stored = store.load_registry_chat_rows(&[id.to_owned()]).unwrap();
+            decode_rows(&stored)
+                .into_iter()
+                .find(|row| row.kind == zeron_doc::KIND_CHATS)
+                .and_then(|row| row.fields.get("title").cloned())
+        };
+        assert_eq!(title("chat-0020"), Some("Renamed".into()));
+        assert_eq!(title("chat-0003"), Some("Renamed".into()), "cold update");
+
+        // A failed save of queued local writes alone (meta, no rows) is
+        // retried too.
+        workspace
+            .mutate(|doc| doc.rename_chat("chat-0021", "Mine"))
+            .unwrap();
+        let failed = persist_batch(&workspace, |_| {
+            Err(StoreError::Io(std::io::Error::other("disk full")))
+        });
+        assert!(failed.is_err());
+        let mut retried = false;
+        persist_batch(&workspace, |batch| {
+            retried = true;
+            assert!(!batch.replace_all);
+            store.save_registry_batch(batch)
+        })
+        .unwrap();
+        assert!(retried);
+        let load = store.load_registry().unwrap().unwrap();
+        let reloaded =
+            RegistryDoc::from_stored(&load.meta, &load.warm, load.cold_ids, "phone").unwrap();
+        assert_eq!(reloaded.pending_ops_len(), 1);
     }
 }

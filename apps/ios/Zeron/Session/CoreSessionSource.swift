@@ -14,11 +14,17 @@ final class CoreSessionSource: SessionSource {
     private var hostDevice = "" {
         didSet { if hostDevice != oldValue { connectVisuals() } }
     }
-    /// Between turns, on a host that switches providers, the model menu
-    /// offers the other providers too.
+    /// On a host that switches providers, the model menu offers the other
+    /// providers too: between turns, and mid-turn when the host parks a
+    /// pick for the next turn (`hostParksPicks`).
     private var canSwitchProvider = false
     private var hostSwitchesProviders = false
+    private var hostParksPicks = false
     private var turnRunning = false
+    private var sendPending = false
+    /// A provider or model picked while a turn ran, waiting on the chat row
+    /// for the next turn.
+    private var pendingConfig: ChatConfig?
     /// The host's providers, read ahead: a menu whose top level waits on the
     /// host doesn't open until it answers.
     private var hostHarnesses: [HarnessInfo] = []
@@ -66,16 +72,20 @@ final class CoreSessionSource: SessionSource {
         handle.setViewAttached(attached: true)
     }
 
+    func firstUnread() -> FirstUnread? { handle.firstUnread() }
+
     private func refresh() {
         let c = handle.composer()
         let row = app?.row(chatId)
         hostDevice = c.host.deviceId
         hostSwitchesProviders = c.host.capabilities.providerSwitch
+        hostParksPicks = c.host.capabilities.nextTurnConfig
         turnRunning = c.live.turnRunning
-        // Not mid-turn, and not while a message is still on its way (its
-        // turn is about to start on the current provider).
-        let sendPending = c.sendState == .sending || c.sendState == .queued
-        canSwitchProvider = hostSwitchesProviders && !turnRunning && !sendPending
+        // A message still on its way starts a turn on the current provider:
+        // a pick now is for the one after, like a pick mid-turn.
+        sendPending = c.sendState == .sending || c.sendState == .queued
+        canSwitchProvider = hostSwitchesProviders && (hostParksPicks || (!turnRunning && !sendPending))
+        pendingConfig = hostParksPicks ? client.sessionNextConfig(chatId: chatId) : nil
         if canSwitchProvider, harnessesDevice != hostDevice {
             let device = hostDevice
             harnessesDevice = device
@@ -102,7 +112,11 @@ final class CoreSessionSource: SessionSource {
         next.canSteer = c.host.capabilities.midTurnSteering ?? false
         next.placeholder = "Message \(row?.harnessLabel ?? "the agent")"
         var chips: [ComposerChip] = []
-        if let model = row?.modelLabel ?? row.flatMap({ defaultModel(for: $0)?.label }) ?? row?.harnessLabel {
+        if let pending = pendingConfig {
+            // The pick waiting for the next turn, on its provider's mark.
+            let label = pending.model.map { modelLabel(harness: pending.harness, model: $0) } ?? HarnessNames.label(pending.harness)
+            chips.append(ComposerChip(id: "model", title: ModelPickerPlan.pendingChipTitle(modelLabel: label), symbol: nil, tint: Palette.accent, icon: BrandMarks.image(for: pending.harness, side: 13)))
+        } else if let model = row?.modelLabel ?? row.flatMap({ defaultModel(for: $0)?.label }) ?? row?.harnessLabel {
             chips.append(ComposerChip(id: "model", title: model, symbol: nil, icon: BrandMarks.image(for: row?.harness ?? "claude-code", side: 13)))
         }
         if let r = row?.reasoning, !r.isEmpty {
@@ -133,7 +147,7 @@ final class CoreSessionSource: SessionSource {
         } else if app?.connectivity?.state == .offline, c.sendState != nil {
             // This phone has no network: it can't know whether the host is there, and
             // the send waits on the network first. Saying the host is offline blamed it.
-            next.banner = .offline
+            // No banner: the pill row's connection pill says "Phone offline".
         } else if c.sendState == .queued {
             // A Cloud chat's message waits for its machine to start, wake or
             // update first — the transcript's setup step says so (the core
@@ -143,11 +157,8 @@ final class CoreSessionSource: SessionSource {
             }
         } else if c.sendState == .sending {
             next.banner = .sending
-        } else if app?.connectivity?.state == .offline {
-            next.banner = .offline
-        } else if !c.room.connected, let retry = c.room.retryAtMs {
-            next.banner = .reconnecting(in: max(1, Int((retry - Int64(Date().timeIntervalSince1970 * 1000)) / 1000)))
         }
+        // Offline and reconnecting are the pill row's connection pill.
         next.uploadProgress = c.transferProgress
         // Working state is shown at the transcript tail (layout engine), not here.
         if let input = c.openInput {
@@ -181,8 +192,13 @@ final class CoreSessionSource: SessionSource {
     @discardableResult
     func send(text: String, images: [StagedImage], mode: DeliveryMode) -> Bool {
         do {
-            if mode == .interrupt, chrome.running { try handle.interrupt() }
-            _ = try handle.send(request: SendRequest(text: text, attachments: images.map(\.outgoing), worktree: nil, busy: mode == .steer ? .steer : .queue))
+            // Interrupt is not Stop. Stop cancels messages from the stopped
+            // turn. Parking then `sendQueuedNow` is the desktop "send now"
+            // path: stop_turn, then run this message. Rows already queued stay.
+            let outcome = try handle.send(request: SendRequest(text: text, attachments: images.map(\.outgoing), worktree: nil, busy: mode == .steer ? .steer : .queue))
+            if mode == .interrupt, case let .queued(queueId) = outcome {
+                Task { _ = try? await handle.sendQueuedNow(id: queueId) }
+            }
             app?.forgetFreshSideChat(chatId)
             app?.noteDeliveryActivity()
             sendFailure = nil
@@ -207,13 +223,23 @@ final class CoreSessionSource: SessionSource {
 
     func queueAction(_ id: String, _ action: QueueAction) {
         switch action {
-        // Steers text into the live turn (never interrupts it); only
-        // attachment rows stop the turn to send.
-        case .sendNow: Task { _ = try? await handle.deliverQueuedNow(id: id) }
+        case .sendNow: Task { _ = try? await deliver(queued: id, mode: ComposerDelivery.queueRowSend) }
         case .remove: Task { _ = try? await handle.removeQueued(id: id) }
         case .moveUp: _ = try? handle.moveQueuedBy(id: id, delta: -1)
         case .moveDown: _ = try? handle.moveQueuedBy(id: id, delta: 1)
         case .edit: break // Driven by the view: beginEdit / finishEdit.
+        }
+    }
+
+    /// Hand a queued row to the core in the asked-for mode. Interrupt is the
+    /// desktop "Send now": `stop_turn`, then run this row (rows ahead of it
+    /// stay queued). Steer never interrupts: text rides into a live turn that
+    /// reads mid-turn, attachment rows send now.
+    private func deliver(queued id: String, mode: DeliveryMode) async throws -> Bool {
+        switch mode {
+        case .interrupt: return try await handle.sendQueuedNow(id: id)
+        case .steer: return try await handle.deliverQueuedNow(id: id)
+        case .queue: return false // already where it belongs
         }
     }
 
@@ -308,11 +334,11 @@ final class CoreSessionSource: SessionSource {
             let models = (try? await self.client.listModels(deviceId: self.hostDevice, harness: id)) ?? fallbackModels(harness: id)
             return models.map { ModelPickerRow(id: $0.id, label: $0.label, detail: $0.description) }
         }
-        var tabs = [ModelPickerTab(harness: harness, label: row.harnessLabel ?? HarnessNames.label(harness)) { await rows(harness) }]
-        if canSwitchProvider {
-            tabs += providers(cloud: row.isCloud).filter { $0.id != harness }.map { h in
-                ModelPickerTab(harness: h.id, label: h.label, footer: "Your next message continues this chat with \(h.label).") { await rows(h.id) }
-            }
+        let plan = pickerPlan(for: row)
+        let offered = providers(cloud: row.isCloud)
+        var tabs = plan.providers.map { id in
+            let label = id == harness ? row.harnessLabel ?? HarnessNames.label(id) : offered.first { $0.id == id }?.label ?? HarnessNames.label(id)
+            return ModelPickerTab(harness: id, label: label, footer: id == plan.ticked.harness ? nil : plan.footer(for: label)) { await rows(id) }
         }
         #if DEBUG
         // Screenshots: `-all-providers` offers every agent there is.
@@ -322,28 +348,68 @@ final class CoreSessionSource: SessionSource {
                 .map { id in ModelPickerTab(harness: id, label: HarnessNames.label(id)) { await rows(id) } }
         }
         #endif
-        let note: String? = canSwitchProvider ? nil
-            : turnRunning ? "You can switch provider when this turn ends."
-            : hostSwitchesProviders ? nil
-            : "This computer needs a newer Zeron to switch provider."
         let host = row.isCloud ? (name: "Cloud", symbol: "cloud") : (name: app?.deviceName(hostDevice) ?? "This computer", symbol: "desktopcomputer")
-        // No model of its own: it runs the default, so that's the one ticked.
-        let current = row.model ?? defaultModel(for: row)?.id
-        return ModelPickerViewController.sheet(tabs: tabs, harness: harness, model: current, host: host, note: note) { [weak self] pickedHarness, model in
-            guard let self else { return }
-            // Re-checked at the pick: a turn may have started since the
-            // sheet opened with other providers' tabs.
-            if pickedHarness != (self.app?.row(self.chatId)?.harness ?? harness), !self.canSwitchProvider { return }
-            self.setConfig {
-                if pickedHarness != $0.harness {
-                    $0.harness = pickedHarness
-                    // The old provider's effort and options don't carry over.
-                    $0.reasoning = nil
-                    $0.modelOptions = [:]
-                }
-                $0.model = model.id
+        return ModelPickerViewController.sheet(tabs: tabs, harness: plan.ticked.harness, model: plan.ticked.model, host: host, note: plan.note) { [weak self] pickedHarness, model in
+            guard let self, let row = self.app?.row(self.chatId) else { return }
+            // Worked out again at the pick: a turn may have started or ended
+            // since the sheet opened.
+            let plan = self.pickerPlan(for: row)
+            let pick = ModelPickerPlan.Pick(harness: pickedHarness, model: model.id)
+            if pickedHarness != row.harness ?? harness, plan.effect == .lockedToProvider || plan.effect == .noProviderSwitch { return }
+            switch plan.outcome(of: pick, current: self.currentPick(for: row)) {
+            case .apply:
+                self.setConfig { Self.applyPick(pick, to: &$0) }
+            case .park:
+                var config = self.client.sessionConfig(chatId: self.chatId) ?? Self.freshConfig(harness: row.harness)
+                Self.applyPick(pick, to: &config)
+                try? self.client.setSessionNextConfig(chatId: self.chatId, config: config)
+            case .withdraw:
+                try? self.client.setSessionNextConfig(chatId: self.chatId, config: nil)
             }
+            self.refresh()
         }
+    }
+
+    /// The picker's offer for `row` as things stand now.
+    private func pickerPlan(for row: SessionRow) -> ModelPickerPlan {
+        let harness = row.harness ?? "claude-code"
+        let pending = pendingConfig.map { ModelPickerPlan.Pick(harness: $0.harness, model: $0.model) }
+        let pendingLabel = pendingConfig.map { pending in
+            let provider = providers(cloud: row.isCloud).first { $0.id == pending.harness }?.label ?? HarnessNames.label(pending.harness)
+            let model = pending.model.map { modelLabel(harness: pending.harness, model: $0) } ?? "default model"
+            return ModelPickerPlan.pendingLabel(providerLabel: provider, modelLabel: model)
+        }
+        return ModelPickerPlan.make(
+            current: currentPick(for: row),
+            currentLabel: row.harnessLabel ?? HarnessNames.label(harness),
+            pending: pending,
+            pendingLabel: pendingLabel,
+            offered: providers(cloud: row.isCloud).map(\.id),
+            hostSwitchesProviders: hostSwitchesProviders,
+            hostParksPicks: hostParksPicks,
+            turnRunning: turnRunning,
+            sendPending: sendPending
+        )
+    }
+
+    /// The chat's own provider and model. No model of its own: it runs the
+    /// default, so that's the one ticked (and the one a re-pick matches).
+    private func currentPick(for row: SessionRow) -> ModelPickerPlan.Pick {
+        ModelPickerPlan.Pick(harness: row.harness ?? "claude-code", model: row.model ?? defaultModel(for: row)?.id)
+    }
+
+    private static func applyPick(_ pick: ModelPickerPlan.Pick, to config: inout ChatConfig) {
+        if pick.harness != config.harness {
+            config.harness = pick.harness
+            // The old provider's effort and options don't carry over.
+            config.reasoning = nil
+            config.modelOptions = [:]
+        }
+        config.model = pick.model
+    }
+
+    private static func freshConfig(harness: String?) -> ChatConfig {
+        ChatConfig(harness: harness ?? "claude-code", model: nil, reasoning: nil, modelOptions: [:], sandbox: .workspaceWrite)
     }
 
     /// The chat's provider, where it runs: Cloud's account for a Cloud chat,
@@ -391,7 +457,7 @@ final class CoreSessionSource: SessionSource {
     }
 
     private func setConfig(_ change: (inout ChatConfig) -> Void) {
-        var config = client.sessionConfig(chatId: chatId) ?? ChatConfig(harness: app?.row(chatId)?.harness ?? "claude-code", model: nil, reasoning: nil, modelOptions: [:], sandbox: .workspaceWrite)
+        var config = client.sessionConfig(chatId: chatId) ?? Self.freshConfig(harness: app?.row(chatId)?.harness)
         change(&config)
         try? client.setSessionConfig(chatId: chatId, config: config)
     }

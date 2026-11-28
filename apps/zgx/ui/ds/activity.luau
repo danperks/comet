@@ -29,6 +29,8 @@ local locale = require("@self/locale")
 local ReplyPicture = require("@self/reply_picture")
 local FoldButton = require("@self/fold_button")
 local Tooltip = require("@self/tooltip")
+-- Forge: the transcript's level of tool calls and thinking (transcript-density).
+local Density = require("@self/forge_density")
 
 -- (`cloud`, `git`: a Cloud machine's own setup steps, the machine and its
 -- checkout.)
@@ -105,6 +107,13 @@ export type Props = {
 	-- Where it shows (a transcript's list and its scroll): its rows built
 	-- only near the view (`Window`).
 	window: Window?,
+	-- Forge: a transcript's own group, which opens as the transcript's level
+	-- says (ds/forge_density) rather than only while it works. `latest`:
+	-- it is the group the level singles out (Full: the transcript's latest,
+	-- kept open; In progress: the one that ends it, which closed shows one
+	-- row under its line). `shown`: the call the host named for that row
+	-- (the block's `forge_shown`), else its last.
+	forge: { latest: () -> boolean, shown: (() -> string?)? }?,
 }
 
 -- A transcript's view, for a group windowed in it: `key` names the group
@@ -341,6 +350,17 @@ end
 
 local CALLS_OPEN = ui.state("activity_calls_open", {} :: { [string]: boolean })
 local GROUPS_CHOSEN = ui.state("activity_groups_chosen", {} :: { [string]: boolean })
+-- Forge: whether a call or a thought is opened: as its reader left it
+-- (opened or folded), else opened only at Expanded (ds/forge_density).
+-- (`peek`: read without following it.)
+local function call_open(id: string, peek: boolean?): boolean
+	local all = if peek then CALLS_OPEN:peek() else CALLS_OPEN:get()
+	local chosen = all[id]
+	if chosen ~= nil then
+		return chosen
+	end
+	return Density.expanded()
+end
 
 -- A thought's row: no glyph, no branch, no header, its words themselves
 -- where a tool's line sits, rendered as the reply's markdown is
@@ -438,7 +458,7 @@ local function thought_row(
 	local folded_h = THOUGHT_LINES * line
 	local body = ui.ref()
 	local function is_open(): boolean
-		return CALLS_OPEN:get()[id] == true
+		return call_open(id)
 	end
 	local function set_open(on: boolean)
 		local all = table.clone(CALLS_OPEN:peek())
@@ -674,7 +694,7 @@ local function row(
 		if not (has_call() or has_detail() or has_pictures()) then
 			return false
 		end
-		return CALLS_OPEN:get()[id] == true
+		return call_open(id)
 	end
 	-- A subagent's spawn, with somewhere to open it: the row opens its lane.
 	local function lane(): any
@@ -877,10 +897,15 @@ return ui.component(function(props: Props): Node
 			own:set(on)
 		end
 	end
+	local forge = props.forge
 	local function open(): boolean
 		local c = choice()
 		if c ~= nil then
 			return c
+		end
+		-- Forge: a transcript's group, as its level says.
+		if forge then
+			return Density.opens(Density.level(), live(), forge.latest())
 		end
 		return live()
 	end
@@ -962,7 +987,7 @@ return ui.component(function(props: Props): Node
 		local first_folded = THOUGHT_LINES * line + (ROW - line)
 		local function height_of(t: Tool): number
 			local h = MEASURED[`{own_key}:{t.id}`]
-			local open = CALLS_OPEN:peek()[t.id] == true
+			local open = call_open(t.id, true)
 			if t.kind ~= "thought" then
 				return if open and h then h else ROW
 			end
@@ -1069,6 +1094,26 @@ return ui.component(function(props: Props): Node
 		}
 	end)
 
+	-- Forge (In progress): closed, the group that ends the transcript shows
+	-- one row under its line, a row of its own tree: the call running now,
+	-- else the last one that ran (`Density.shown`). Opened, its rows show it.
+	local peek = ui.computed(function(): Tool?
+		if not forge or not Density.peeks(Density.level(), opened:get(), forge.latest()) then
+			return nil
+		end
+		return Density.shown(tools:get(), if forge.shown then forge.shown() else nil)
+	end)
+	local function never(): boolean
+		return false
+	end
+	local function peek_row(id: string): Node
+		local first = peek:peek()
+		return row(function(): Tool
+			local t = peek:get()
+			return if t and t.id == id then t else first :: Tool
+		end, never, live, props.open_subagent, props.thought, props.key, nil, false, props.pictures)
+	end
+
 	-- (Made while it works: its line rolls and its loader shows as it goes.
 	-- Made done, it stays done: a finished reply's group never works again.)
 	local working = live()
@@ -1114,6 +1159,14 @@ return ui.component(function(props: Props): Node
 				FadeText { title, roll = working, glide = false, grow = 1, text_size = "$font.size.sm" },
 			}
 		),
+		-- Forge: In progress's one row (keyed by its call: another call is
+		-- another row, as in the tree).
+		if forge
+			then ui.presence(function(): string?
+				local t = peek:get()
+				return if t then t.id else nil
+			end, peek_row, { w_full = true, enter = ENTER })
+			else nil,
 		-- The tree: its rows, each arriving under the last (made once it opens).
 		ui.show(tree_made, Tree {}),
 	}

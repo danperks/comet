@@ -87,6 +87,21 @@ impl ChatPersistence {
         chat_id: String,
         cursor: u64,
     ) -> Arc<Self> {
+        let runtime = tokio::runtime::Handle::try_current().ok();
+        Self::new_on(doc, store, chat_id, cursor, runtime.as_ref())
+    }
+
+    /// [`Self::new`] with its snapshot worker on `runtime`. An open can come
+    /// from a bare thread (the boot prewarm), where `Handle::try_current`
+    /// finds none: a persister built there saved inline from the doc's root
+    /// subscription, inside the import that fired it (2026-11-06 engine hang).
+    pub(crate) fn new_on(
+        doc: &Arc<SessionDoc>,
+        store: Arc<DocsStore>,
+        chat_id: String,
+        cursor: u64,
+        runtime: Option<&tokio::runtime::Handle>,
+    ) -> Arc<Self> {
         let verified = store.snapshot_cursor_verified(&chat_id).unwrap_or(false);
         // The state a load just found on disk, when it still is the doc's
         // base: deltas continue from it, so reopening a chat costs no whole
@@ -103,7 +118,6 @@ impl ChatPersistence {
             && store
                 .snapshot_delta_stats(&chat_id)
                 .is_ok_and(|(rows, _)| rows > 0);
-        let runtime = tokio::runtime::Handle::try_current().ok();
         let (tx, rx) = mpsc::channel(1);
         let this = Arc::new(Self {
             doc: Arc::downgrade(doc),
@@ -125,7 +139,7 @@ impl ChatPersistence {
             inherited_deltas: AtomicBool::new(inherited),
             compaction_due: AtomicBool::new(false),
             write: Mutex::new(()),
-            wake: runtime.as_ref().map(|_| tx),
+            wake: runtime.map(|_| tx),
             cursor_verified: AtomicBool::new(verified),
             #[cfg(test)]
             writes: std::sync::atomic::AtomicUsize::new(0),
@@ -975,9 +989,11 @@ mod tests {
         }
         {
             let db = rusqlite::Connection::open(dir.path().join("docs.sqlite3")).unwrap();
+            // (Its migration and the four after it: upstream's three, then
+            // Forge's tables again, crates/sync/src/store.rs.)
             db.execute_batch(
                 "DROP TABLE snapshot_deltas;
-                 DELETE FROM schema_migrations WHERE version > (SELECT MAX(version) - 4 FROM schema_migrations);",
+                 DELETE FROM schema_migrations WHERE version > (SELECT MAX(version) - 5 FROM schema_migrations);",
             )
             .unwrap();
         }

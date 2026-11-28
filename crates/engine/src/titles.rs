@@ -1,11 +1,15 @@
-//! Automatic session titles from the first user prompt. Device preferences select
-//! the harness and model; restricted title drivers run outside the repository.
-//! Failures fall back to the prompt's first words. A user rename always wins.
+//! Automatic session titles from the first user prompt. Agents that name their
+//! own sessions (ACP `session_info_update`) are given a short grace to do so;
+//! otherwise device preferences select the harness and model, and restricted
+//! title drivers run outside the repository. Failures fall back to the
+//! prompt's first words. A user rename always wins.
 
-use std::collections::HashSet;
-use std::sync::{Arc, Mutex};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::Duration;
 
 use futures::StreamExt;
+use tokio::sync::Notify;
 
 use zeron_harness::{CancellationToken, RunControls, SteerMessage};
 use zeron_proto::{
@@ -15,6 +19,7 @@ use zeron_proto::{
 
 use crate::EngineError;
 use crate::registry::HarnessRegistry;
+use crate::registry::title_frequency::retitle_request;
 use crate::repos::Repos;
 use crate::workspace_host::WorkspaceHost;
 
@@ -22,11 +27,25 @@ use crate::workspace_host::WorkspaceHost;
 /// couple of times with a short backoff before falling back (zeron's ladder).
 const RETRY_DELAYS_MS: &[u64] = &[250, 1_000];
 
+/// How long a new chat waits for its agent's own title before generating one.
+/// Cursor names a session within a second and Grok within a few; the turn
+/// ending without a title also ends the wait.
+const NATIVE_TITLE_GRACE: Duration = Duration::from_secs(20);
+
 struct Inner {
     workspace: WorkspaceHost,
     registry: Arc<HarnessRegistry>,
     repos: Repos,
-    in_flight: Mutex<HashSet<String>>,
+    /// Chats with a titling task, each with the wake-up that ends a wait for
+    /// the agent's own title.
+    in_flight: Mutex<HashMap<String, Arc<Notify>>>,
+    /// Titles generated when the wait for the agent's own title ran out
+    /// mid-turn. A late agent title still replaces them while they stand.
+    provisional: Mutex<HashMap<String, String>>,
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 #[derive(Clone)]
@@ -41,37 +60,146 @@ impl TitleGenerator {
                 workspace,
                 registry,
                 repos,
-                in_flight: Mutex::new(HashSet::new()),
+                in_flight: Mutex::new(HashMap::new()),
+                provisional: Mutex::new(HashMap::new()),
             }),
         }
     }
 
-    /// Fire-and-forget: title `chat_id` if it's still untitled. Called by the run
-    /// task after a completed exchange; runs detached so it never delays anything.
+    /// Fire-and-forget: title `chat_id` if it's still untitled (or due a
+    /// re-title). Runs detached so it never delays anything. While a task for
+    /// the chat is already waiting on the agent's own title, this ends that
+    /// wait instead: the turn is over, so generate now.
     pub fn maybe_generate(&self, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) {
-        if !self
+        self.spawn(chat_id, harness, prompt, cwd, None);
+    }
+
+    /// [`Self::maybe_generate`] for a run whose agent names its own session:
+    /// an untitled chat first waits up to [`NATIVE_TITLE_GRACE`] for that
+    /// title ([`Self::apply_native`]) and generates one only if none arrives.
+    pub fn await_native(&self, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) {
+        let untitled = self
             .inner
-            .in_flight
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .insert(chat_id.to_string())
-        {
-            return;
-        }
+            .workspace
+            .chat(chat_id)
+            .ok()
+            .flatten()
+            .is_some_and(|chat| !has_title(&chat));
+        let grace = untitled.then_some(NATIVE_TITLE_GRACE);
+        self.spawn(chat_id, harness, prompt, cwd, grace);
+    }
+
+    fn spawn(
+        &self,
+        chat_id: &str,
+        harness: HarnessId,
+        prompt: &str,
+        cwd: &str,
+        grace: Option<Duration>,
+    ) {
+        let wake = {
+            let mut in_flight = lock(&self.inner.in_flight);
+            if let Some(waiting) = in_flight.get(chat_id) {
+                waiting.notify_one();
+                return;
+            }
+            let wake = Arc::new(Notify::new());
+            in_flight.insert(chat_id.to_string(), wake.clone());
+            wake
+        };
         let this = self.clone();
         let chat_id = chat_id.to_string();
         let prompt = prompt.to_string();
         let cwd = cwd.to_string();
         tokio::spawn(async move {
-            if let Err(err) = this.generate(&chat_id, harness, &prompt, &cwd).await {
+            // Out of patience mid-turn: the agent may still name the chat, so
+            // a generated title stands in until it does.
+            let provisional = match grace {
+                Some(grace) => tokio::time::timeout(grace, wake.notified()).await.is_err(),
+                None => false,
+            };
+            if let Err(err) = this
+                .generate(&chat_id, harness, &prompt, &cwd, provisional)
+                .await
+            {
                 tracing::debug!(chat = %chat_id, error = %err, "chat auto-titling skipped");
             }
-            this.inner
-                .in_flight
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .remove(&chat_id);
+            lock(&this.inner.in_flight).remove(&chat_id);
         });
+    }
+
+    /// The agent named its session. It becomes the chat's title when the chat
+    /// is untitled or still carries a title generated while waiting for this
+    /// one; a person's rename, or any other title, stands. Returns whether
+    /// the title was applied.
+    pub fn apply_native(&self, chat_id: &str, title: &str) -> bool {
+        let title = clean_title(title);
+        if title.is_empty() {
+            return false;
+        }
+        let chat = match self.inner.workspace.chat(chat_id) {
+            Ok(Some(chat)) => chat,
+            Ok(None) => return false,
+            Err(err) => {
+                tracing::warn!(chat = %chat_id, error = %err, "agent title not applied");
+                return false;
+            }
+        };
+        let current = chat.title.as_deref().map(str::trim).unwrap_or_default();
+        let first = current.is_empty();
+        {
+            let mut provisional = lock(&self.inner.provisional);
+            let replaceable = provisional.get(chat_id).is_some_and(|t| t == current);
+            if !first && !replaceable {
+                return false;
+            }
+            provisional.remove(chat_id);
+        }
+        if current != title {
+            if let Err(err) = self.inner.workspace.rename_chat(chat_id, &title) {
+                tracing::warn!(chat = %chat_id, error = %err, "agent title not applied");
+                return false;
+            }
+            self.inner.registry.note_auto_title(chat_id, &title);
+            tracing::info!(chat = %chat_id, title = %title, "chat titled by its agent");
+        }
+        // A wait for this title is over; the task re-reads the chat and stops.
+        if let Some(waiting) = lock(&self.inner.in_flight).get(chat_id) {
+            waiting.notify_one();
+        }
+        if first {
+            let this = self.clone();
+            let chat_id = chat_id.to_string();
+            tokio::spawn(async move { this.rename_branch(&chat_id, &chat, &title).await });
+        }
+        true
+    }
+
+    /// Rename the worktree branch when the chat still sits on its original
+    /// zeron/<name> branch (guards live inside rename_worktree_branch).
+    async fn rename_branch(&self, chat_id: &str, chat: &zeron_proto::Chat, title: &str) {
+        let (Some(chat_cwd), Some(branch)) = (&chat.cwd, &chat.branch) else {
+            return;
+        };
+        if !branch.starts_with("zeron/") {
+            return;
+        }
+        match self
+            .inner
+            .repos
+            .rename_worktree_branch(std::path::Path::new(chat_cwd), branch, title)
+            .await
+        {
+            Ok(renamed) if &renamed != branch => {
+                if let Err(err) = self.inner.workspace.set_chat_branch(chat_id, &renamed) {
+                    tracing::warn!(chat = %chat_id, error = %err, "chat branch update failed");
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(chat = %chat_id, error = %err, "automatic worktree branch rename failed");
+            }
+        }
     }
 
     async fn generate(
@@ -80,18 +208,28 @@ impl TitleGenerator {
         harness_id: HarnessId,
         prompt: &str,
         cwd: &str,
+        provisional: bool,
     ) -> Result<(), EngineError> {
         let chat = self
             .inner
             .workspace
             .chat(chat_id)?
             .ok_or_else(|| EngineError::Other("chat has no workspace row".into()))?;
-        if chat.title.as_deref().is_some_and(|t| !t.trim().is_empty()) {
+        let retitle = self.inner.registry.retitle_due(&chat);
+        if retitle.is_none() && has_title(&chat) {
             return Ok(()); // already named
         }
+        let request = retitle
+            .as_deref()
+            .map(|title| retitle_request(title, prompt));
 
         tracing::debug!(target: "first_word", chat = %chat_id, "title: start");
-        let generated = self.run_title_model(harness_id, prompt, cwd).await;
+        let generated = self
+            .run_title_model(harness_id, request.as_deref().unwrap_or(prompt), cwd)
+            .await;
+        if generated.is_none() && retitle.is_some() {
+            return Ok(()); // a failed re-title keeps the current title
+        }
         // Fallback so a chat is always named even if the model run produced nothing.
         let fallback: String = prompt
             .split_whitespace()
@@ -106,41 +244,30 @@ impl TitleGenerator {
             return Ok(());
         }
 
-        // Re-read after the model call: a user may have named the chat or checked
-        // out another branch while the throwaway generation was live.
+        // Re-read after the model call: a user (or the agent) may have named the
+        // chat or checked out another branch while the throwaway generation was live.
+        let unchanged = |chat: &zeron_proto::Chat| !has_title(chat) || chat.title == retitle;
         let latest = self.inner.workspace.chat(chat_id)?.unwrap_or(chat);
-        if latest
-            .title
-            .as_deref()
-            .is_some_and(|t| !t.trim().is_empty())
-        {
+        if !unchanged(&latest) {
             return Ok(());
         }
-
-        // Rename the worktree branch when the chat still sits on its original
-        // zeron/<name> branch (guards live inside rename_worktree_branch).
-        if let (Some(chat_cwd), Some(branch)) = (&latest.cwd, &latest.branch)
-            && branch.starts_with("zeron/")
-        {
-            match self
+        if retitle.is_none() {
+            self.rename_branch(chat_id, &latest, &title).await;
+            if !self
                 .inner
-                .repos
-                .rename_worktree_branch(std::path::Path::new(chat_cwd), branch, &title)
-                .await
+                .workspace
+                .chat(chat_id)?
+                .is_none_or(|c| unchanged(&c))
             {
-                Ok(renamed) if &renamed != branch => {
-                    if let Err(err) = self.inner.workspace.set_chat_branch(chat_id, &renamed) {
-                        tracing::warn!(chat = %chat_id, error = %err, "chat branch update failed");
-                    }
-                }
-                Ok(_) => {}
-                Err(err) => {
-                    tracing::warn!(chat = %chat_id, error = %err, "automatic worktree branch rename failed");
-                }
+                return Ok(());
             }
         }
 
         self.inner.workspace.rename_chat(chat_id, &title)?;
+        self.inner.registry.note_auto_title(chat_id, &title);
+        if provisional && retitle.is_none() {
+            lock(&self.inner.provisional).insert(chat_id.to_string(), title.clone());
+        }
         tracing::info!(chat = %chat_id, title = %title, "chat auto-titled");
         Ok(())
     }
@@ -154,7 +281,7 @@ impl TitleGenerator {
     ) -> Option<String> {
         let settings = self.inner.registry.title_settings();
         let enabled = self.inner.registry.enabled_set();
-        let harness_id = settings.harness.or_else(|| {
+        let Some(harness_id) = settings.harness.or_else(|| {
             if zeron_harness::supports_titles(harness_id) {
                 Some(harness_id)
             } else {
@@ -163,8 +290,12 @@ impl TitleGenerator {
                     .copied()
                     .find(|id| zeron_harness::supports_titles(*id))
             }
-        })?;
+        }) else {
+            tracing::warn!(harness = ?harness_id, "no enabled harness can generate titles");
+            return None;
+        };
         if !zeron_harness::supports_titles(harness_id) {
+            tracing::warn!(harness = ?harness_id, "configured title harness cannot generate titles");
             return None;
         }
         // Order this entire isolated subprocess against a queued update for
@@ -172,27 +303,47 @@ impl TitleGenerator {
         // jumping ahead of an accepted writer.
         let execution_lease = Arc::new(self.inner.registry.execution_lease(harness_id).await);
         // No repository instructions, files, or active coding-session context.
-        let scratch = tempfile::tempdir().ok()?;
+        let scratch = match tempfile::tempdir() {
+            Ok(scratch) => scratch,
+            Err(err) => {
+                tracing::warn!(error = %err, "title scratch directory unavailable");
+                return None;
+            }
+        };
         let harness = match self.inner.registry.resolve(harness_id) {
             Ok(harness) => harness,
             Err(err) => {
-                tracing::debug!(error = %err, "titling harness unavailable");
+                tracing::warn!(harness = ?harness_id, error = %err, "titling harness unavailable");
                 return None;
             }
         };
         let model = match settings.model {
             Some(model) => Some(model),
-            None => cheapest_model(
-                &tokio::time::timeout(
-                    std::time::Duration::from_secs(10),
-                    self.inner
-                        .registry
-                        .discover_models_with_lease(harness_id, execution_lease.clone()),
-                )
-                .await
-                .ok()?
-                .unwrap_or_default(),
-            ),
+            // The saved catalog answers at once; a live probe of a slow CLI
+            // can outlast the timeout, and the harness default is fine then.
+            None => match tokio::time::timeout(
+                Duration::from_secs(10),
+                crate::model_catalogs::list_with_lease(
+                    self.inner.repos.data_dir(),
+                    harness.clone(),
+                    false,
+                    Some(execution_lease.clone()),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(models)) => cheapest_model(&models),
+                Ok(Err(err)) => {
+                    tracing::warn!(harness = ?harness_id, error = %err,
+                        "title model discovery failed; using the harness default");
+                    None
+                }
+                Err(_) => {
+                    tracing::warn!(harness = ?harness_id,
+                        "title model discovery timed out; using the harness default");
+                    None
+                }
+            },
         };
         let title_prompt = format!(
             "{}\n\nSession request (JSON string):\n{}",
@@ -222,13 +373,17 @@ impl TitleGenerator {
             };
             // A Cloud device's credential broker supplies the CLI's login;
             // without one there is no title to generate.
-            self.inner
+            if let Err(err) = self
+                .inner
                 .registry
                 .prepare_run(harness_id, None, &mut request)
                 .await
-                .ok()?;
+            {
+                tracing::warn!(harness = ?harness_id, error = %err, "title run could not be prepared");
+                return None;
+            }
             match tokio::time::timeout(
-                std::time::Duration::from_secs(30),
+                Duration::from_secs(30),
                 collect_text(harness.as_ref(), request, Some(execution_lease.clone())),
             )
             .await
@@ -246,7 +401,7 @@ impl TitleGenerator {
                 }
             }
             if let Some(delay) = RETRY_DELAYS_MS.get(attempt) {
-                tokio::time::sleep(std::time::Duration::from_millis(*delay)).await;
+                tokio::time::sleep(Duration::from_millis(*delay)).await;
             }
         }
         None
@@ -265,17 +420,27 @@ pub(crate) struct TitleAfterFirstOutput {
     harness: HarnessId,
     prompt: String,
     cwd: String,
+    /// The agent names its own session ([`TitleGenerator::await_native`]).
+    native: bool,
     fired: bool,
 }
 
 impl TitleAfterFirstOutput {
-    pub(crate) fn new(titles: TitleGenerator, chat_id: &str, harness: HarnessId, prompt: &str, cwd: &str) -> Self {
+    pub(crate) fn new(
+        titles: TitleGenerator,
+        chat_id: &str,
+        harness: HarnessId,
+        prompt: &str,
+        cwd: &str,
+        native: bool,
+    ) -> Self {
         Self {
             titles,
             chat_id: chat_id.to_owned(),
             harness,
             prompt: prompt.to_owned(),
             cwd: cwd.to_owned(),
+            native,
             fired: false,
         }
     }
@@ -290,8 +455,13 @@ impl TitleAfterFirstOutput {
             return;
         }
         tracing::debug!(target: "first_word", chat = %self.chat_id, "title: released");
-        self.titles
-            .maybe_generate(&self.chat_id, self.harness, &self.prompt, &self.cwd);
+        if self.native {
+            self.titles
+                .await_native(&self.chat_id, self.harness, &self.prompt, &self.cwd);
+        } else {
+            self.titles
+                .maybe_generate(&self.chat_id, self.harness, &self.prompt, &self.cwd);
+        }
     }
 }
 
@@ -317,6 +487,10 @@ fn cheapest_model(models: &[Model]) -> Option<String> {
             .any(|tier| haystack.contains(tier))
     });
     small.or(models.last()).map(|m| m.id.clone())
+}
+
+fn has_title(chat: &zeron_proto::Chat) -> bool {
+    chat.title.as_deref().is_some_and(|t| !t.trim().is_empty())
 }
 
 /// First line, stripped of quote/heading dressing, capped at 60 chars.
@@ -564,6 +738,40 @@ mod tests {
                     .contains(&serde_json::to_string(prompt).unwrap())
             );
         }
+        core.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn a_late_agent_title_replaces_only_a_provisional_title() {
+        let dir = tempfile::tempdir().unwrap();
+        let registry = Arc::new(HarnessRegistry::new());
+        let core = crate::EngineCore::assemble(dir.path(), registry.clone(), HarnessId::Mock, None)
+            .unwrap();
+        let cwd = dir.path().to_string_lossy().into_owned();
+        core.workspace
+            .create_space("space", &core.device_id, &cwd, None, true)
+            .unwrap();
+        for chat in ["late", "renamed"] {
+            core.workspace
+                .create_chat(chat, Some("space"), None, None, Some(cwd.clone()))
+                .unwrap();
+        }
+        let generator = TitleGenerator::new(core.workspace.clone(), registry, core.repos.clone());
+        let title = |chat: &str| core.workspace.chat(chat).unwrap().unwrap().title;
+        // What a generated title records after the wait for the agent's ran out.
+        for chat in ["late", "renamed"] {
+            core.workspace.rename_chat(chat, "Prompt Words").unwrap();
+            lock(&generator.inner.provisional).insert(chat.into(), "Prompt Words".into());
+        }
+
+        assert!(generator.apply_native("late", "\"Agent Title\""));
+        assert_eq!(title("late").as_deref(), Some("Agent Title"));
+        assert!(!generator.apply_native("late", "Another Agent Title"));
+        assert_eq!(title("late").as_deref(), Some("Agent Title"));
+
+        core.workspace.rename_chat("renamed", "Mine").unwrap();
+        assert!(!generator.apply_native("renamed", "Agent Title"));
+        assert_eq!(title("renamed").as_deref(), Some("Mine"));
         core.shutdown().await;
     }
 

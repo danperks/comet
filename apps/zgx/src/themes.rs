@@ -480,6 +480,38 @@ mod tests {
         assert_eq!(seen[0], seen[2], "back in dark, dark's again");
     }
 
+    /// A merged pull request is violet in every theme, Zeron's own and each
+    /// palette's, whatever its accent: with the accent's ink there, an
+    /// orange accent made every merged one orange. The same palette with
+    /// another accent gives the same violet.
+    #[test]
+    fn merged_stays_violet_whatever_the_accent() {
+        let rig = Rig::new();
+        let violet = |what: &str, value: &Json| {
+            let c = color(value);
+            assert!(c.b > c.r && c.r > c.g, "{what}: a merged pull request is violet, not {c}");
+        };
+        for kind in ["dark", "light"] {
+            violet(&format!("Zeron ({kind})"), &rig.wear(&json!({}), kind)["asked"]["zeron.pr.merged"]);
+        }
+        for theme in builtin().into_iter().filter(|b| b.id != "zeron") {
+            for v in &theme.variants {
+                let kind = if v.appearance.is_dark() { "dark" } else { "light" };
+                let what = format!("{} ({kind})", v.name);
+                let mut own = palette(v, &theme.id);
+                let before = rig.wear(&json!({ kind: own.clone() }), kind);
+                let merged = before["asked"]["zeron.pr.merged"].clone();
+                violet(&what, &merged);
+                for accent in ["#ff7a00", "#2ea043"] {
+                    own["accent"] = json!(accent);
+                    let report = rig.wear(&json!({ kind: own.clone() }), kind);
+                    assert_ne!(report["asked"]["accent"], before["asked"]["accent"], "{what}: the accent did change");
+                    assert_eq!(report["asked"]["zeron.pr.merged"], merged, "{what}: merged doesn't follow the accent ({accent})");
+                }
+            }
+        }
+    }
+
     #[test]
     fn wearing_a_theme_and_going_back_restores_zeron_s_colours() {
         let rig = Rig::new();

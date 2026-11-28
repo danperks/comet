@@ -76,6 +76,7 @@ fn main() {
         payload: SessionCommandPayload::Steer {
             prompt: "also run clippy".into(),
             message_id: None,
+            interrupt: false,
         },
         issued_by: "device-rust".into(),
         issued_at: 1_700_000_002_000,

@@ -17,6 +17,9 @@ use zeron_sync::DocsStore;
 
 pub mod acp_registry;
 pub mod agent_accounts;
+pub mod agent_mcp;
+pub mod agent_rpc;
+pub mod agents;
 
 /// Which build this engine is: its git commit and when its executable was
 /// built (the file's modification time, in seconds), as
@@ -41,6 +44,7 @@ pub mod change_requests;
 mod chat2_checkpoint;
 pub mod chat2_host;
 mod chat_persistence;
+mod clone_tree;
 mod cloud_accounts;
 pub mod cloud_client;
 pub mod cloud_disk;
@@ -51,13 +55,19 @@ pub mod orchestration;
 pub mod credentials;
 pub mod deferred;
 pub mod desktop_notify;
+pub mod computer_use;
+pub mod cursor_cli_login;
+mod cursor_sessions;
 pub mod device_stats;
 pub mod diff_sync;
 pub mod doc_host;
 mod fs_watch;
+mod forge_compat;
+pub mod forge_import;
 mod git_tree;
 pub mod harness_updates;
 pub(crate) mod home_index;
+pub mod host_metrics;
 mod http_error;
 pub mod instance_lock;
 pub mod local_import;
@@ -78,24 +88,30 @@ pub mod repos;
 pub mod rpc;
 pub mod run_journal;
 pub mod runner;
+pub mod screen;
 pub mod wake_trace;
 pub mod wake_update;
 pub mod self_schedule;
 pub mod sign_in_catalog;
 pub mod sessions;
 pub mod source_control;
+pub mod space_icons;
 pub mod spaces;
 pub mod terminals;
 pub mod titles;
 pub mod tool_output;
 mod transcript_history;
+pub mod transcript_import;
 mod update_trial;
 pub mod uploads;
 pub mod voice;
 pub mod workspace_files;
 pub mod workspace_host;
 pub mod workspace_search;
+pub mod worker_build;
+mod worktree_include;
 mod worktree_settings;
+mod worktree_target;
 
 pub use agent_accounts::{AgentAccounts, AgentAccountsConfig};
 pub use auth::{
@@ -128,7 +144,8 @@ pub use titles::TitleGenerator;
 pub use uploads::{AttachmentChunk, Uploads};
 pub use workspace_files::WorkspaceFiles;
 pub use workspace_host::{
-    DEFAULT_ORG_ID, DEFAULT_USER_ID, WORKSPACE_DOC_ID, WorkspaceHost, WorkspaceHostConfig,
+    DEFAULT_ORG_ID, DEFAULT_USER_ID, SpaceKeptReason, SpaceRetirement, WORKSPACE_DOC_ID,
+    WorkspaceHost, WorkspaceHostConfig,
 };
 pub use workspace_search::WorkspaceSearch;
 pub use zeron_preview::Scope as PreviewScope;
@@ -204,6 +221,8 @@ pub struct EngineCore {
     pub uploads: Uploads,
     pub agent_accounts: AgentAccounts,
     pub harness_updates: harness_updates::HarnessUpdateCoordinator,
+    pub agent_hubs: agent_rpc::AgentHubs,
+    pub screen: Arc<screen::ScreenService>,
     pub device_id: String,
     /// Which app windows are focused (desktop banners hold back while one is).
     pub viewport_focus: desktop_notify::ViewportFocus,
@@ -302,7 +321,18 @@ impl EngineCore {
         registry.load_prefs(data_dir);
         // (Before the store: a first run has none.)
         let async_delegation = Arc::new(orchestration::AsyncDelegation::open(data_dir));
+        // Project icon verdicts are about folders on this device, so they
+        // live beside the other device-scoped state.
+        space_icons::persist_under(data_dir.join("space-icons"));
         let store = Arc::new(DocsStore::open(profile.store_root())?);
+        // Rows an older build minted by opening the registry's rollback copy
+        // as a chat (`registry1.pre-chat2`, one more level per boot). The
+        // open path refuses such ids now; this retires what is already there.
+        match store.purge_registry_rollback_chain() {
+            Ok(0) => {}
+            Ok(removed) => tracing::info!(removed, "purged registry1.pre-chat2 snapshot chain"),
+            Err(err) => tracing::warn!(error = %err, "registry1.pre-chat2 chain purge failed"),
+        }
         if store.recovery().is_some() {
             runner::note_store_recovered(chrono::Utc::now().timestamp_millis());
         }
@@ -404,6 +434,7 @@ impl EngineCore {
             doc_host.boot_recovery_finished();
         }
         doc_host.spawn_transcript_salvage(profile.store_root().join("journals"));
+        doc_host.spawn_open_prewarm();
         let repos = Repos::new(data_dir, &device_id);
         sessions.set_scratch_root(repos.scratch_root());
         doc_host.set_repos(repos.clone());
@@ -529,6 +560,14 @@ impl EngineCore {
         }));
         let spaces_sync = SpacesSync::start(repos.clone(), workspace.clone(), &device_id);
         plugins.start();
+        host_metrics::start();
+        workspace_host::forge_prs::start(&workspace);
+        let agent_hubs = agent_rpc::AgentHubs::load(data_dir, &device_id)
+            .with_workspace(&workspace)
+            .with_docs(&doc_host)
+            .with_runs(&sessions)
+            .with_sleeps(profile.store_root(), &doc_host)?
+            .with_agents(profile.store_root());
         Ok(Self {
             sessions,
             doc_host,
@@ -547,6 +586,8 @@ impl EngineCore {
             uploads,
             agent_accounts,
             harness_updates,
+            agent_hubs,
+            screen: screen::ScreenService::load(data_dir),
             device_id,
             local_import,
             plugins,
@@ -691,7 +732,7 @@ impl EngineCore {
                 }
             }
         });
-        let mut service: Arc<dyn RpcService> = self.rpc_service();
+        let mut service: Arc<dyn RpcService> = screen::guard_relay(self.rpc_service());
         // Cloud runner: requests served to remote devices are the heartbeat's
         // `clients` activity (idle sleep), counted at the relay boundary.
         if let Some(activity) = self.relay_activity() {
@@ -717,6 +758,8 @@ impl EngineCore {
             self.workspace_scope,
         )
         .with_auth(self.auth())
+        .with_agent_hubs(self.agent_hubs.clone())
+        .with_screen(self.screen.clone())
         .with_previews(self.previews.clone())
         .with_remote_terminals(self.remote_terminals.clone())
         .with_commands(self.commands.clone())
@@ -791,6 +834,7 @@ impl EngineCore {
         self.mcp_servers.shutdown();
         self.previews.shutdown().await;
         self.harness_updates.shutdown().await;
+        self.screen.shutdown().await;
         // A run interruption transitions its chat to Idle, and Idle normally
         // releases the next queued row. Freeze first so quitting never starts
         // recovered work while the engine is being torn down.
@@ -974,6 +1018,19 @@ impl Engine {
     /// Resolve the shared dev/WorkOS auth configuration for headed and headless
     /// modes. A clean WorkOS boot deliberately avoids probing Edge: signed-out
     /// installations must be able to start locally without network access.
+    ///
+    /// A dev-mode boot (no WorkOS client id) that was pointed at an edge
+    /// explicitly (`ZERON_EDGE_URL` set) does probe: that is the self-host path
+    /// (`ZERON_EDGE_URL=… ZERON_WORKOS_CLIENT_ID=`), and an edge answering
+    /// `auth: "none"` dictates the identity every device must use — its
+    /// `userId`/`orgId` override any `ZERON_EDGE_TOKEN`, because the edge will
+    /// only ever authorize rooms under its own fixed org. A dev boot with no
+    /// edge named stays offline and makes no requests at all.
+    ///
+    /// That identity is remembered per data dir, so a boot that cannot reach
+    /// the edge (login before the network is up, the edge restarting) still
+    /// opens the same workspace and syncs once the edge answers. Only a data
+    /// dir that has never reached its edge waits for it, for a bounded time.
     pub async fn build_auth(config: &EngineConfig) -> Auth {
         // A Cloud runner authenticates with its enrolled key; runner.json
         // wins over every other mode (and never touches session.json).
@@ -1000,6 +1057,16 @@ impl Engine {
         );
         if let Some(token) = &config.edge_token {
             auth_config.dev_user_id = token.clone();
+        }
+        let edge_named = std::env::var("ZERON_EDGE_URL").is_ok_and(|url| !url.trim().is_empty());
+        if auth_config.workos_client_id.is_none() && edge_named {
+            // With no bearer configured only the edge can say who this device
+            // is, so wait out an edge or a network that is still coming up.
+            let backoff: &[std::time::Duration] = match config.edge_token {
+                Some(_) => &[],
+                None => &auth::OPEN_EDGE_PROBE_BACKOFF,
+            };
+            return Auth::detect_with_retries(auth_config, backoff).await;
         }
         Auth::new(auth_config)
     }
@@ -1037,7 +1104,11 @@ impl Engine {
                     .and_then(|token| token.split_once('@'))
                     .map(|(_, org)| org.to_string())
                     .filter(|org| !org.is_empty());
-                let org_id = dev_token_org
+                // The auth service's org wins: a self-hosted `AUTH_MODE=none` edge
+                // advertises the org it serves and `build_auth` adopted it there.
+                let org_id = auth
+                    .dev_org_id()
+                    .or(dev_token_org)
                     .or(config.org_id.clone())
                     .unwrap_or_else(|| env_or("ZERON_ORG_ID", DEFAULT_ORG_ID));
                 let user_id = auth
@@ -1137,11 +1208,15 @@ impl Engine {
             // Dev Auth always exposes `dev_user_id` as its synthetic access
             // token, including when WorkOS was merely disabled with
             // ZERON_WORKOS_CLIENT_ID="". Only an explicitly configured,
-            // non-empty bearer opts this runtime into Edge rooms and relays.
-            WorkspaceScope::Development => config
-                .edge_token
-                .as_deref()
-                .is_some_and(|token| !token.trim().is_empty()),
+            // non-empty bearer — or a self-hosted edge that announced itself
+            // as open on `/health` — opts this runtime into Edge rooms and relays.
+            WorkspaceScope::Development => {
+                auth.open_edge()
+                    || config
+                        .edge_token
+                        .as_deref()
+                        .is_some_and(|token| !token.trim().is_empty())
+            }
         };
         if edge_enabled {
             // OS network-path events (macOS NWPathMonitor): the instant the
@@ -1425,6 +1500,7 @@ impl Engine {
 
         let notifier = desktop_notify::enabled()
             .then(|| desktop_notify::spawn(&core, config.data_dir.clone()));
+        cursor_sessions::start();
         Ok(EngineRuntime {
             core,
             host_relay: std::sync::Mutex::new(host_relay),
@@ -1650,9 +1726,20 @@ pub async fn serve_ipc(
     let tokens = zeron_rpc::ipc_auth::issue_tokens(data_dir)?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     tracing::info!(port, "IPC server listening");
-    Ok(tokio::spawn(zeron_rpc::serve_ws_listener_scoped(
-        listener, service, tokens,
-    )))
+    Ok(serve_ipc_on(listener, tokens, service))
+}
+
+/// Serve [`serve_ipc`]'s routes on an already bound listener behind `tokens`.
+pub fn serve_ipc_on(
+    listener: tokio::net::TcpListener,
+    tokens: zeron_rpc::ipc_auth::IpcTokens,
+    service: std::sync::Arc<dyn zeron_rpc::RpcService>,
+) -> tokio::task::JoinHandle<()> {
+    tokio::spawn(zeron_rpc::serve_ws_listener_scoped(
+        listener,
+        service,
+        tokens,
+    ))
 }
 
 /// Block until the WorkOS session is signed in AND org-scoped. On a TTY, print the

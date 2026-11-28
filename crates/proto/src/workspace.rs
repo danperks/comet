@@ -45,6 +45,11 @@ pub mod capabilities {
     /// device can update it (`install`, `canApplyRemotely`, and why not).
     /// Older hosts don't say: a client can't tell without trying.
     pub const UPDATE_ABILITY_V1: &str = "update-ability-v1";
+    /// The host applies a chat's `nextConfig` (a provider or model picked
+    /// while a turn ran) as its next user turn starts, leaving the live turn
+    /// on its provider. Older hosts never read the field, so a pick parked
+    /// there would wait forever.
+    pub const NEXT_TURN_CONFIG_V1: &str = "next-turn-config-v1";
     /// The host looks in the edge's attachment store for bytes a message names
     /// (`/blob/{chatId}/attachments/{uploadId}`). A sender holds a message for
     /// such a host until its bytes are stored; older hosts get them over the
@@ -70,6 +75,7 @@ pub mod capabilities {
         BACKGROUND_TASKS_V1,
         ZGX_INTERFACE_V1,
         UPDATE_ABILITY_V1,
+        NEXT_TURN_CONFIG_V1,
         ATTACHMENT_STORE_V1,
         crate::voice::remote::CAPABILITY,
     ];
@@ -191,6 +197,7 @@ mod tests {
                     "background-tasks-v1",
                     "zgx-interface-v1",
                     "update-ability-v1",
+                    "next-turn-config-v1",
                     "attachment-store-v1",
                     "voice-client-media-v1"
                 ],

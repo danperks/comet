@@ -530,6 +530,47 @@ impl RunJournal {
         Ok(stale)
     }
 
+    /// Journals whose last event is an interrupted `Done` with no error: the
+    /// harness stream closing after a turn was already closed. `at` is the
+    /// file mtime, in unix milliseconds.
+    pub fn blank_interrupts(&self) -> Result<Vec<(String, i64)>, JournalError> {
+        let mut blank = Vec::new();
+        for entry in std::fs::read_dir(&self.dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.extension().and_then(|e| e.to_str()) != Some("jsonl") {
+                continue;
+            }
+            let Some(chat_id) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            let blank_tail = matches!(
+                last_valid_line(&path)?,
+                Some((
+                    _,
+                    AgentEvent::Done {
+                        status: zeron_proto::DoneStatus::Interrupted,
+                        error: None,
+                        ..
+                    }
+                ))
+            );
+            if !blank_tail {
+                continue;
+            }
+            let at = path
+                .metadata()
+                .and_then(|meta| meta.modified())
+                .ok()
+                .and_then(|modified| modified.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|age| age.as_millis() as i64)
+                .unwrap_or(0);
+            blank.push((chat_id.to_string(), at));
+        }
+        blank.sort();
+        Ok(blank)
+    }
+
     /// Remove a chat's journal file entirely (tests / future compaction).
     pub fn discard(&self, chat_id: &str) -> Result<(), JournalError> {
         self.lock().remove(chat_id);

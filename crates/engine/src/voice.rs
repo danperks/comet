@@ -1,12 +1,17 @@
-//! Exclusive, local, ephemeral voice ownership. Native media remains in Codex's helper.
+//! Exclusive, local, ephemeral voice ownership.
+//!
+//! A call holds a [`driver::VoiceDriver`] from one of [`providers`]; the
+//! lease, transcript and stage never name the provider.
+mod driver;
+pub(crate) mod providers;
 pub(crate) mod remote;
+pub(crate) use driver::SharedDriver;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::mpsc;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
-use zeron_harness::codex::realtime::{RealtimeHandle, VoiceCommand};
 use zeron_proto::{SessionStatus, voice::*};
 
 #[derive(Clone, Default)]
@@ -32,7 +37,7 @@ struct Slot {
     events: Option<mpsc::Receiver<VoiceEvent>>,
     sender: mpsc::Sender<VoiceEvent>,
     cancel: CancellationToken,
-    provider: Option<RealtimeHandle>,
+    driver: Option<SharedDriver>,
     remote: Option<remote::RemoteSlot>,
 }
 pub struct VoiceOwner {
@@ -105,7 +110,7 @@ impl VoiceManager {
             events: Some(events),
             sender,
             cancel: CancellationToken::new(),
-            provider: None,
+            driver: None,
             remote: None,
         });
         drop(state);
@@ -204,8 +209,8 @@ impl VoiceManager {
     }
     fn close_slot(s: Slot, reason: Option<VoiceRejection>) {
         s.cancel.cancel();
-        if let Some(provider) = s.provider.as_ref() {
-            provider.abort_voice(s.lease.generation);
+        if let Some(driver) = s.driver.as_ref() {
+            driver.abort(s.lease.generation);
         }
         let _ = s.sender.try_send(VoiceEvent::Closed {
             generation: s.lease.generation,

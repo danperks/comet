@@ -535,7 +535,8 @@ licensed under `LICENSE`, like the rest of the repository.
 | Instrument Serif | OFL-1.1 | https://github.com/Instrument/instrument-serif | `InstrumentSerif-OFL.txt` |
 
 **Solar icons.** Most interface glyphs, in `apps/zgx/ui/assets/icons/ui/`
-(also carried as code in `apps/zgx/ui/ds/icon_svgs.luau`) and in
+(also carried as code in `apps/zgx/ui/ds/icon_svgs.luau`), the Agents' icons
+in `apps/zgx/ui/assets/agent-icons/`, and those in
 `crates/ui/src/icons.rs`, are from the Solar Icons set (Linear weight) by
 480 Design, https://github.com/480-Design/Solar-Icon-Set, licensed under the
 Creative Commons Attribution 4.0 International License
@@ -617,3 +618,29 @@ imply affiliation with or endorsement by those owners.
 (`apps/zgx/ui/assets/art/clouds-*.png`, `plate-*.jpg`) and
 `apps/zgx/ui/assets/favicons/ios.png` are original Zeron artwork, not
 third-party material.
+
+## Cuelume interface sounds
+
+`apps/zgx/sounds/cuelume/*.wav` are offline renders of the sound recipes in
+Cuelume 0.2.2 (https://github.com/Danilaa1/cuelume). Cuelume is
+MIT-licensed:
+
+Copyright (c) Daniel Belyi
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.

@@ -102,6 +102,9 @@ end
 -- "#rrggbb" or "#rrggbbaa", mixed channel by channel, contrast as WCAG 2
 -- has it (a translucent ink laid over what it stands on first).
 local WHITE, BLACK = "#ffffff", "#000000"
+-- A merged pull request's violet on a dark theme and on a light one
+-- (GitHub's own), the same in every theme: never the theme's accent.
+M.PR_MERGED = { dark = "#a371f7", light = "#8250df" }
 
 local function parse(c: string): (number, number, number, number)
 	local h = string.gsub(c, "^#", "")
@@ -301,6 +304,10 @@ function M.tokens(p: Palette): ({ [string]: any }?, { Fix })
 	for tone, c in fill do
 		ink[tone] = ensure(`{tone} ink`, c, surfaces, 4.5)
 	end
+	-- A merged pull request: GitHub's violet, whatever the theme's accent
+	-- (an orange accent made every merged one orange), moved only as far
+	-- as it takes to read on the theme's surfaces.
+	local merged = M.ensure(pick(M.PR_MERGED.dark, M.PR_MERGED.light), surfaces, 4.5)
 
 	local tint = a(bg, pick(0.8, 0.72))
 	local out: { [string]: any } = {
@@ -406,7 +413,7 @@ function M.tokens(p: Palette): ({ [string]: any }?, { Fix })
 		["zeron.git.deleted"] = ink.danger,
 		["zeron.git.conflict"] = ink.danger,
 		["zeron.pr.open"] = ink.success,
-		["zeron.pr.merged"] = ink.accent,
+		["zeron.pr.merged"] = merged,
 		["zeron.pr.closed"] = ink.danger,
 		["zeron.pr.draft"] = faint,
 		["zeron.review.approved"] = ink.success,

@@ -100,7 +100,7 @@ impl DocHost {
                         request,
                         message_id,
                     } => (Some(message_id.clone()), request.prompt.clone()),
-                    SessionCommandPayload::Steer { prompt, message_id } => {
+                    SessionCommandPayload::Steer { prompt, message_id, .. } => {
                         (message_id.clone(), prompt.clone())
                     }
                     _ => return None,

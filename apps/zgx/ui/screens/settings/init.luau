@@ -16,15 +16,20 @@ local auth = require("@account/auth")
 local search = require("@app/screens/settings/search")
 local store = require("@app/screens/settings/store")
 require("@app/screens/settings/chimes")
+-- What an agent's tools ask of the window (screens/agent_tools).
+require("@app/screens/agent_tools")
 
 local general = require("@app/screens/settings/general")
 local appearance = require("@app/screens/settings/appearance")
 local activity_page = require("@app/screens/settings/activity")
 local notifications = require("@app/screens/settings/notifications")
 local profile = require("@app/screens/settings/profile")
+local self_hosted = require("@app/screens/settings/self_hosted")
 local providers = require("@app/screens/settings/providers")
 local mcp_page = require("@app/screens/settings/mcp")
 local devices = require("@app/screens/settings/devices")
+local mcp_page = require("@app/screens/settings/mcp")
+local import_page = require("@app/screens/settings/forge_transcript_import")
 local projects_page = require("@app/screens/settings/projects")
 local files = require("@app/screens/settings/files")
 local browser = require("@app/screens/settings/browser")
@@ -72,7 +77,16 @@ add(voice, "microphone", "Personal")
 add(files, "folder", "Personal")
 add(shortcuts, "keyboard", "Personal")
 add(appshots, "gallery", "Personal")
-add(profile, "user-rounded", "Personal")
+-- Account: your Zeron account's page, or on a self-hosted server with no
+-- sign-in (`auth.open_edge`) that server's (there's no profile, card or
+-- sign-out there). Which is the account's to say, read as the page opens.
+add({
+	ID = profile.ID,
+	TITLE = profile.TITLE,
+	view = function(): Node
+		return if auth.open_edge:peek() then self_hosted.view() else profile.view()
+	end,
+}, "user-rounded", "Personal")
 -- The panel's browser, under a heading of its own (room for what it grows:
 -- site data, permissions, downloads).
 add(browser, "global", "Browser")
@@ -81,7 +95,30 @@ add(providers, "widget", "Devices")
 add(mcp_page, "remote-server", "Devices", true)
 add(devices, "laptop", "Devices")
 add(projects_page, "folder-with-files", "Devices")
-add(members, "users-group-rounded", "Organization")
+-- Your own MCP servers, kept by this device's engine (the fork's).
+add(mcp_page, "plug-circle", "Devices")
+-- (A self-hosted server with no sign-in has one user: no members to list
+-- or invite. Which server it is never changes while the app runs.)
+if auth.open_edge:peek() then
+	search.unindex(members.ID)
+	self_hosted.index()
+else
+	add(members, "users-group-rounded", "Organization")
+end
+-- Forge: Import (the chats this computer's other tools kept), right after
+-- Archived and under its heading, where the old app listed it.
+do
+	local ids = settings.pages:peek()
+	local at = table.find(ids, "archived")
+	settings.add {
+		id = import_page.ID,
+		title = import_page.TITLE,
+		icon = "download",
+		group = "Workspace",
+		view = import_page.view,
+		before = if at then ids[at + 1] else nil,
+	}
+end
 -- Last, under Zeron's own heading (the shipping app's About and its
 -- updates, in its app menu): after everything, Archived too.
 settings.add {
@@ -153,7 +190,8 @@ end)
 local asked_me = ui.state("settings_me_asked_for", "")
 ui.effect(function()
 	local u = auth.user:get()
-	if u and asked_me:peek() ~= u.id then
+	-- (A self-hosted server with no sign-in keeps no profiles.)
+	if u and asked_me:peek() ~= u.id and not auth.open_edge:get() then
 		asked_me:set(u.id)
 		store.load_me()
 	end

@@ -70,9 +70,25 @@ export const FRAME = {
   /** `{batchIds}` — the host has saved these. Delete them. */
   delivered: 0x14,
   /** `{device}` — a reader here can't take relay frames: the host must store. */
-  legacyPeer: 0x15
+  legacyPeer: 0x15,
+
+  // Forge: batched live rows and attachment, numbered from 0x40 to stay clear
+  // of upstream's frames. (Before the relay layer took 0x0c and 0x0d these
+  // were `rows: 0x0c` under the capability "rows", and `attach: 0x0d`.)
+  /** `{rows: [{seq, device, batchId, len}, …]}` + the concatenated row
+   * payloads, seq-ascending — several live relays in one frame. Only to
+   * sockets whose hello declared `caps: ["rows2"]`; other clients keep
+   * getting one `row` per commit. */
+  rows: 0x40,
+  /** Client → server: `{attached}` — whether this socket wants live relays.
+   * Detached keeps the membership (push/ack/presence) but no `row`/`rows`
+   * until attached again; the client then asks for a backfill (`rowsReq`)
+   * itself. */
+  attach: 0x41
 } as const;
 
+/** Capabilities a client may declare in its hello (`caps: [...]`). */
+export const CAP_ROWS = "rows2";
 /** Frames that exist only with the relay layer on. With it off they're answered
  * exactly as an unknown type byte is. */
 export const RELAY_FRAME_TYPES: ReadonlySet<number> = new Set([
@@ -98,6 +114,34 @@ export interface Frame {
 
 /** Headers are ids + a few integers; anything bigger is a client bug. */
 export const MAX_HEADER_BYTES = 4096;
+
+/** One relayed row inside a `rows` frame. */
+export interface RelayedRow {
+  seq: number;
+  device: string;
+  batchId: string;
+  payload: Uint8Array;
+}
+
+/** Encode several relayed rows as one `rows` frame (see `FRAME.rows`). */
+export const encodeRowsFrame = (rows: RelayedRow[]): Uint8Array => {
+  const total = rows.reduce((n, row) => n + row.payload.length, 0);
+  const payload = new Uint8Array(total);
+  let offset = 0;
+  for (const row of rows) {
+    payload.set(row.payload, offset);
+    offset += row.payload.length;
+  }
+  return encodeFrame(
+    FRAME.rows,
+    { rows: rows.map((row) => ({ seq: row.seq, device: row.device, batchId: row.batchId, len: row.payload.length })) },
+    payload
+  );
+};
+
+/** Rows per `rows` frame — keeps the header well under MAX_HEADER_BYTES
+ * (each entry is ~80 bytes of JSON with uuid batch ids). */
+export const MAX_ROWS_PER_FRAME = 40;
 
 const KNOWN_TYPES = new Set<number>(Object.values(FRAME));
 

@@ -1,4 +1,7 @@
 /target
+# The engine's build-cache clone in progress / removal in progress (worktree_target.rs).
+/.target-seed-*/
+/.target-trash-*/
 **/*.rs.bk
 # Local-only scratch space — holds signing/notary credentials, never commit.
 /ignore/

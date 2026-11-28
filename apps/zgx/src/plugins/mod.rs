@@ -200,6 +200,9 @@ struct Gh {
     shared: Option<Shared>,
     prs: serde_json::Map<String, Json>,
     watches: github::Watches<Watch>,
+    /// The sessions it last said it shows (`github_watch`), asked about
+    /// again as which are worth a watch moves (`github_refresh`).
+    asked: Json,
 }
 
 /// How long Settings → Plugins waits for what asked it to settle: past the
@@ -282,6 +285,12 @@ pub struct Bridge {
     /// Each plugin's GitHub ("github", lent by proxy): what it hears of the
     /// sessions it shows, and the engine's watches of them (`github`).
     gh: RefCell<HashMap<String, Gh>>,
+    /// Their lists are to be asked about again (`github_refresh`).
+    gh_refresh_due: Cell<bool>,
+    /// The pull requests Forge hosts stamped on their chats, by chat, as
+    /// the engine resolved them (`forge_prs`): under what each plugin's
+    /// watches heard, and the address each chat's watch asks about first.
+    forge: RefCell<serde_json::Map<String, Json>>,
     /// Each plugin's storage (`zeron.store`): its `plugin.<id>.store` and
     /// what it holds, kept in `<data>/plugins/.storage/<id>.json`.
     stores: RefCell<HashMap<String, Store>>,
@@ -444,6 +453,20 @@ fn connect(b: &Rc<Bridge>, rpc: &Rpc) {
         move |message| {
             if let Some(b) = me.upgrade() {
                 b.message(&message);
+            }
+        },
+        wait(b),
+    ));
+    // The pull requests of chats on Forge hosts (`forge_prs`): the whole
+    // map, then again as one moves. (An engine without it ends the watch:
+    // no stamped badges, as before.)
+    let me = Rc::downgrade(b);
+    watches.push(rpc.watch_set_up(
+        crate::forge_prs::WATCH,
+        json!({}),
+        move |frame| {
+            if let Some(b) = me.upgrade() {
+                b.forge_heard(&frame);
             }
         },
         wait(b),
@@ -632,6 +655,8 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         pages_shared: host.shared("plugins.pages", vlist(Vec::new())),
         view: RefCell::default(),
         gh: RefCell::default(),
+        gh_refresh_due: Cell::new(false),
+        forge: RefCell::default(),
         stores: RefCell::default(),
         settings: RefCell::new(settings::Book::new(settings::storage_dir())),
         settings_list: host.shared("plugins.settings", vlist(Vec::new())),
@@ -661,6 +686,15 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
         }
     });
     *bridge.records_effect.borrow_mut() = Some(effect);
+
+    // A chat opened, or its transcript named a pull request: which
+    // sessions' pull requests are watched, and by which address, again.
+    let weak = Rc::downgrade(&bridge);
+    crate::pr_watch_load::on_change(move || {
+        if let Some(b) = weak.upgrade() {
+            b.github_refresh();
+        }
+    });
 
     // Every script error, blamed on a template or a plugin when it's
     // theirs: that one makes way for Zeron's own (after this turn, never
@@ -1013,6 +1047,17 @@ thread_local! {
     /// Plugin commands the menu bar shows without their shortcut, by
     /// plugin (src/menu_bar.rs).
     static SHORTCUTS_TAKEN: RefCell<BTreeMap<String, Vec<crate::menu_bar::Dropped>>> = RefCell::default();
+}
+
+/// Forge (`crate::forge_pr_links`): the state of pull request `pr` as the
+/// app already hears it, if it's one of its chats' own: what a checkout's
+/// watch said (a plugin's badge), else what a Forge host stamped. Nothing is
+/// asked.
+pub fn pr_state_heard(pr: &zeron_proto::pr::PrRef) -> Option<zeron_proto::pr::PrState> {
+    let b = BRIDGE.with(|b| b.borrow().upgrade())?;
+    let key = pr.key();
+    let watched = b.gh.borrow().values().find_map(|gh| crate::forge_prs::state_in(&gh.prs, &key));
+    watched.or_else(|| crate::forge_prs::state_in(&b.forge.borrow(), &key))
 }
 
 /// The menu bar's account of plugin commands shown without their shortcut
@@ -2941,18 +2986,22 @@ impl Bridge {
             eprintln!("zeron-zgx: plugin {plugin}: watch_pr without \"github\"");
             return;
         }
+        // (Its first ask: the stamped pull requests heard before it was
+        // there to hear them.)
+        let first = {
+            let mut all = self.gh.borrow_mut();
+            let Some(gh) = all.get_mut(plugin) else { return };
+            let first = gh.asked.is_null() && !self.forge.borrow().is_empty();
+            gh.asked = list.clone();
+            first.then(|| gh.shared.clone().map(|s| (s, self.gh_value(gh)))).flatten()
+        };
+        if let Some((shared, value)) = first {
+            shared.set(value);
+        }
         let sessions = value_json(&self.host.shared("sessions", Value::Nil).signal().with_untracked(Value::clone));
-        let wanted: Vec<(String, Json)> = list
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(Json::as_str)
-            .take(MAX_WATCHED)
-            .filter_map(|id| {
-                let chat = sessions["chats"].as_array()?.iter().find(|c| c["id"] == id)?;
-                Some((id.to_string(), github::watch_params(chat)?))
-            })
-            .collect();
+        // Those open or lately active, each by the pull request its
+        // transcript named (`pr_watch_load`); the rest let go.
+        let crate::pr_watch_load::Wanted { watch: wanted, idle } = self.github_wanted(list, &sessions);
         let me = Rc::downgrade(&self.me());
         let plugin = plugin.to_string();
         self.tasks.spawn(async move {
@@ -2974,16 +3023,81 @@ impl Bridge {
                 if gh.prs.len() > MAX_KEPT_PRS {
                     gh.prs.retain(|id, _| keep.contains(id.as_str()));
                 }
+                // (One no longer worth a watch: what it last heard isn't
+                // what's so now.)
+                for id in &idle {
+                    gh.prs.remove(id);
+                }
                 // (Published only as what's kept changed: rows coming into
                 // view as a list scrolls ask this often, and each publish
                 // runs every reader of it.)
                 if gh.prs.len() == kept {
                     return;
                 }
-                gh.shared.clone().map(|s| (s, json_value(&Json::Object(gh.prs.clone()))))
+                gh.shared.clone().map(|s| (s, b.gh_value(gh)))
             };
             if let Some((shared, value)) = publish {
                 shared.set(value);
+            }
+        });
+    }
+
+    /// What a plugin reads of its sessions' pull requests
+    /// (`plugin.<id>.github`): what its watches heard, and under them the
+    /// ones Forge hosts stamped (`forge_prs::laid_over`).
+    fn gh_value(&self, gh: &Gh) -> Value {
+        json_value(&Json::Object(crate::forge_prs::laid_over(&gh.prs, &self.forge.borrow())))
+    }
+
+    /// The stamped pull requests, as the engine resolved them
+    /// (`WatchForgePullRequests`): each plugin lent GitHub reads them where
+    /// its own watches said none, and each chat's watch asks about its
+    /// stamped one from now.
+    fn forge_heard(self: &Rc<Self>, frame: &Json) {
+        let Some(prs) = crate::forge_prs::summaries(frame) else {
+            return eprintln!("zeron-zgx: plugins: a frame of Forge pull requests wasn't one");
+        };
+        // (The same again, its open ones only checked since: nothing.)
+        if *self.forge.borrow() == prs {
+            return;
+        }
+        *self.forge.borrow_mut() = prs;
+        let publish: Vec<(Shared, Value)> = {
+            let all = self.gh.borrow();
+            all.iter()
+                .filter(|(id, _)| self.item(id).is_some_and(|item| item.may("github")))
+                .filter_map(|(_, gh)| Some((gh.shared.clone()?, self.gh_value(gh))))
+                .collect()
+        };
+        // (Set with no borrow held: the plugins' effects run at once.)
+        for (shared, value) in publish {
+            shared.set(value);
+        }
+        self.github_refresh();
+    }
+
+    /// Of the sessions a plugin shows (`list`), those to watch and with
+    /// what (`pr_watch_load::wanted`), as `sessions` and the open chats
+    /// stand now: each by the pull request its host stamped, else the one
+    /// its transcript named.
+    fn github_wanted(&self, list: &Json, sessions: &Json) -> crate::pr_watch_load::Wanted {
+        crate::pr_watch_load::wanted(list, sessions, &crate::chat::open_ids(), crate::sessions::now_seconds(), MAX_WATCHED, crate::forge_agents::coordinates, |id| crate::forge_prs::url(&self.forge.borrow(), id))
+    }
+
+    /// Which chats are worth a watch, or the pull request one names, may
+    /// have moved (a chat opened, a transcript named one, a host stamped
+    /// one): each plugin's list asked about again, once this turn is over.
+    fn github_refresh(self: &Rc<Self>) {
+        if self.gh_refresh_due.replace(true) {
+            return;
+        }
+        let me = Rc::downgrade(self);
+        self.tasks.spawn(async move {
+            let Some(b) = me.upgrade() else { return };
+            b.gh_refresh_due.set(false);
+            let asked: Vec<(String, Json)> = b.gh.borrow().iter().filter(|(_, gh)| gh.asked.as_array().is_some_and(|l| !l.is_empty())).map(|(id, gh)| (id.clone(), gh.asked.clone())).collect();
+            for (plugin, list) in asked {
+                b.github_watch(&plugin, &list);
             }
         });
     }
@@ -3072,15 +3186,16 @@ impl Bridge {
         let mut start = Vec::new();
         {
             let mut all = self.gh.borrow_mut();
+            // (As JSON once, and only with a watch set aside.)
+            let mut listed: Option<Json> = None;
             for (plugin, gh) in all.iter_mut() {
                 if !gh.watches.any_parked() {
                     continue;
                 }
-                let params = |id: &str| -> Option<Json> {
-                    let chats = sessions.field("chats")?.list();
-                    let chat = chats.iter().find(|c| c.field("id").map(text).as_deref() == Some(id))?;
-                    github::watch_params(&value_json(chat))
-                };
+                let listed = &*listed.get_or_insert_with(|| value_json(sessions));
+                // (Its watch as `github_watch` would ask it now: by the
+                // same pull request, or its key would never match.)
+                let params = |id: &str| -> Option<Json> { self.github_wanted(&json!([id]), listed).watch.pop().map(|(_, params)| params) };
                 let online = |device: &str| -> Option<bool> {
                     let devices = sessions.field("devices")?.list();
                     let found = devices.iter().find(|d| d.field("id").map(text).as_deref() == Some(device))?;
@@ -3108,7 +3223,7 @@ impl Bridge {
                 return;
             }
             gh.prs.insert(session.to_string(), github::summary(status));
-            gh.shared.clone().map(|s| (s, json_value(&Json::Object(gh.prs.clone()))))
+            gh.shared.clone().map(|s| (s, self.gh_value(gh)))
         };
         // (Set with no borrow held: the plugin's effects run at once.)
         if let Some((shared, value)) = publish {

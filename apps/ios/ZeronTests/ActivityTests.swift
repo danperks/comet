@@ -141,6 +141,13 @@ final class ActivityTests: XCTestCase {
         }
     }
 
+    func testAutoArchiveLeavesAPendingAgentSleep() {
+        let idle = row("idle")
+        XCTAssertFalse(ActivityList.archivesWhenIdle(idle, open: false, agentAsleep: true))
+        XCTAssertFalse(ActivityList.archivesWhenIdle(idle, open: false, hostSleepsKnown: false))
+        XCTAssertTrue(ActivityList.archivesWhenIdle(idle, open: false, agentAsleep: false, hostSleepsKnown: true))
+    }
+
     func testArchiveChoices() {
         XCTAssertEqual(ActivityList.archiveAfterChoices.map(ActivityList.archiveAfterLabel), ["Never", "After 1 Day", "After 3 Days", "After 7 Days", "After 14 Days", "After 30 Days"])
     }

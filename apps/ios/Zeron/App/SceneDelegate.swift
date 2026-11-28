@@ -54,6 +54,8 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
         }
         window.makeKeyAndVisible()
         if !args.contains("-lab") { shellShown() }
+        DeepLinkRouter.shared.attach(app: app, window: window, urls: connectionOptions.urlContexts)
+        ZeronHooks.attach(app: app, window: window)
 
         #if DEBUG
         if args.contains("-voice-preview") {
@@ -74,6 +76,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
                 if route == "new" { router.presentNewSession(prompt: nil) }
                 if route == "more" { router.showSettings() }
                 if route == "search" { router.showSearch() }
+                if route.hasPrefix("agent:") || route == "new-agent", let root = window.rootViewController { AgentScreen.route(route, from: root, app: self.app) }
                 #if DEBUG
                 // Cloud screens straight away (screenshots, tests).
                 if route.hasPrefix("cloud") || route.hasPrefix("providers") || route.hasPrefix("accounts") || route == "billing" || route == "welcome" { self.openCloudRoute(route) }
@@ -182,6 +185,7 @@ final class SceneDelegate: UIResponder, UIWindowSceneDelegate {
 
     /// `zeron://voice` (the call's Live Activity) returns to the stage.
     func scene(_ scene: UIScene, openURLContexts URLContexts: Set<UIOpenURLContext>) {
+        URLContexts.forEach { DeepLinkRouter.shared.open($0.url) }
         guard URLContexts.contains(where: { $0.url.scheme == "zeron" && $0.url.host == "voice" }),
               app.voice.live, let root = window?.rootViewController
         else { return }

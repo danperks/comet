@@ -342,13 +342,103 @@ fn the_mouse_side_buttons_step_the_history() {
     // Over the sidebar too (not a node with a handler of its own).
     side(&mut w, 4, "#shell-sidebar");
     assert_eq!(w.route(), session, "X1 over the sidebar didn't go back");
+    // Over a session's row, which takes the middle button for itself.
+    side(&mut w, 5, "#shell-sidebar >> role:button \"Write the docs\"");
+    assert_eq!(w.route(), "/", "X2 over a session's row didn't go forward");
 }
 
-/// ⌘W: the visible panel's active tab, wherever the keyboard is; else the chat's tab
-/// (a split's focused pane: split_tests), a new chat's page after the last; only
-/// with no chat, the window.
+/// A middle click on a session's row archives it (Forge's archive undo): no
+/// select, the chat open staying open; its toast offers Undo. One on the
+/// Archived shelf's row does nothing.
 #[test]
-fn command_w_closes_the_visible_panels_tab_then_the_chats_tab_then_the_window() {
+fn a_middle_click_on_a_sessions_row_archives_it() {
+    use zgx::input::{InputEvent, PointerButton};
+    let mut w = mount();
+    w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
+    w.app.frames(20);
+    let session = w.route();
+    let middle = |w: &mut Window, target: &str| {
+        let b = w.app.bounds(target);
+        let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
+        w.app.ui.dispatch(InputEvent::PointerDown { x, y, button: PointerButton::Middle });
+        w.app.ui.dispatch(InputEvent::PointerUp { x, y, button: PointerButton::Middle });
+        w.app.frames(30);
+    };
+    middle(&mut w, "#shell-sidebar >> role:button \"Ship the release\"");
+    assert!(calls(&w).contains("archive:b1"), "the middle click didn't archive: {}", calls(&w));
+    assert_eq!(w.route(), session, "the middle click chose a session");
+    assert!(w.app.find("#shell-sidebar >> role:button \"Ship the release\"").is_none(), "its row is still listed");
+    assert!(w.app.find("role:button \"Undo\"").is_some(), "no toast offers Undo");
+
+    // The open chat's own row: archived too, a new chat in its place.
+    middle(&mut w, "#shell-sidebar >> role:button \"Fix the build\"");
+    assert!(calls(&w).contains("archive:a1"), "the open chat's row didn't archive: {}", calls(&w));
+    assert_eq!(w.route(), "/");
+}
+
+/// The rest of archive undo (ui/tests/archive_undo.test.luau): the toast's
+/// words and five seconds, Undo, a newer archive, one put back elsewhere.
+#[test]
+fn archive_undo_offers_each_archive_back() {
+    let report = zgx_script::test_runner::run(&std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"), Some("archive undo:"), |outcome| {
+        if let Some(failure) = &outcome.failure {
+            eprintln!("{}: {failure}", outcome.name);
+        }
+    })
+    .expect("archive undo's tests load");
+    assert_eq!(report.outcomes.len(), 8, "all of archive undo's tests ran");
+    assert_eq!(report.failed(), 0, "{report:?}");
+}
+
+/// Forge's draft chats (ui/tests/forge_draft_chats.test.luau): a new chat
+/// typed and left is a row among the sessions, which opens it again where
+/// it was written for; several, a blank page parking none, its corner and
+/// menu discarding it, kept across a launch.
+#[test]
+fn a_new_chat_typed_and_left_is_parked_as_a_row_that_opens_it_again() {
+    let report = zgx_script::test_runner::run(&std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"), Some("draft chats:"), |outcome| {
+        if let Some(failure) = &outcome.failure {
+            eprintln!("{}: {failure}", outcome.name);
+        }
+    })
+    .expect("draft chats' tests load");
+    assert_eq!(report.outcomes.len(), 9, "all of draft chats' tests ran");
+    assert_eq!(report.failed(), 0, "{report:?}");
+}
+
+/// What archives a session discards a parked draft (Forge's draft chats): a
+/// middle click on its row. Nothing is asked of the engine, no toast offers
+/// Undo, and the chat open stays open.
+#[test]
+fn a_middle_click_on_a_parked_drafts_row_discards_it() {
+    use zgx::input::{InputEvent, PointerButton};
+    let mut w = mount();
+    assert_eq!(w.route(), "/");
+    w.app.host.set_state("chat.composer.text", Value::Str("Half a thought".into())).expect("the composer's words");
+    w.app.frames(10);
+    w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
+    w.app.frames(30);
+    let session = w.route();
+    let row = "#shell-sidebar >> role:button \"Half a thought\"";
+    assert!(w.app.find(row).is_some(), "the draft left wasn't parked as a row");
+
+    let b = w.app.bounds(row);
+    let (x, y) = (b.x + b.width / 2., b.y + b.height / 2.);
+    w.app.ui.dispatch(InputEvent::PointerDown { x, y, button: PointerButton::Middle });
+    w.app.ui.dispatch(InputEvent::PointerUp { x, y, button: PointerButton::Middle });
+    w.app.frames(30);
+    assert!(w.app.find(row).is_none(), "the middle click didn't discard the draft");
+    assert!(!calls(&w).contains("archive:"), "a draft was archived: {}", calls(&w));
+    assert!(w.app.find("role:button \"Undo\"").is_none(), "a discarded draft offers Undo");
+    assert_eq!(w.route(), session, "the middle click moved the route");
+}
+
+/// ⇧⌘W (Close; ⌘W archives, as in Forge): the visible panel's active tab,
+/// wherever the keyboard is; else the chat's tab (a split's focused pane:
+/// split_tests), a new chat's page after the last; only with no chat, the
+/// window.
+#[test]
+fn shift_command_w_closes_the_visible_panels_tab_then_the_chats_tab_then_the_window() {
     for at in [Focus::Nothing, Focus::Composer, Focus::Sidebar, Focus::Editor] {
         let mut w = mount();
         w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
@@ -362,27 +452,27 @@ fn command_w_closes_the_visible_panels_tab_then_the_chats_tab_then_the_window() 
 
         // The visible panel's tab first, wherever the keyboard is.
         focus(&mut w, at);
-        assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
+        assert_eq!(w.press("cmd+shift+w").as_deref(), Some("shell.close"));
         w.app.frames(30);
         assert!(w.app.find("#panel-strip >> role:tab").is_none(), "{at:?}: tab left open");
         assert!(!w.closed.get(), "{at:?}: window closed with the tab");
         assert_eq!(w.route(), session, "{at:?}: chat changed");
 
         // No panel tab: the chat's tab, its last leaving a new chat.
-        assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
+        assert_eq!(w.press("cmd+shift+w").as_deref(), Some("shell.close"));
         w.app.frames(30);
         assert!(!w.closed.get(), "{at:?}: window closed with a chat open");
         assert_eq!(w.route(), "/", "{at:?}: the chat's tab stayed");
 
         // No chat: the window.
-        assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
+        assert_eq!(w.press("cmd+shift+w").as_deref(), Some("shell.close"));
         assert!(w.closed.get(), "{at:?}: no chat, and the window stayed");
     }
 }
 
-/// A hidden panel's tabs are left be: ⌘W goes on to the chat's tab.
+/// A hidden panel's tabs are left be: ⇧⌘W goes on to the chat's tab.
 #[test]
-fn command_w_leaves_a_hidden_panels_tabs_intact() {
+fn shift_command_w_leaves_a_hidden_panels_tabs_intact() {
     let mut w = mount();
     w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
     w.app.frames(20);
@@ -395,10 +485,10 @@ fn command_w_leaves_a_hidden_panels_tabs_intact() {
     focus(&mut w, Focus::Composer);
     assert_eq!(w.press("cmd+r").as_deref(), Some("shell.toggle_files"));
     assert_eq!(w.app.bounds("#shell-files").width, 0.);
-    assert_eq!(w.press("cmd+w").as_deref(), Some("shell.close"));
+    assert_eq!(w.press("cmd+shift+w").as_deref(), Some("shell.close"));
     w.app.frames(30);
-    assert!(!w.closed.get(), "⌘W with a hidden panel closed the window, with a chat open");
-    assert_eq!(w.route(), "/", "⌘W with a hidden panel didn't close the chat's tab");
+    assert!(!w.closed.get(), "⇧⌘W with a hidden panel closed the window, with a chat open");
+    assert_eq!(w.route(), "/", "⇧⌘W with a hidden panel didn't close the chat's tab");
     // The chat opened again, its panel shown: the hidden tab was left be.
     w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
     w.app.frames(40);
@@ -406,7 +496,7 @@ fn command_w_leaves_a_hidden_panels_tabs_intact() {
         w.press("cmd+r");
         w.app.frames(40);
     }
-    assert!(tabs(&mut w), "⌘W closed a hidden panel's tab");
+    assert!(tabs(&mut w), "⇧⌘W closed a hidden panel's tab");
 }
 
 #[test]
@@ -468,10 +558,9 @@ fn command_digits_jump_to_the_sidebars_sessions_in_order() {
 }
 
 /// ⌃Tab and ⌃⇧Tab go round the sidebar's sessions in its order, from a new
-/// chat to its first or last; ⌘⇧A archives the session open (and the
-/// window goes to a new chat), but not one whose agent is working.
+/// chat to its first or last.
 #[test]
-fn the_next_previous_and_archive_shortcuts() {
+fn the_next_and_previous_shortcuts() {
     let mut w = mount();
     // (The one list, by last update: a1, a2, a3, b1, b2.)
     let order = ["a1", "a2", "a3", "b1", "b2"];
@@ -488,15 +577,143 @@ fn the_next_previous_and_archive_shortcuts() {
     w.press("cmd+n");
     w.press("ctrl+shift+tab");
     assert_eq!(w.route(), "/session/b2", "from a new chat, ⌃⇧Tab opens the last");
-    // ⌘⇧A: archived, and on to a new chat.
-    assert_eq!(w.press("cmd+shift+a").as_deref(), Some("shell.archive"));
-    assert_eq!(w.route(), "/", "the session archived, a new chat");
-    // a1's agent is working: it stays.
+    assert!(!w.closed.get());
+}
+
+/// What the fixture's engine was asked, in order (`archive:<id>`, …).
+fn calls(w: &Window) -> String {
+    match w.state("calls") {
+        Value::Str(s) => s.to_string(),
+        _ => String::new(),
+    }
+}
+
+/// ⌘W archives the session open (Forge's archive shortcut; ⇧⌘A is free
+/// again), and the row below it in the sidebar opens in its place: the one
+/// above when it was last, never round to the top, a new chat when it was
+/// the only one. One whose agent is working goes like any other. With no
+/// session open it does nothing: the window stays.
+#[test]
+fn command_w_archives_the_open_session_and_lands_on_the_row_beside_it() {
+    let mut w = mount();
+    // (The one list, by last update: a1, a2, a3, b1, b2.)
+    assert_eq!(w.press("cmd+shift+a"), None, "⇧⌘A is still a command's");
+    // A new chat: nothing to archive.
+    assert_eq!(w.press("cmd+w").as_deref(), Some("shell.archive"));
+    assert!(!calls(&w).contains("archive:"), "⌘W on a new chat archived: {}", calls(&w));
+    assert_eq!(w.route(), "/");
+    assert!(!w.closed.get(), "⌘W closed the window");
+
+    // One in the middle: the row below.
+    w.press("cmd+2");
+    assert_eq!(w.route(), "/session/a2");
+    assert_eq!(w.press("cmd+w").as_deref(), Some("shell.archive"));
+    assert!(calls(&w).contains("archive:a2"), "{}", calls(&w));
+    assert_eq!(w.route(), "/session/a3", "the row below opens");
+    assert!(w.app.find("#shell-sidebar >> role:button \"Write the docs\"").is_none(), "its row is still listed");
+    // (Said in archive undo's toast, as any archive.)
+    assert!(w.app.find("role:button \"Undo\"").is_some(), "no toast offers Undo");
+
+    // The last: the row above, not round to the first.
+    w.press("cmd+4");
+    assert_eq!(w.route(), "/session/b2");
+    w.press("cmd+w");
+    assert!(calls(&w).contains("archive:b2"), "{}", calls(&w));
+    assert_eq!(w.route(), "/session/b1", "the last archived, the row above opens");
+
+    // a1's agent is working: archived all the same.
     w.press("cmd+1");
     assert_eq!(w.route(), "/session/a1");
-    w.press("cmd+shift+a");
-    assert_eq!(w.route(), "/session/a1", "a working session isn't archived");
+    w.press("cmd+w");
+    assert!(calls(&w).contains("archive:a1"), "a working session stayed: {}", calls(&w));
+    assert_eq!(w.route(), "/session/a3");
+
+    // Down to the only one: a new chat after it.
+    w.press("cmd+w");
+    assert_eq!(w.route(), "/session/b1");
+    w.press("cmd+w");
+    assert!(calls(&w).contains("archive:b1"), "{}", calls(&w));
+    assert_eq!(w.route(), "/", "the only session archived, a new chat");
     assert!(!w.closed.get());
+}
+
+/// ⌘W archives wherever the keyboard is, the panel's editor included (the
+/// panel's tab is ⇧⌘W's), but not under the palette, nor in Settings, which
+/// has no session open.
+#[test]
+fn command_w_archives_from_any_focus_but_not_under_the_palette_or_in_settings() {
+    for at in [Focus::Nothing, Focus::Composer, Focus::Sidebar, Focus::Editor] {
+        let mut w = mount();
+        w.app.click("#shell-sidebar >> role:button \"Fix the build\"");
+        w.app.frames(20);
+        w.app.click("#titlebar >> role:button \"Panel\"");
+        w.app.frames(40);
+        w.app.click("#panel-open-files");
+        w.app.frames(40);
+        focus(&mut w, at);
+        assert_eq!(w.press("cmd+w").as_deref(), Some("shell.archive"), "{at:?}");
+        assert!(calls(&w).contains("archive:a1"), "{at:?}: ⌘W didn't archive: {}", calls(&w));
+        assert_eq!(w.route(), "/session/a2", "{at:?}: the row below didn't open");
+        assert!(!w.closed.get(), "{at:?}: ⌘W closed the window");
+    }
+
+    let mut w = mount();
+    w.press("cmd+2");
+    assert_eq!(w.route(), "/session/a2");
+    // The palette open: it has the keyboard.
+    w.press("cmd+k");
+    assert_eq!(w.state("shell_palette_open"), Value::Bool(true));
+    w.press("cmd+w");
+    assert!(!calls(&w).contains("archive:"), "⌘W under the palette archived: {}", calls(&w));
+    assert_eq!(w.route(), "/session/a2");
+    w.app.key(zgx::input::Key::Escape);
+    w.app.frames(20);
+    // Settings: no session to archive (the one under it stays).
+    w.press("cmd+,");
+    assert!(w.route().starts_with("/settings"));
+    let settings = w.route();
+    w.press("cmd+w");
+    assert!(!calls(&w).contains("archive:"), "⌘W in Settings archived: {}", calls(&w));
+    assert_eq!(w.route(), settings);
+    assert!(!w.closed.get());
+}
+
+/// The rest of the archive shortcut (ui/tests/archive_shortcut.test.luau):
+/// the row it lands on, and where it does nothing.
+#[test]
+fn the_archive_shortcut_follows_forges_rules() {
+    let report = zgx_script::test_runner::run(&std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui"), Some("archive shortcut:"), |outcome| {
+        if let Some(failure) = &outcome.failure {
+            eprintln!("{}: {failure}", outcome.name);
+        }
+    })
+    .expect("the archive shortcut's tests load");
+    assert_eq!(report.outcomes.len(), 8, "all of the archive shortcut's tests ran");
+    assert_eq!(report.failed(), 0, "{report:?}");
+}
+
+/// The defaults moved under what Settings → Shortcuts kept (⌘W to Archive,
+/// ⇧⌘W to Close): a rebind that already holds one keeps it, the command
+/// whose default it now is going without, so no two share a key (two alike
+/// and zgx-desktop makes no menu bar at all).
+#[test]
+fn a_rebind_holding_a_moved_default_keeps_it() {
+    let w = mount();
+    w.app.host.set_state("shell_keymap", Value::record([("shell.pin", Value::Str("cmd+shift+w".into())), ("shell.close", Value::Str("cmd+alt+w".into())), ("shell.reload", Value::Str("cmd+w".into()))])).expect("the keymap's state");
+    w.app.frames(10);
+    let commands = w.app.host.commands().get();
+    let key = |id: &str| commands.iter().find(|c| c.id == id).unwrap_or_else(|| panic!("no {id}")).key.clone().filter(|k| !k.is_empty());
+    assert_eq!(key("shell.reload").as_deref(), Some("cmd+w"));
+    assert_eq!(key("shell.archive"), None, "Archive took ⌘W from a rebind");
+    assert_eq!(key("shell.pin").as_deref(), Some("cmd+shift+w"));
+    assert_eq!(key("shell.close").as_deref(), Some("cmd+alt+w"));
+    let mut seen: Vec<String> = Vec::new();
+    for command in &commands {
+        if let Some(k) = command.key.as_deref().filter(|k| !k.is_empty()) {
+            assert!(!seen.iter().any(|s| s == k), "`{k}` is two commands'");
+            seen.push(k.to_string());
+        }
+    }
 }
 
 /// ⌘E and ⌘J: the session's panel on its files, on its terminal. Pressed

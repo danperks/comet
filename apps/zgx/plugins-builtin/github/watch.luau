@@ -515,6 +515,13 @@ return function(zeron: any, pulls: any)
 		end
 	end
 
+	-- Whether a pull request's address is GitHub's. The viewer reads one
+	-- through gh, so only those open there; another forge's (Origin's, as
+	-- a Forge host stamps on its chat) opens as the link it is.
+	function M.on_github(url: string?): boolean
+		return type(url) == "string" and string.sub(url, 1, 19) == "https://github.com/"
+	end
+
 	function M.on_change(listen: (id: string) -> ())
 		table.insert(listeners, listen)
 	end

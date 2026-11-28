@@ -12,6 +12,7 @@ final class AppModel {
         var sectionSessions: [String: [SessionRowVM]] = [:]
         /// `sessions` grouped by repository project, groups in recency order.
         var projectGroups: [ProjectGroupVM] = []
+        var groups: [SessionGroupVM] = []
     }
 
     struct ProjectGroupVM: Equatable {
@@ -90,14 +91,22 @@ final class AppModel {
     @MainActor lazy var terminals = TerminalStore(app: self)
     /// Cloud for this account (status, GitHub, agent logins, billing).
     @MainActor lazy var cloud = CloudStore(app: self)
+    /// The chats whose agents sleep, as their hosts list them.
+    @MainActor lazy var sleeps = SleepDirectory(app: self)
     private(set) var client: CoreClient?
     private(set) var frontPage = FrontPage()
     private(set) var archived: [SessionRowVM] = []
+    /// Non-archived Agents (the Sessions page's Agents group).
+    private(set) var agents: [AgentRowVM] = []
+    /// Their rows as the core has them (settings included).
+    private(set) var agentRows: [AgentRowView] = []
     private(set) var connectivity: Connectivity?
     /// Front-page sessions that are working / waiting on the user.
     private(set) var live = LiveCounts()
     private var rows: [String: SessionRow] = [:]
-    private var rawProjects: [ProjectView] = []
+    /// `Self.vm(row)` per held row, keyed by the row's content revision.
+    private var vmCache: [String: (revision: UInt64, vm: SessionRowVM)] = [:]
+    private var rawProjects: [ProjectSummary] = []
     private var lastHosts: [HostOption] = []
     private var workspaceRevision: UInt64 = 0
     private var observers: [UUID: () -> Void] = [:]
@@ -107,7 +116,7 @@ final class AppModel {
     private var workspaceObservers: [UUID: () -> Void] = [:]
     private lazy var bridge = ListenerBridge(app: self)
     private var refreshScheduled = false
-    private var clock: Timer?
+    @MainActor private var clock: ForegroundTimer?
     private let path = NWPathMonitor()
     /// The network path's shape last seen (interfaces in order), so only a
     /// real change re-pairs direct connections.
@@ -190,6 +199,14 @@ final class AppModel {
             start(.dev(userId: args[i + 1], orgId: args[i + 2]))
             return
         }
+        // Sign in to a self-hosted server as the sheet would (it persists).
+        if let i = args.firstIndex(of: "-selfhost"), i + 1 < args.count {
+            let edge = args[i + 1]
+            Task { @MainActor in
+                do { try await self.signInSelfHost(edge) } catch { NSLog("self-host sign-in failed: \(error)") }
+            }
+            return
+        }
         #endif
         if args.contains("-demo") {
             // The demo (and its UI tests) start Activity as asked (`-activity
@@ -233,7 +250,10 @@ final class AppModel {
     private static func claimCoreDir(for credentials: Credentials) {
         let owner: String
         switch credentials {
-        case let .workOs(userId, orgId, _), let .dev(userId, orgId): owner = "\(userId)/\(orgId)"
+        case let .workOs(userId, orgId, _): owner = "\(userId)/\(orgId)"
+        // Every self-hosted edge answers with its own fixed identity, and
+        // several share the default `local/local`: the edge is the account.
+        case let .dev(userId, orgId): owner = "\(edgeURL) \(userId)/\(orgId)"
         case .demo: return
         }
         let marker = coreDir.appendingPathComponent(".owner")
@@ -245,7 +265,7 @@ final class AppModel {
     }
 
     @discardableResult
-    private func start(_ credentials: Credentials) -> Bool {
+    func start(_ credentials: Credentials) -> Bool {
         let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
         let dir = credentials.isDemo ? support.appendingPathComponent("demo", isDirectory: true) : Self.coreDir
         if !credentials.isDemo { Self.claimCoreDir(for: credentials) }
@@ -266,15 +286,21 @@ final class AppModel {
         )
         do {
             client = try CoreClient(config: config, credentials: credentials, listener: bridge)
+            // A new core counts revisions from 1 again.
+            workspaceRevision = 0
+            rows = [:]
             // Only real accounts persist; dev bearers come from launch args
             // (and would be rejected by the production edge next launch).
             if case .workOs = credentials { Credentials.store(credentials) }
             refreshWorkspace()
             client?.preloadSessions()
             backfillProfile()
-            clock?.invalidate()
             // Relative times ("4m") and 45s staleness age without events.
-            clock = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.refreshWorkspace() }
+            // Foreground only: `willEnterForeground` lifts on its own.
+            MainActor.assumeIsolated {
+                clock = ForegroundTimer(interval: 30, tolerance: 5, firesOnResume: false) { [weak self] in self?.refreshWorkspace() }
+                clock?.start()
+            }
             return true
         } catch {
             NSLog("core start failed: \(error)")
@@ -299,6 +325,7 @@ final class AppModel {
         #if DEBUG
         if let edge = Endpoints.debugOverride("-edge", key: "debugEdgeURL") { return edge }
         #endif
+        if let edge = SelfHost.activeEdge { return edge }
         return Endpoints.edgeURL.absoluteString
     }
 
@@ -344,16 +371,20 @@ final class AppModel {
         lastDeliveryActivity = .distantPast
         client?.shutdown()
         client = nil
+        sleeps.signOut()
         Credentials.clearStored()
         AccountProfile.clear()
-        clock?.invalidate()
+        clock = nil
         if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
         cloud.reset()
         forgetOnSignOut = false
         // Nothing of the account stays in memory.
         frontPage = FrontPage()
         archived = []
+        agents = []
+        agentRows = []
         rows = [:]
+        vmCache = [:]
         rawProjects = []
         lastHosts = []
         connectivity = nil
@@ -488,32 +519,55 @@ final class AppModel {
 
     private func refreshWorkspace() {
         guard let client else { return }
-        let ws = client.workspace()
+        // Lift only the rows that changed since the revision we hold; the
+        // layout names the rest by id (see `workspace_delta.rs`).
+        let ws = client.workspaceDelta(sinceRevision: workspaceRevision)
+        SessionListLook.refresh(client)
         workspaceRevision = ws.revision
-        var all: [String: SessionRow] = [:]
-        func vm(_ r: SessionRow) -> SessionRowVM {
-            all[r.id] = r
-            return Self.vm(r)
+        var store = ws.full ? [:] : rows
+        for r in ws.rows { store[r.id] = r }
+        let listed = ws.front.pinned + ws.front.sections.flatMap(\.sessionIds) + ws.front.recent
+            + ws.projects.flatMap(\.sessionIds) + ws.archived + ws.groups.flatMap(\.sessionIds)
+        let missing = Set(listed.filter { store[$0] == nil })
+        if !missing.isEmpty {
+            for r in client.sessionRows(chatIds: Array(missing)) { store[r.id] = r }
         }
+        var all: [String: SessionRow] = [:]
+        // A row's view-model is a pure function of the row; rows that did not
+        // change (the vast majority per revision) keep the one already built.
+        func vm(_ id: String) -> SessionRowVM? {
+            guard let r = store[id] else { return nil }
+            all[id] = r
+            if let hit = vmCache[id], hit.revision == r.revision { return hit.vm }
+            let built = Self.vm(r)
+            vmCache[id] = (r.revision, built)
+            return built
+        }
+        func vms(_ ids: [String]) -> [SessionRowVM] { ids.compactMap(vm) }
         var page = FrontPage()
-        let pinned = ws.front.pinned.map(vm)
+        let pinned = vms(ws.front.pinned)
         if !pinned.isEmpty {
             page.folders.append(FolderRowVM(id: "pinned", name: "Pinned", count: pinned.count, symbol: "pin"))
         }
         page.sectionSessions["pinned"] = pinned
         for s in ws.front.sections {
-            let list = s.sessions.map(vm)
+            let list = vms(s.sessionIds)
             page.folders.append(FolderRowVM(id: s.id, name: s.name, count: list.count, symbol: "folder"))
             page.sectionSessions[s.id] = list
         }
-        page.sessions = ws.front.recent.map(vm)
-        page.projectGroups = Self.projectGroups(ws.front.recent, page.sessions, projects: ws.projects)
+        page.sessions = vms(ws.front.recent)
+        page.projectGroups = Self.projectGroups(ws.front.recent.compactMap { store[$0] }, page.sessions, projects: ws.projects)
+        page.groups = ws.groups.map {
+            SessionGroupVM(id: $0.id, label: $0.label, collapsedByDefault: $0.collapsedByDefault, sessions: vms($0.sessionIds))
+        }
         rawProjects = ws.projects
         // Sessions reachable only through their project still resolve by id.
         for p in ws.projects {
-            for r in p.sessions where all[r.id] == nil { all[r.id] = r }
+            for id in p.sessionIds where all[id] == nil { all[id] = store[id] }
         }
-        let archivedVMs = ws.archived.map(vm)
+        let archivedVMs = vms(ws.archived)
+        let agentVMs = ws.agents.map(AgentRowVM.init)
+        let agentsChanged = ws.agents != agentRows
         var counts = LiveCounts()
         var seen = Set<String>()
         for row in page.sessions + page.sectionSessions.values.flatMap({ $0 }) where seen.insert(row.id).inserted {
@@ -524,14 +578,17 @@ final class AppModel {
         // don't show it: open sessions read their chips from it.
         let rowsChanged = all.count != rows.count || all.contains { rows[$0.key]?.revision != $0.value.revision }
         rows = all
+        if vmCache.count != all.count { vmCache = vmCache.filter { all[$0.key] != nil } }
         // Devices coming and going (Settings, host pickers) count as changes.
         let hosts = hostOptions
-        let changed = rowsChanged || page != frontPage || archivedVMs != archived || counts != live || hosts != lastHosts
+        let changed = rowsChanged || page != frontPage || archivedVMs != archived || agentsChanged || counts != live || hosts != lastHosts
         lastHosts = hosts
         live = counts
         if !freshSideChats.isEmpty { sweepFreshSideChats() }
         frontPage = page
         archived = archivedVMs
+        agents = agentVMs
+        agentRows = ws.agents
         if changed { observers.values.forEach { $0() } }
         workspaceObservers.values.forEach { $0() }
         sweepIdle(pinsReady: ws.pinsReady)
@@ -539,10 +596,11 @@ final class AppModel {
 
     /// Activity's auto-archive, at most once a minute: each chat idle longer
     /// than the days set goes to Archived. Never one that's pinned, open now,
-    /// asleep, woken, under way or needing you; nothing until the pins are
-    /// known (or a pinned chat could look unpinned). A chat brought back
-    /// from Archived counts as just moved, so being old doesn't send it
-    /// straight back. (As the desktop's sweep: screens/shell/activity.)
+    /// asleep (the user's, or an agent sleep its host still holds), woken,
+    /// under way or needing you; nothing until the pins are known (or a
+    /// pinned chat could look unpinned), and nothing on a host whose sleep
+    /// list has not arrived. A chat brought back from Archived counts as
+    /// just moved, so being old doesn't send it straight back.
     private func sweepIdle(pinsReady: Bool, now: Date = Date()) {
         if let last = lastSweep, now.timeIntervalSince(last) < 60 { return }
         guard pinsReady else { return }
@@ -570,7 +628,11 @@ final class AppModel {
         var seen = Set<String>()
         for vm in active where seen.insert(vm.id).inserted {
             let idleSince = max(vm.lastActivity, back[vm.id].map { Date(timeIntervalSince1970: $0) } ?? .distantPast)
-            if ActivityList.archivesWhenIdle(vm, open: openChatIds.contains(vm.id)), idleSince < cutoff {
+            let (agentAsleep, known) = MainActor.assumeIsolated { () -> (Bool, Bool) in
+                let host = vm.deviceId ?? ""
+                return (self.sleeps.record(chatId: vm.id) != nil, !host.isEmpty && self.sleeps.listKnown(host))
+            }
+            if ActivityList.archivesWhenIdle(vm, open: openChatIds.contains(vm.id), agentAsleep: agentAsleep, hostSleepsKnown: known), idleSince < cutoff {
                 attempt("auto-archive") { try client?.archiveSession(chatId: vm.id) }
             }
         }
@@ -579,7 +641,7 @@ final class AppModel {
     /// Like the desktop's project grouping: checkouts of one repository
     /// share a group (named for its representative), project-less sessions
     /// group per device. Groups and rows keep the incoming recency order.
-    private static func projectGroups(_ rows: [SessionRow], _ vms: [SessionRowVM], projects: [ProjectView]) -> [ProjectGroupVM] {
+    private static func projectGroups(_ rows: [SessionRow], _ vms: [SessionRowVM], projects: [ProjectSummary]) -> [ProjectGroupVM] {
         let byId = Dictionary(projects.map { ($0.id, $0) }, uniquingKeysWith: { a, _ in a })
         var groups: [ProjectGroupVM] = []
         var index: [String: Int] = [:]
@@ -634,11 +696,14 @@ final class AppModel {
                 }
             },
             prNumber: r.pullRequest?.number,
+            machineName: r.deviceName,
             status: status(r.indicator),
             timeLabel: r.timeLabel,
             unseen: r.unseen,
             pinned: r.pinned,
             sendFailed: r.sendState == .failed,
+            projectId: r.project?.id,
+            deviceId: r.deviceId,
             waiting: r.indicator == .waiting,
             canStopWaiting: r.waitsOnProcess,
             waitingOn: r.waitingOn.first,
@@ -658,7 +723,20 @@ final class AppModel {
     }
 
     func sessions(inFolder id: String) -> [SessionRowVM] {
-        id == "archived" ? archived : frontPage.sectionSessions[id] ?? []
+        let rows = id == "archived" ? archived : frontPage.sectionSessions[id] ?? []
+        return SessionListLook.nested(rows) { self.listedSideChats(of: $0) }
+    }
+
+    /// Direct side chats of a session, marked depth 1. Empty when Side chats is off.
+    func listedSideChats(of parentId: String) -> [SessionRowVM] {
+        guard let client else { return [] }
+        let rows = client.sideChats(parentId: parentId)
+        return rows.enumerated().map { index, row in
+            var vm = Self.vm(row)
+            vm.depth = 1
+            vm.lastSibling = index == rows.count - 1
+            return vm
+        }
     }
 
     func search(_ query: String) -> [SessionRowVM] {
@@ -741,6 +819,10 @@ final class AppModel {
     func deleteSection(_ id: String) { attempt("delete section") { try client?.deleteSection(sectionId: id) } }
     func createSection(_ name: String) { attempt("section") { _ = try client?.createSection(name: name) } }
     func rename(_ id: String, _ title: String) { attempt("rename") { try client?.renameSession(chatId: id, title: title) } }
+    /// Rename an Agent through its coordinator chat: the two share one name,
+    /// and the core renames both in one write. Throws when the name is not
+    /// one an Agent may have, so the caller can say why.
+    func renameAgent(chatId: String, name: String) throws { try client?.renameSession(chatId: chatId, title: name) }
     func markSeen(_ id: String) { attempt("seen") { try client?.markSeen(chatId: id) } }
 
     // MARK: Sessions
@@ -761,7 +843,14 @@ final class AppModel {
     /// A session's side chats, newest first (the chats its agent delegated
     /// to are its subagents, not side chats).
     func sideChats(of chatId: String) -> [SessionRowVM] {
-        (client?.childSessions(parentId: chatId) ?? []).filter { !$0.archived && !$0.delegated }.map(Self.vm)
+        childRows(of: chatId).filter { !$0.delegated }.map(Self.vm)
+    }
+
+    /// Direct children that are still in the registry (not archived). The
+    /// running-subagents card reads status off these rows; it does not open
+    /// each child's transcript.
+    func childRows(of chatId: String) -> [SessionRow] {
+        (client?.childSessions(parentId: chatId) ?? []).filter { !$0.archived }
     }
 
     /// A session's subagents: those its agent spawned (its open transcript),
@@ -971,7 +1060,7 @@ final class AppModel {
     /// the pick outlives a switch to a plain folder (where its chip is hidden)
     /// and the host would refuse the run, so there it's left for the next git
     /// project rather than sent.
-    static func worktreeSpec(draft: NewSessionDraft, project: ProjectView?) -> WorktreeSpec? {
+    static func worktreeSpec(draft: NewSessionDraft, project: ProjectSummary?) -> WorktreeSpec? {
         guard draft.worktree, let project, project.gitDetected else { return nil }
         return WorktreeSpec(repoPath: project.path, base: draft.branch ?? "HEAD", spaceId: project.id)
     }

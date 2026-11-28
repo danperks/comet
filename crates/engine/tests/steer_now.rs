@@ -282,6 +282,7 @@ fn steer(rig: &Rig, prompt: &str, id: &str) {
             SessionCommandPayload::Steer {
                 prompt: prompt.into(),
                 message_id: Some(id.into()),
+                interrupt: false,
             },
         )
         .unwrap();
@@ -445,8 +446,10 @@ async fn a_steer_with_no_command_running_stops_nothing() {
 
 /// Claude Code tells the agent the person rejected the call and to stop and
 /// wait whenever a turn is interrupted, so a message from another chat that
-/// stopped the command would read as an order to stop. It waits for the
-/// command instead, as `send_message` promises.
+/// stopped the command would read as an order to stop. A steer from a chat
+/// waits for the command instead, as `send_message`'s `steer` mode promises.
+/// (Its default for a busy chat stops the turn and starts a new one with
+/// the message: `it/agent_interrupt.rs`.)
 #[tokio::test]
 async fn a_message_from_another_chat_never_stops_the_command() {
     let rig = rig(true);

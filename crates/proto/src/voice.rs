@@ -1,6 +1,8 @@
 //! Ephemeral local voice contracts. These must never enter the document journal.
 use serde::{Deserialize, Serialize};
+pub mod provider;
 pub mod remote;
+pub use provider::{VoiceProviderId, VoiceTransport};
 
 pub const MAX_AUDIO_BYTES: usize = 16_384;
 pub const MEDIA_QUEUE_FRAMES: usize = 8;
@@ -12,10 +14,6 @@ pub const MAX_TRANSCRIPT_BYTES: usize = 32_768;
 pub const ORCHESTRATOR_CHAT_PREFIX: &str = "voice-orchestrator-";
 /// Title of every orchestrator chat; transcripts never trigger a titler.
 pub const ORCHESTRATOR_CHAT_TITLE: &str = "Voice session";
-/// Codex voice styles offered before a host reports its own list.
-pub const DEFAULT_VOICES: &[&str] = &[
-    "juniper", "maple", "spruce", "ember", "vale", "breeze", "arbor", "sol", "cove",
-];
 
 pub fn is_orchestrator_chat(chat_id: &str) -> bool {
     chat_id.starts_with(ORCHESTRATOR_CHAT_PREFIX)

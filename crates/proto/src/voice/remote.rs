@@ -1,5 +1,5 @@
 //! Ephemeral client-media control. Never persist these payloads in sync/queues.
-use super::{VoiceLease, VoiceRejection};
+use super::{VoiceLease, VoiceProviderId, VoiceRejection};
 use serde::{Deserialize, Deserializer, Serialize};
 use std::fmt;
 
@@ -98,6 +98,31 @@ pub struct Prepare {
     pub config: crate::ChatConfig,
     #[serde(default)]
     pub voice: Option<String>,
+    /// Absent when `config`'s harness implies it: hosts from before
+    /// providers reject unknown fields, so a Codex call never sends it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    provider: Option<VoiceProviderId>,
+}
+impl Prepare {
+    pub fn new(
+        attempt_key: AttemptKey,
+        provider: VoiceProviderId,
+        config: crate::ChatConfig,
+        voice: Option<String>,
+    ) -> Self {
+        let implied = VoiceProviderId::for_harness(config.harness) == Some(provider);
+        Self {
+            attempt_key,
+            config,
+            voice,
+            provider: (!implied).then_some(provider),
+        }
+    }
+    /// The provider this call asks for, if any serves it.
+    pub fn provider(&self) -> Option<VoiceProviderId> {
+        self.provider
+            .or_else(|| VoiceProviderId::for_harness(self.config.harness))
+    }
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -177,6 +202,21 @@ mod tests {
             ))
             .is_err()
         );
+    }
+    #[test]
+    fn a_provider_implied_by_the_harness_stays_off_the_wire() {
+        let config: crate::ChatConfig = serde_json::from_value(
+            serde_json::json!({"harness":"codex","sandbox":"workspace-write"}),
+        )
+        .unwrap();
+        let prepare = Prepare::new(AttemptKey::new(), VoiceProviderId::Codex, config, None);
+        let value = serde_json::to_value(&prepare).unwrap();
+        assert!(value.get("provider").is_none());
+        let parsed: Prepare = serde_json::from_value(value).unwrap();
+        assert_eq!(parsed.provider(), Some(VoiceProviderId::Codex));
+        let mut grok = parsed;
+        grok.config.harness = crate::HarnessId::Grok;
+        assert_eq!(grok.provider(), None);
     }
     #[test]
     fn routed_payload_stays_strict() {

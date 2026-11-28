@@ -21,6 +21,47 @@ esac
 
 case "$first" in
 
+# The engine's auto-resume of `scenario:provider-error` below: a fresh shim
+# resuming that agent, with the continuation prompt instead of a scenario.
+*'"resume":"agent-dropped"'*)
+  emit '{"ev":"ready","agentId":"agent-dropped","model":"claude-fable-5"}'
+  emit '{"ev":"text","text":"Resumed after the drop."}'
+  emit '{"ev":"turn","status":"finished"}'
+  read -r next || exit 0
+  ;;
+
+# The model connection died under a tool call and the SDK did not recover:
+# it wrote the error as the reply's last delta and settled the run finished
+# (the sequence cursor-agent, which wraps the same runtime, produced in chats
+# b1b440a9, 2e8aee9a, b3564a4f — see fake-acp.sh's twin scenario).
+*scenario:provider-error*)
+  emit '{"ev":"ready","agentId":"agent-dropped","model":"claude-fable-5"}'
+  emit '{"ev":"text","text":"Now run the suite."}'
+  emit '{"ev":"tool","phase":"start","id":"c1","name":"shell","args":{"command":"cargo test"}}'
+  emit '{"ev":"text","text":"\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"}'
+  emit '{"ev":"turn","status":"finished"}'
+  read -r next || exit 0
+  ;;
+
+# The same line quoted by the model mid-reply: an answer, not a failure.
+*scenario:quoted-error*)
+  emit '{"ev":"ready","agentId":"agent-quoting","model":"claude-fable-5"}'
+  emit '{"ev":"text","text":"The earlier turn ended with:"}'
+  emit '{"ev":"text","text":"\n\nError: RetriableError: [canceled] http/2 stream closed with error code CANCEL (0x8)"}'
+  emit '{"ev":"text","text":"\n\nI re-ran the step and it passed."}'
+  emit '{"ev":"turn","status":"finished"}'
+  read -r next || exit 0
+  ;;
+
+# A terminal error a retry cannot fix: a failed turn, but not a resumable one.
+*scenario:permanent-error*)
+  emit '{"ev":"ready","agentId":"agent-unauth","model":"claude-fable-5"}'
+  emit '{"ev":"tool","phase":"start","id":"c1","name":"shell","args":{"command":"ls"}}'
+  emit '{"ev":"text","text":"\n\nError: NonRetriableError: [unauthenticated] Invalid User API Key"}'
+  emit '{"ev":"turn","status":"finished"}'
+  read -r next || exit 0
+  ;;
+
 *scenario:model-default*)
   case "$first" in
     *'"modelOptions":{"optimize_for":"balanced"}'*) ;;
@@ -76,7 +117,7 @@ case "$first" in
 
 *scenario:mcp*)
   case "$first" in
-    *'"mcp":{"args":["mcp"],"command":"/path with spaces/zeron","env":{"ZERON_CHAT_ID":"origin-chat"},"name":"zeron"}'*) ;;
+    *'"mcp":{"args":["mcp"],"command":"/path with spaces/zeron","env":{"ZERON_CHAT_ID":"origin-chat","ZERON_MCP_CALL_LIMIT_SECS":"55"},"name":"zeron"}'*) ;;
     *) exit 1 ;;
   esac
   emit '{"ev":"ready","agentId":"agent-1","model":"auto"}'

@@ -61,6 +61,18 @@ describe("notificationFor (desktop parity)", () => {
   it("a question on a dead (stale) session is not news", () => {
     expect(notificationFor(session("working", null), session("awaitingInput", null, NOW - 60_000), NOW)).toBeNull();
   });
+
+  // Liveness beats keep a long-awaiting row fresh on every reader without
+  // touching the stored `updatedAt`, so the stored "before" row ages while
+  // the run is very much alive and still asking.
+  it("an old stored stamp on the previous row is not a dead run", () => {
+    const askingForAWhile = session("awaitingInput", "t1", NOW - 10 * 60_000);
+    const askingStill = { ...session("awaitingInput", "t1"), fields: { ...session("awaitingInput", "t1").fields, runningSubagents: 1 } };
+    expect(notificationFor(askingForAWhile, askingStill, NOW)).toBeNull();
+    const workingForAWhile = session("working", null, NOW - 10 * 60_000);
+    expect(notificationFor(workingForAWhile, session("awaitingInput", null), NOW)).toBe("input");
+    expect(notificationFor(workingForAWhile, session("idle", "t2"), NOW)).toBe("done");
+  });
 });
 
 describe("chatForNotification", () => {

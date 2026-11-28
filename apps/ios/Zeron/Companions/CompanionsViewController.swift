@@ -1,15 +1,16 @@
 import UIKit
 
-/// Everything working alongside one session: the subagents its agent
+/// Everything alongside one session: its files, the subagents its agent
 /// spawned (live first), its side chats, and its terminals — each opens in
 /// place, and each section can start another. On iPhone it's a sheet over the
 /// session; beside it on iPad and the unfolded iPhone Duo, the inspector.
 final class CompanionsViewController: UIViewController, UICollectionViewDelegate {
     enum Section: Int, CaseIterable {
-        case agents, sideChats, terminals
+        case files, agents, sideChats, terminals
 
         var title: String {
             switch self {
+            case .files: "Files"
             case .agents: "Agents"
             case .sideChats: "Side chats"
             case .terminals: "Terminals"
@@ -23,6 +24,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
 
     private enum Item: Hashable {
         case header(Section)
+        case files
         case agent(String)
         /// A chat the session's agent delegated to, by its chat id.
         case delegated(String)
@@ -40,6 +42,10 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
     var openSideChat: ((String) -> Void)?
     /// Scroll to this section once loaded.
     var initialSection: Section?
+    /// The session's Files browser. Nil in the demo, which has no workspace.
+    var onOpenFiles: (() -> Void)? {
+        didSet { if isViewLoaded, dataSource != nil, onOpenFiles != nil { reload(animated: false) } }
+    }
     /// Put the inspector away (shown as a Close button while it's a sheet:
     /// the iPhone Duo folded with the panel open).
     var close: (() -> Void)?
@@ -72,7 +78,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         super.viewDidLoad()
         view.backgroundColor = inSheet ? .clear : Palette.background
         navigationItem.title = app.row(chatId)?.title ?? "Session"
-        navigationItem.subtitle = "Agents, side chats & terminals"
+        navigationItem.subtitle = "Files, agents, side chats & terminals"
         navigationItem.largeTitleDisplayMode = .never
         if inSheet {
             navigationItem.rightBarButtonItem = UIBarButtonItem(systemItem: .close, primaryAction: UIAction { [weak self] _ in
@@ -94,6 +100,9 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
 
         let header = UICollectionView.CellRegistration<CompanionHeaderCell, Section> { [weak self] cell, _, section in
             cell.configure(title: section.title, button: self?.headerButton(section))
+        }
+        let files = UICollectionView.CellRegistration<CompanionCell, Bool> { [weak self] cell, _, _ in
+            cell.configureFiles(subtitle: self?.filesSubtitle() ?? "")
         }
         let agent = UICollectionView.CellRegistration<CompanionCell, String> { [weak self] cell, _, id in
             guard let row = self?.agents[id] else { return }
@@ -121,6 +130,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         let empty = UICollectionView.CellRegistration<UICollectionViewListCell, Section> { cell, _, section in
             var c = UIListContentConfiguration.cell()
             c.text = switch section {
+            case .files: "This session's workspace"
             case .agents: "No subagents yet"
             case .sideChats: "Ask something on the side without derailing the main thread."
             case .terminals: "A shell on this session's computer, in its folder."
@@ -136,6 +146,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { cv, path, item in
             switch item {
             case let .header(s): cv.dequeueConfiguredReusableCell(using: header, for: path, item: s)
+            case .files: cv.dequeueConfiguredReusableCell(using: files, for: path, item: true)
             case let .agent(id): cv.dequeueConfiguredReusableCell(using: agent, for: path, item: id)
             case let .delegated(id): cv.dequeueConfiguredReusableCell(using: delegatedCell, for: path, item: id)
             case let .sideChat(id): cv.dequeueConfiguredReusableCell(using: side, for: path, item: id)
@@ -194,7 +205,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
     }
 
     private func headerButton(_ section: Section) -> UIButton? {
-        guard section != .agents else { return nil }
+        guard section == .sideChats || section == .terminals else { return nil }
         let button = UIButton(configuration: {
             var c = UIButton.Configuration.glass()
             c.image = UIImage(systemName: "plus", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .bold))
@@ -258,8 +269,13 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         changed += sides.filter { oldSides[$0.key] != $0.value }.map { .sideChat($0.key) }
         terminals = Dictionary(tabs.map { (ObjectIdentifier($0), $0) }, uniquingKeysWith: { a, _ in a })
         changed += tabs.map { .terminal(ObjectIdentifier($0)) }
+        if onOpenFiles != nil { changed.append(.files) }
 
         var s = NSDiffableDataSourceSnapshot<Section, Item>()
+        if onOpenFiles != nil {
+            s.appendSections([.files])
+            s.appendItems([.files], toSection: .files)
+        }
         if !ordered.isEmpty || !delegatedRows.isEmpty {
             s.appendSections([.agents])
             s.appendItems([.header(.agents)] + ordered.map { .agent($0.id) } + delegatedRows.compactMap { $0.chatId.map(Item.delegated) }, toSection: .agents)
@@ -283,7 +299,7 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         let asking = agentRows.filter { $0.asks && $0.state == .running }.count
         let running = agentRows.filter { $0.state == .running }.count
         navigationItem.subtitle = asking > 0 ? "\(asking) need\(asking == 1 ? "s" : "") you"
-            : running > 0 ? "\(running) agent\(running == 1 ? "" : "s") working" : "Agents, side chats & terminals"
+            : running > 0 ? "\(running) agent\(running == 1 ? "" : "s") working" : "Files, agents, side chats & terminals"
     }
 
     // MARK: Delegated subagents (their asks, Stop)
@@ -399,6 +415,8 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         guard let item = dataSource.itemIdentifier(for: indexPath) else { return }
         UISelectionFeedbackGenerator().selectionChanged()
         switch item {
+        case .files:
+            onOpenFiles?()
         case let .agent(id):
             guard let row = agents[id], let doc = row.docId else { return }
             open?(SubagentViewController(app: app, parentId: chatId, docId: doc, title: row.title, running: row.state == .running))
@@ -450,6 +468,14 @@ final class CompanionsViewController: UIViewController, UICollectionViewDelegate
         if case CoreError.HostUnavailable = error { return "Its computer isn't reachable right now" }
         if case CoreError.Unsupported = error { return "Its computer needs a newer Zeron to fork" }
         return "Couldn't fork this chat"
+    }
+
+    private func filesSubtitle() -> String {
+        let row = app.row(chatId)
+        let folder = row?.cwd.map { ($0 as NSString).lastPathComponent }.flatMap { $0.isEmpty ? nil : $0 }
+        let name = row?.project?.name ?? folder
+        let device = row?.deviceName ?? row.map { app.deviceName($0.deviceId) }
+        return [name, device].compactMap { $0 }.filter { !$0.isEmpty }.joined(separator: " · ")
     }
 
     private func reconfigure(_ item: Item) {
@@ -534,6 +560,23 @@ final class CompanionCell: UICollectionViewListCell {
         detail.font = Fonts.ui(.sans, TypeScale.size(13.5))
         detail.textColor = Palette.secondary
         trailing.font = Fonts.ui(.sansMedium, TypeScale.size(13))
+    }
+
+    func configureFiles(subtitle: String) {
+        accent = false
+        styleText()
+        tile.backgroundColor = Palette.chip
+        icon.image = UIImage(systemName: "folder", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        icon.tintColor = Palette.secondary
+        icon.isHidden = false
+        glyph.isHidden = true
+        title.text = "Files"
+        detail.text = subtitle.isEmpty ? "This session's workspace" : subtitle
+        trailing.text = nil
+        chevron.isHidden = false
+        accessibilityIdentifier = "session-files"
+        accessibilityLabel = "Files"
+        setNeedsLayout()
     }
 
     func configure(agent row: SubagentRow) {

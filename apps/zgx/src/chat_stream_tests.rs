@@ -72,3 +72,48 @@ fn a_text_part_that_begins_empty_shows_its_words_while_they_stream() {
     assert_eq!(json_of(&view.messages), before);
     assert_eq!(json_of(&view.draft)["part_text"], "Hello there");
 }
+
+/// A pull request the chat's agent names is the one its checkout's watch
+/// asks about (`pr_watch_load`): found as the transcript's frames come (a
+/// tool's output as a part patch, the reply whole), and the plugins told
+/// once, when it's new.
+#[test]
+fn a_pull_request_the_transcript_names_is_found_as_its_frames_come() {
+    use crate::pr_watch_load::{detected, on_change};
+    let (_app, view) = open_chat();
+    CHATS.with(|chats| chats.views.borrow_mut().push(Rc::downgrade(&view)));
+    assert_eq!(crate::chat::open_ids(), ["stream-chat"], "open: watched however quiet");
+    let told = Rc::new(Cell::new(0));
+    on_change({
+        let told = told.clone();
+        move || told.set(told.get() + 1)
+    });
+    let user = json!({ "id": "u", "role": "user", "createdAt": 1000,
+        "parts": [{ "id": "p", "kind": "text", "text": "Open a PR like https://github.com/acme/zeron/pull/4" }] });
+    let reply = json!({ "id": "a", "role": "assistant", "status": "streaming", "createdAt": 2000, "parts": [
+        { "kind": "tool", "id": "c1", "call": { "kind": "shell", "command": "gh pr create" }, "status": "running" },
+    ] });
+    view.heard_frame(json!({ "reset": [user, reply] }));
+    // Yours, quoted: the chat's until its agent names one.
+    assert_eq!(detected("stream-chat", Some("acme/zeron")).as_deref(), Some("https://github.com/acme/zeron/pull/4"));
+    assert_eq!(told.get(), 1);
+    let done = json!({ "kind": "tool", "id": "c1", "call": { "kind": "shell", "command": "gh pr create" }, "status": "done",
+        "output": "Creating pull request for zeron/x into main in acme/zeron\n\nhttps://github.com/acme/zeron/pull/90\n" });
+    view.heard_frame(json!({ "upsert": [], "remove": [], "append": [], "parts": [{ "entry": "a", "at": 0, "part": done.clone(), "len": 1 }], "count": 2 }));
+    assert_eq!(detected("stream-chat", Some("acme/zeron")).as_deref(), Some("https://github.com/acme/zeron/pull/90"));
+    assert_eq!(told.get(), 2);
+    // The reply finished, sent whole with the same address: nothing new.
+    let whole = json!({ "id": "a", "role": "assistant", "status": "done", "createdAt": 2000, "parts": [
+        done, { "kind": "text", "id": "t1", "text": "Opened [#90](https://github.com/acme/zeron/pull/90)." },
+    ] });
+    view.heard_frame(json!({ "upsert": [{ "after": "u", "entry": whole }], "remove": [], "append": [], "count": 2 }));
+    assert_eq!(told.get(), 2);
+    assert_eq!(detected("stream-chat", Some("other/repo")), None, "another repository's chat: not its pull request");
+    // Another chat in the view: the first's is still its own.
+    CHATS.with(|chats| chats.made("next-chat", json!({ "id": "next-chat" })));
+    view.open_chat(Some("next-chat".into()));
+    assert_eq!(told.get(), 3, "a chat opened: which are watched, again");
+    assert_eq!(crate::chat::open_ids(), ["next-chat"]);
+    assert_eq!(detected("next-chat", None), None);
+    assert_eq!(detected("stream-chat", None).as_deref(), Some("https://github.com/acme/zeron/pull/90"));
+}

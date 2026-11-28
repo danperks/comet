@@ -33,6 +33,10 @@ final class VoiceStageViewController: UIViewController {
     private let badge = UIView()
     private let bar = Glass.surface()
     private let controls = UIStackView()
+    /// First row of the call capsule. A second row appears only when this one
+    /// cannot fit the safe area (iPhone Duo's trailing vertical bar).
+    private let row = UIStackView()
+    private let overflow = UIStackView()
     private lazy var mute = Self.callButton(symbol: "mic.fill", tint: Palette.text, background: Palette.controlFill) { [weak self] in
         self?.voice.toggleMute()
     }
@@ -117,15 +121,28 @@ final class VoiceStageViewController: UIViewController {
         route.tintColor = Palette.text
         route.prioritizesVideoDevices = false
         routeWell.accessibilityLabel = "Audio output"
+        routeWell.accessibilityIdentifier = "voice-route"
+        close.accessibilityIdentifier = "voice-close"
         mute.accessibilityIdentifier = "voice-mute"
         end.accessibilityLabel = "End call"
         end.accessibilityIdentifier = "voice-end"
         retry.accessibilityIdentifier = "voice-retry"
-        controls.axis = .horizontal
-        controls.spacing = 14
+        controls.axis = .vertical
+        controls.spacing = 10
         controls.alignment = .center
         controls.translatesAutoresizingMaskIntoConstraints = false
-        for v in [mute, routeWell, end, retry, close] { controls.addArrangedSubview(v) }
+        row.axis = .horizontal
+        row.spacing = 14
+        row.alignment = .center
+        row.translatesAutoresizingMaskIntoConstraints = false
+        overflow.axis = .horizontal
+        overflow.spacing = 14
+        overflow.alignment = .center
+        overflow.translatesAutoresizingMaskIntoConstraints = false
+        overflow.isHidden = true
+        controls.addArrangedSubview(row)
+        controls.addArrangedSubview(overflow)
+        for v in [mute, routeWell, end, retry, close] { row.addArrangedSubview(v) }
         bar.contentView.addSubview(controls)
         bar.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(bar)
@@ -169,6 +186,8 @@ final class VoiceStageViewController: UIViewController {
             previousCaption.trailingAnchor.constraint(equalTo: caption.trailingAnchor),
 
             bar.centerXAnchor.constraint(equalTo: safe.centerXAnchor),
+            bar.leadingAnchor.constraint(greaterThanOrEqualTo: safe.leadingAnchor, constant: 8),
+            bar.trailingAnchor.constraint(lessThanOrEqualTo: safe.trailingAnchor, constant: -8),
             bar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -20),
             controls.topAnchor.constraint(equalTo: bar.contentView.topAnchor, constant: 10),
             controls.bottomAnchor.constraint(equalTo: bar.contentView.bottomAnchor, constant: -10),
@@ -191,6 +210,51 @@ final class VoiceStageViewController: UIViewController {
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         wallpaper.frame = CGRect(x: 0, y: 0, width: view.bounds.width, height: min(view.bounds.height * 0.72, 760))
+        reflowControlsIfNeeded()
+    }
+
+    /// Packs visible call controls into one row when they fit the safe area,
+    /// otherwise a second row. iPhone widths stay a single row.
+    private func reflowControlsIfNeeded() {
+        let all = [mute, routeWell, end, retry, close]
+        let buttons = all.filter { !$0.isHidden }
+        guard !buttons.isEmpty else { return }
+        let available = view.safeAreaLayoutGuide.layoutFrame.width - 36
+        guard available > 1 else { return }
+        let widths = buttons.map { $0.systemLayoutSizeFitting(UIView.layoutFittingCompressedSize).width }
+        let spacing: CGFloat = 14
+        let total = widths.reduce(0, +) + spacing * CGFloat(max(buttons.count - 1, 0))
+        let split: Int
+        if total <= available {
+            split = buttons.count
+        } else {
+            var used: CGFloat = 0
+            split = widths.firstIndex { w in
+                let next = used == 0 ? w : used + spacing + w
+                if next > available { return true }
+                used = next
+                return false
+            } ?? buttons.count
+        }
+        let firstCount = max(1, min(split, buttons.count))
+        let first = Array(buttons.prefix(firstCount))
+        let second = Array(buttons.dropFirst(firstCount))
+        let hidden = all.filter(\.isHidden)
+        let arranged = row.arrangedSubviews + overflow.arrangedSubviews
+        if arranged == first + second + hidden, overflow.isHidden == second.isEmpty { return }
+        for v in arranged { v.removeFromSuperview() }
+        for v in first { row.addArrangedSubview(v) }
+        for v in second { overflow.addArrangedSubview(v) }
+        for v in hidden { row.addArrangedSubview(v) }
+        overflow.isHidden = second.isEmpty
+    }
+
+    /// Test hook: show every call control, including the ended-state pills.
+    func showEveryControlForTest() {
+        for v in [mute, routeWell, end, retry, close] { v.isHidden = false }
+        view.setNeedsLayout()
+        view.layoutIfNeeded()
+        view.layoutIfNeeded()
     }
 
     @objc private func swipeDown() { dismiss(animated: true) }
@@ -235,6 +299,7 @@ final class VoiceStageViewController: UIViewController {
         let ended = !voice.live
         for v in [mute, routeWell, end] { v.isHidden = ended }
         for v in [retry, close] { v.isHidden = !ended }
+        view.setNeedsLayout()
         if shownMuted != voice.muted {
             shownMuted = voice.muted
             var config = mute.configuration
@@ -400,6 +465,16 @@ extension UIViewController {
             nav?.dismiss(animated: true)
         })
         (presentedViewController ?? self).present(nav, animated: true)
+    }
+
+    /// The session's ⋯ menu: start or open the call. Hidden when no host can run one.
+    func sessionVoiceMenuItems(app: AppModel) -> [UIMenuElement] {
+        let voice = app.voice
+        guard voice.live || voice.available else { return [] }
+        let title = voice.live ? "Voice call" : "Talk to Zeron"
+        return [UIAction(title: title, image: UIImage(systemName: "waveform")) { [weak self] _ in
+            self?.openVoice(app: app, source: nil)
+        }]
     }
 
     /// Long-press menu of a voice control: host and style for the next call.

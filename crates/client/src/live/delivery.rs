@@ -13,6 +13,21 @@ use crate::client::ClientInner;
 
 pub(crate) const JOB: &str = "viewer-delivery";
 const MAX_ACTIVE: usize = 8;
+/// Rows the scan saw but could not hand to a task (no registry row for the
+/// chat yet) are looked at again this often.
+const RESCAN: Duration = Duration::from_secs(2);
+/// Safety net between scans when nothing is waiting: enqueues
+/// (`delivery_wake`), tasks finishing and the network coming back drive the
+/// loop; this only covers a wake that was missed.
+const IDLE_TICK: Duration = Duration::from_secs(60);
+
+/// How long the discovery loop sleeps after a scan that left `skipped` rows
+/// unhandled. An empty queue (and a queue whose every row is in flight)
+/// idles until an event — the unconditional 500 ms poll used to cost
+/// ~80 ms of SQLite per 3 minutes on a phone doing nothing.
+pub(crate) fn wait_after(skipped: usize) -> Duration {
+    if skipped > 0 { RESCAN } else { IDLE_TICK }
+}
 
 pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: CancellationToken) {
     let weak = Arc::downgrade(inner);
@@ -20,6 +35,7 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
         let mut tasks = tokio::task::JoinSet::new();
         let mut active = HashSet::new();
         let mut after = String::new();
+        let mut online = zeron_sync::wake::subscribe_online();
         loop {
             let notified = wake.notified();
             while let Some(result) = tasks.try_join_next() {
@@ -34,6 +50,7 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
             }
             let Some(inner) = weak.upgrade() else { return };
             let Some(live) = inner.live() else { return };
+            let mut skipped = 0;
             // Preserve the scan cursor while full: wrapping here would let
             // the same first page reclaim every released slot.
             if active.len() < MAX_ACTIVE {
@@ -47,7 +64,11 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
                                 break;
                             }
                             after = chat.clone();
-                            if inner.workspace.chat(&chat).is_none() || !active.insert(chat.clone()) {
+                            if inner.workspace.chat(&chat).is_none() {
+                                skipped += 1;
+                                continue;
+                            }
+                            if !active.insert(chat.clone()) {
                                 continue;
                             }
                             let inner = Arc::downgrade(&inner);
@@ -66,10 +87,19 @@ pub(crate) fn start(inner: &Arc<ClientInner>, wake: Arc<Notify>, cancel: Cancell
                 }
             }
             drop(inner);
+            while online.try_recv().is_ok() {}
             tokio::select! {
                 _ = cancel.cancelled() => return,
                 _ = notified => {},
-                _ = tokio::time::sleep(Duration::from_millis(500)) => {},
+                // A finished (or timed-out) delivery frees its slot and may
+                // leave its chat pending: rescan at once.
+                Some(result) = tasks.join_next(), if !tasks.is_empty() => {
+                    if let Ok(chat) = result {
+                        active.remove(&chat);
+                    }
+                },
+                _ = online.recv() => {},
+                _ = tokio::time::sleep(wait_after(skipped)) => {},
             }
         }
     });
@@ -156,5 +186,24 @@ async fn deliver(weak: std::sync::Weak<ClientInner>, chat: &str) {
             return;
         }
         backoff = (backoff * 2).min(super::JOIN_RETRY_CAP);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// An empty queue, or one whose rows are all in flight, parks the loop
+    /// on its wakes; only rows it could not act on keep a (slow) rescan.
+    #[test]
+    fn delivery_discovery_idles_unless_rows_were_skipped() {
+        assert_eq!(wait_after(0), IDLE_TICK);
+        assert!(
+            IDLE_TICK >= Duration::from_secs(30),
+            "the idle safety tick must not be a poll"
+        );
+        assert_eq!(wait_after(1), RESCAN);
+        assert_eq!(wait_after(64), RESCAN);
+        assert!(RESCAN >= Duration::from_secs(1) && RESCAN < IDLE_TICK);
     }
 }

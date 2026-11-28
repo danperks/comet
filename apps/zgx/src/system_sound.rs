@@ -96,6 +96,16 @@ impl SystemSound {
         unsafe { AudioServicesPlaySystemSoundWithCompletion(self.0, (&raw const *completion).cast()) };
         wait.recv_timeout(WAIT).map_err(|_| "the system sound timed out".to_string())
     }
+
+    /// Forge (sound-pack): starts it and returns at once, for a sound kept
+    /// open (an interface cue, src/forge_sounds.rs): nothing is waited for,
+    /// and the sound outlives the call.
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn start(&self) {
+        // SAFETY: the id is live; a null completion is allowed (the block
+        // is `_Nullable`).
+        unsafe { AudioServicesPlaySystemSoundWithCompletion(self.0, std::ptr::null()) };
+    }
 }
 
 /// The file at `path`, played once, then the sound disposed. It returns once

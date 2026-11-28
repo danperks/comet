@@ -44,6 +44,8 @@ base64 = "0.22"
 # Cloud runner identity: Ed25519 device key (already in the tree via rustls).
 ring = "0.17"
 toml = "0.8"
+url = "2"
+psl = "2"
 libc.workspace = true
 gethostname.workspace = true
 tokio-util = { workspace = true, features = ["rt"] }
@@ -58,6 +60,14 @@ http-body-util = "0.1"
 zeron-plugin-guard.workspace = true
 ignore.workspace = true
 fff-search.workspace = true
+zeroize = "1"
+zeron-capture.workspace = true
+zeron-computer.workspace = true
+resvg = { version = "0.46", default-features = false }
+zeron-screen-wire.workspace = true
+quinn = { version = "0.11", default-features = false, features = ["runtime-tokio", "rustls-ring"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
+rcgen = "0.14"
 
 same-file = "1"
 tempfile.workspace = true

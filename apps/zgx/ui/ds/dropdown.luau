@@ -17,6 +17,7 @@ local Mark = require("@self/mark")
 local AgentMark = require("@self/agent_mark")
 local RollText = require("@self/roll_text")
 local FadeText = require("@self/fade_text")
+local Tooltip = require("@self/tooltip")
 local PrivateText = require("@self/private_text")
 local Avatar = require("@self/avatar")
 local Text = require("@self/text")
@@ -69,6 +70,8 @@ export type Item = {
 	-- over by the keys, its `description` saying why.
 	disabled: boolean?,
 }
+-- Forge: a flagged chip's label: its ink and what its tooltip says.
+export type Flag = { ink: string, tip: string }
 -- What a caller's own trigger is given: whether the panel is open, and how
 -- to open or close it. A submenu trigger forwards its hover, pointer-move,
 -- mount and press events so the hover corridor can keep it open across gaps
@@ -109,6 +112,9 @@ export type Props = {
 	detail: (string | Message | () -> string)?,
 	-- After the detail, at the trigger's end (the model chip's usage ring).
 	trail: Node?,
+	-- Forge: a chip's label in another ink, with a tooltip saying why, while
+	-- this gives them (the model chip of a chat locked to a fallback model).
+	flag: (() -> Flag?)?,
 	-- The label and detail roll only for a change made in the open panel; one
 	-- from elsewhere (another chat's own choice shown) is there at once.
 	roll_in_panel: boolean?,
@@ -959,24 +965,53 @@ return ui.component(function(props: Props): Node
 	-- out at its end rather than cutting to "…" (only while it overflows).
 	local label_node: Node
 	if tone == "chip" then
-		local clip, text = ui.ref(), ui.ref()
-		-- A row, so the text keeps its own width inside (a column would
-		-- stretch it to the box's, and nothing would overflow).
-		label_node = ui.row {
-			ref = clip,
-			-- (Lifted by a margin under it: the row stays centred, its words
-			-- a point up, nothing outside its clip.)
-			mb = TRIGGER[tone].lift,
-			min_w = 0,
-			items = "center",
-			max_w = CHIP_LABEL,
-			overflow = "hidden",
-			fade_x = function()
-				local over = (text.width or 0) > (clip.width or 0) + 0.5
-				return { 0, if over then CHIP_FADE else 0 }
-			end,
-			RollText { chosen, rolls = rolls, ref = text, shrink = 0, color = TRIGGER[tone].label },
-		}
+		-- (`flagged`: the label of a chip while it's flagged, in the flag's
+		-- ink under its tooltip. Forge.)
+		local function chip_label(flagged: (() -> Flag?)?): Node
+			local clip, text = ui.ref(), ui.ref()
+			-- A row, so the text keeps its own width inside (a column would
+			-- stretch it to the box's, and nothing would overflow).
+			return ui.row {
+				ref = clip,
+				-- (Lifted by a margin under it: the row stays centred, its words
+				-- a point up, nothing outside its clip.)
+				mb = TRIGGER[tone].lift,
+				min_w = 0,
+				items = "center",
+				max_w = CHIP_LABEL,
+				overflow = "hidden",
+				fade_x = function()
+					local over = (text.width or 0) > (clip.width or 0) + 0.5
+					return { 0, if over then CHIP_FADE else 0 }
+				end,
+				tooltip = if flagged
+					then Tooltip {
+						function(): string
+							local f = flagged()
+							return if f then f.tip else ""
+						end,
+					}
+					else nil,
+				RollText {
+					chosen,
+					rolls = rolls,
+					ref = text,
+					shrink = 0,
+					color = if flagged
+						then function(): string
+							local f = flagged()
+							return if f then f.ink else "$text.tertiary"
+						end
+						else TRIGGER[tone].label,
+				},
+			}
+		end
+		local flag = props.flag
+		label_node = if flag
+			then ui.show(function(): boolean
+				return flag() ~= nil
+			end, chip_label(flag), chip_label(nil))
+			else chip_label(nil)
 	else
 		label_node = FadeText { chosen, roll = true, rolls = rolls, color = TRIGGER[tone].label }
 	end

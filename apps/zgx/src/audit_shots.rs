@@ -119,6 +119,9 @@ fn take(shot: &Shot, out: &Path, scale: f32, dark: bool) -> Result<PathBuf, Stri
         crate::plugins::dev_plugins(&host);
         // (Agent visuals, run as a window runs them: ui/visuals_fixture.)
         crate::visuals::register(&host);
+        // (Forge: a link's chip in a draft, drawn as a window draws it;
+        // nothing fetched. ui/forge_link_previews_stub.)
+        crate::forge_link_previews::install_drawing(&host);
         host.shared("zgx.window.size", zgx_script::window_size_value(shot.size.0, shot.size.1));
         host
     })

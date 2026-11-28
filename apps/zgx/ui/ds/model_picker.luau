@@ -71,6 +71,10 @@ export type Account = {
 -- provider (Pi, OpenCode, Hermes): who they're with ("ChatGPT"), and, where
 -- Zeron can sign in to it, what adds one and what that does.
 export type AccountGroup = { name: string, add: string?, on_add: (() -> ())? }
+-- Forge: a chat kept on one model for good (Cursor's Opus safety filter moved
+-- it to Opus 4.8): the model (by value), its name, and why, for the chip's
+-- tooltip.
+export type Lock = { model: string, label: string, why: string }
 export type Props = {
 	-- The accounts of a model's agent (nil or none: no row, no ring), followed
 	-- as they change; for an agent with a login per model provider, its
@@ -100,6 +104,11 @@ export type Props = {
 	-- `effective_model_id` falls back to the agent's default, but never
 	-- written into `model` or `effort`, so it isn't sent as a pick.
 	default_model: (() -> string?)?,
+	-- Forge: while it gives one, the chat is locked to that model: it is the
+	-- one shown whatever `model` holds, under its own name; a pick of any
+	-- other is dropped, the other rows are dimmed, and the chip is tinted
+	-- under a tooltip saying why (the GPUI app's pickers/opus_lock.rs).
+	lock: (() -> Lock?)?,
 	-- The agents and their models: lists, or states or functions of them
 	-- (a catalog that arrives or changes, followed in place: the tabs and
 	-- rows come and go, the picker stays).
@@ -180,8 +189,17 @@ return ui.component(function(props: Props): Node
 		end
 		return out
 	end)
-	-- The model shown: the one chosen, else what runs without one.
+	-- Forge: the lock, if the chat is under one.
+	local function lock(): Lock?
+		return if props.lock then props.lock() else nil
+	end
+	-- The model shown: the one chosen, else what runs without one. (A locked
+	-- chat's: the one it is locked to.)
 	local function shown_id(): string?
+		local held = lock()
+		if held then
+			return held.model
+		end
 		local v = props.model:get()
 		if v == nil and props.default_model then
 			return props.default_model()
@@ -236,6 +254,11 @@ return ui.component(function(props: Props): Node
 	-- The chosen model's name when the catalog can't say it, or what runs
 	-- when none is chosen (nil: the catalog says it, or no one can).
 	local function named(): string?
+		-- (Forge: a locked chat's model under the lock's own name.)
+		local held = lock()
+		if held and held.label ~= "" then
+			return held.label
+		end
 		if current() ~= nil or not props.model_label then
 			return nil
 		end
@@ -326,9 +349,12 @@ return ui.component(function(props: Props): Node
 		local out: { Dropdown.Item } = {}
 		local by_agent = agents:get()
 		local models = read(props.models) :: { Model }
+		-- (Forge: under a lock, every other model is out of reach.)
+		local held = lock()
 		for _, m in models do
 			local agent = by_agent[m.harness]
 			table.insert(out, {
+				disabled = held ~= nil and m.value ~= held.model,
 				value = m.value,
 				label = m.label,
 				mark = if agent then agent.mark else nil,
@@ -845,6 +871,13 @@ return ui.component(function(props: Props): Node
 			local agent = chosen_agent()
 			return if agent and not agent.icon then agent.mark else nil
 		end,
+		-- (Forge: a locked chat's chip, tinted, saying why.)
+		flag = if props.lock
+			then function(): Dropdown.Flag?
+				local held = lock()
+				return if held then { ink = "$warning", tip = held.why } else nil
+			end
+			else nil,
 		value = shown_model,
 		items = items :: any,
 		tone = props.tone or "chip",
@@ -913,6 +946,11 @@ return ui.component(function(props: Props): Node
 		end,
 		keep_open = true,
 		on_choose = function(v: string)
+			-- (Forge: a locked chat keeps its model; any other pick is dropped.)
+			local held = lock()
+			if held and v ~= held.model then
+				return
+			end
 			props.model:set(v)
 			expanded:set(false)
 			tab:set(nil)

@@ -5,6 +5,8 @@
 //! one writer task so frames never interleave. The one notification the server
 //! sends on its own, `notifications/tools/list_changed` (when the engine's
 //! plugin tools change), goes through the same writer.
+//! The client's first notification also tells the engine its agent is
+//! connected.
 //!
 //! The server must outlive anything its client sends: a client never restarts
 //! a stdio server that exits (its agent loses the tools for the session), so
@@ -41,8 +43,13 @@ work to, on any connected provider (not only your own); and message, wait on, re
 answer them, on any of the person's devices. `run_command` runs shell commands on any online \
 device as your own shell tool does here. Chats are named by id, unique id prefix, or exact \
 title; `whoami` gives yours. \
-For parallel work, start every chat before waiting on any: `create_chats` or `send_messages` \
-(or `wait: false`, then `wait_for_turn`).\n\
+Replies come to you: when a chat you messaged (or created with a prompt) ends its turn, Zeron \
+delivers its last message to you as a new message (`reply: push`, the default from a chat). So \
+after delegating, carry on with other work or end your turn; do not poll `get_chat`, block in \
+`wait_for_turn`, or run a shell sleep to wait. For a quick question whose answer you need \
+first, use `reply: wait` (or `wait: true`). To wait on chats you did not just message, `sleep` \
+with `untilChats` wakes you when one ends a turn. \
+For parallel work, start every chat before waiting on any: `create_chats` or `send_messages`.\n\
 \n\
 Where `show_visual` is offered and a chart, table, diagram, dashboard, or 3D view would say \
 more than prose, show one with it before your final reply, and don't restate it there. Show \
@@ -205,7 +212,7 @@ fn spawn_tool_list_watch(
 
 /// Classify one inbound message. Requests are answered asynchronously via
 /// `out`; an immediate `Some` is a synchronous error reply.
-fn route(
+pub(crate) fn route(
     tools: &Arc<Tools>,
     message: Value,
     out: &mpsc::Sender<String>,
@@ -261,6 +268,9 @@ fn route(
         }
         (None, Some(method)) => {
             tracing::debug!(method, "mcp: notification");
+            if method == "notifications/initialized" {
+                crate::agent_tools::agent_connected(tools);
+            }
             None
         }
         // A response to a server-initiated request: we never send any.
@@ -296,12 +306,27 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
                         "name": "zeron",
                         "version": env!("CARGO_PKG_VERSION"),
                     },
-                    "instructions": instructions(tools.waits_on_background(), tools.side_chats_only(), tools.delegation()),
+                    // Ours go right after the base text, ahead of the side-chat rule.
+                    "instructions": instructions(
+                        tools.waits_on_background(),
+                        tools.side_chats_only(),
+                        tools.delegation(),
+                    )
+                    .replacen(
+                        INSTRUCTIONS,
+                        &crate::agent_tools::instructions(tools, INSTRUCTIONS),
+                        1,
+                    ),
                 }),
             )
         }
         "ping" => ok_response(id, json!({})),
-        "tools/list" => ok_response(id, json!({ "tools": tools.list_all().await })),
+        "tools/list" => {
+            crate::agent_tools::recheck_coordinator(tools).await;
+            let listed = tools.list_all().await;
+            crate::agent_tools::agent_connected(tools);
+            ok_response(id, json!({ "tools": listed }))
+        }
         "tools/call" => {
             let Some(name) = params.get("name").and_then(Value::as_str) else {
                 return error_response(id, INVALID_PARAMS, "tools/call needs a tool name");
@@ -316,11 +341,11 @@ pub async fn handle_request(tools: &Tools, id: Value, method: &str, params: Valu
             match tools.call(name, arguments).await {
                 Ok(value) => ok_response(
                     id,
-                    json!({
+                    crate::agent_tools::lift_images(json!({
                         "content": [{ "type": "text", "text": pretty(&value) }],
                         "structuredContent": wrap_structured(value),
                         "isError": false,
-                    }),
+                    })),
                 ),
                 Err(message) => ok_response(
                     id,

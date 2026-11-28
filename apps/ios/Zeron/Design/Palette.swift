@@ -111,11 +111,14 @@ extension UIColor {
 }
 
 /// Dynamic Type for fixed-height UI: one factor per content size category
-/// (rows stay fixed-height, so lists still skip self-sizing).
+/// (rows stay fixed-height, so lists still skip self-sizing). The floor
+/// reaches the smallest setting (body 14pt of 17); the ceiling keeps fixed
+/// chrome from overflowing at accessibility sizes.
 enum TypeScale {
     static var factor: CGFloat {
-        min(1.6, max(0.85, UIFontMetrics(forTextStyle: .body).scaledValue(for: 17) / 17))
+        min(1.6, max(0.8, UIFontMetrics(forTextStyle: .body).scaledValue(for: 17) / 17))
     }
 
-    static func size(_ base: CGFloat) -> CGFloat { (base * factor).rounded(.toNearestOrAwayFromZero) }
+    /// Half-point steps keep half-point base sizes exact at the default.
+    static func size(_ base: CGFloat) -> CGFloat { ((base * factor) * 2).rounded(.toNearestOrAwayFromZero) / 2 }
 }

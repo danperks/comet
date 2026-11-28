@@ -245,7 +245,7 @@ impl Palette {
 
 /// This machine's fonts: what the renderer measures text with (it loads
 /// the system's), so what is drawn fits the boxes it laid out.
-fn fonts() -> Arc<usvg::fontdb::Database> {
+pub(crate) fn fonts() -> Arc<usvg::fontdb::Database> {
     static FONTS: OnceLock<Arc<usvg::fontdb::Database>> = OnceLock::new();
     FONTS
         .get_or_init(|| {

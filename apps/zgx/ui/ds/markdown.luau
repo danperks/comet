@@ -50,11 +50,15 @@ local Math = require("@self/math")
 local Mermaid = require("@self/mermaid")
 local MarkdownFind = require("@self/markdown_find")
 local AttachmentMentions = require("@self/attachment_mentions")
+-- Forge: a pull request link's glyph.
+local PrGlyph = require("@self/forge_pr_glyph")
 local locale = require("@self/locale")
 local look = require("@self/look")
 
 -- A link's context menu entry (ds/links, ds/context_menu's).
 export type LinkEntry = Links.Entry
+-- What a page says a link is (`link_chip`).
+export type LinkChip = { file: boolean?, skill: string?, pr: string? }
 export type Props = {
 	veil: boolean?,
 	veil_seed: boolean?,
@@ -84,8 +88,10 @@ export type Props = {
 	link_menu: ((target: string) -> { Links.Entry }?)?,
 	-- What a link is drawn as, rather than as a link: one of the chat's
 	-- files (`file`: the chip a prompt's mention is), or one of its agent's
-	-- skills (`skill`, its name: the chip a picked skill is). Nil: a link.
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	-- skills (`skill`, its name: the chip a picked skill is). Forge: a pull
+	-- request's (`pr`, its state) stays a link, its state's glyph before
+	-- it. Nil: a link.
+	link_chip: ((target: string) -> LinkChip?)?,
 	-- What the message carries, by name (a sent prompt's: its files,
 	-- pictures, quotes, chats…): an "(attachment: <name>)" in its words
 	-- naming one of them is drawn as that one's chip. (Only a prompt's:
@@ -400,7 +406,7 @@ type Ctx = {
 	image_size: ((src: string) -> (number?, number?))?,
 	open: ((target: string) -> ())?,
 	link_menu: ((target: string) -> { Links.Entry }?)?,
-	link_chip: ((target: string) -> { file: boolean?, skill: string? }?)?,
+	link_chip: ((target: string) -> LinkChip?)?,
 	attached: { [string]: { kind: string, icon: string? } }?,
 	task: ((k: number, done: boolean) -> ())?,
 	tasks: { [any]: number },
@@ -828,6 +834,9 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 			table.insert(props, ui.span(rest))
 		end
 	end
+	-- The link the run before belonged to (Forge: a pull request's glyph is
+	-- before its link's first run only).
+	local linked: string? = nil
 	for _, run in list do
 		-- A picture among the words, not drawn as one (a reply's that it can
 		-- show are: `block`'s paragraph): the link it is, by its alt or its
@@ -867,7 +876,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 		-- (What the page says a link is: one of the chat's files, or one of
 		-- its agent's skills.)
 		local pending = r.a == PENDING_LINK
-		local chip = if r.a and not pending and ctx and ctx.link_chip and not opens(r.a) then ctx.link_chip(r.a) else nil
+		local chip = if r.a and not pending and ctx and ctx.link_chip and (not opens(r.a) or PrGlyph.names(r.a)) then ctx.link_chip(r.a) else nil
 		local named = (r :: any).attached
 		if named and ctx and ctx.attached and ctx.attached[named] then
 			attachment_chip(span, named, ctx.attached[named])
@@ -900,6 +909,10 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 					or (chip and chip.file)
 				then
 					mention_chip(span, r.a, r.x)
+				elseif chip and chip.pr and r.a ~= linked then
+					-- A pull request's link: its state's glyph before its words,
+					-- once (a label in several runs, `[**#12**](…)`, is one link).
+					span.icon = PrGlyph.icon(chip.pr, if ctx then ctx.small else nil)
 				end
 				local target = r.a
 				local open = if ctx then ctx.open else nil
@@ -939,6 +952,7 @@ local function runs_now(list: { MarkdownRun }, style: { [string]: any }?, ctx: C
 				end
 			end
 		end
+		linked = r.a
 		if r.img then
 			pos += #MarkdownFind.PICTURE
 			table.insert(props, ui.span(span))
@@ -970,9 +984,10 @@ local TABLE_FLOOR = 144
 local TABLE_SHARE = 40
 
 -- A run of words, its links that the page may draw as chips (a reply's
--- link to a file of the chat's, to one of its agent's skills: `link_chip`)
--- built again when what the page says of them changes (the chat's skills
--- read after it showed), so it's the same as if they'd been known first.
+-- link to a file of the chat's, to one of its agent's skills, to a pull
+-- request: `link_chip`) built again when what the page says of them
+-- changes (the chat's skills read after it showed, a pull request's state
+-- heard or changed), so it's the same as if they'd been known first.
 -- Words with none of those links: built once.
 local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?, veil_id: string?): Node
 	local asked = if ctx then ctx.link_chip else nil
@@ -980,8 +995,9 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 		return runs_now(list, style, ctx, veil_id)
 	end
 	local targets: { string } = {}
-	for _, r in list do
-		if r.a and r.a ~= PENDING_LINK and not opens(r.a) and not string.match(r.a, "^zeron%-") then
+	-- (As they'll be drawn: an address written bare is a link too.)
+	for _, r in autolinked(list) do
+		if r.a and r.a ~= PENDING_LINK and not string.match(r.a, "^zeron%-") and (not opens(r.a) or PrGlyph.names(r.a)) then
 			table.insert(targets, r.a)
 		end
 	end
@@ -992,7 +1008,7 @@ local function runs(list: { MarkdownRun }, style: { [string]: any }?, ctx: Ctx?,
 		local says: { string } = {}
 		for _, target in targets do
 			local chip = asked(target)
-			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` else "f")
+			table.insert(says, if chip == nil then "-" elseif chip.skill then `s:{chip.skill}` elseif chip.pr then `p:{chip.pr}` else "f")
 		end
 		return table.concat(says, "|")
 	end, function(): Node

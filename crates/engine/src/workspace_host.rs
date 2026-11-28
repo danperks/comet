@@ -36,6 +36,12 @@ use crate::doc_host::EdgeConfig;
 use crate::http_error::describe_http_error;
 use crate::{EngineError, now_ms};
 
+mod agent_notify;
+mod chat_workspace;
+pub(crate) mod density;
+pub(crate) mod forge_prs;
+pub(crate) mod session_list;
+
 /// Legacy Loro workspace snapshot row — now only read once, as the migration
 /// source for the registry seed. Kept on disk for rollback.
 pub const WORKSPACE_DOC_ID: &str = "workspace2";
@@ -221,6 +227,7 @@ struct WorkspaceHostInner {
     devices_tx: watch::Sender<Vec<Device>>,
     sessions_tx: watch::Sender<Vec<Session>>,
     spaces_tx: watch::Sender<Vec<Space>>,
+    agents_tx: watch::Sender<Vec<zeron_proto::agents::AgentRow>>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     room: Mutex<Option<Arc<RegistryClient>>>,
     /// [`WorkspaceHost::registry_synced`], published when it changes so
@@ -322,6 +329,27 @@ pub struct StoredHarnessSession {
     /// The harness that minted `session_id`. `None` on rows that predate
     /// the tag.
     pub harness: Option<HarnessId>,
+}
+
+/// Outcome of [`WorkspaceHost::retire_stale_space`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SpaceRetirement {
+    /// The space is gone; these chats were detached and archived.
+    Retired(Vec<String>),
+    /// No such space.
+    Missing,
+    /// The space was left in place.
+    Kept(SpaceKeptReason),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpaceKeptReason {
+    /// Another device owns the space.
+    OtherOwner,
+    /// Another device hosts one of its chats.
+    ForeignChats,
+    /// One of its chats is working or waiting for input.
+    ActiveChats,
 }
 
 #[derive(Clone)]
@@ -434,6 +462,7 @@ impl WorkspaceHost {
         let (devices_tx, _) = watch::channel(state.devices);
         let (sessions_tx, _) = watch::channel(state.sessions);
         let (spaces_tx, _) = watch::channel(state.spaces);
+        let (agents_tx, _) = watch::channel(doc.agents());
         let preferences = doc.sidebar_preferences();
         let (sidebar_preferences_tx, _) = watch::channel(SidebarPreferencesState {
             revision: 0,
@@ -459,6 +488,7 @@ impl WorkspaceHost {
                 devices_tx,
                 sessions_tx,
                 spaces_tx,
+                agents_tx,
                 sidebar_preferences_tx,
                 room: Mutex::new(None),
                 registry_synced_tx: watch::Sender::new(edge_less),
@@ -897,6 +927,105 @@ impl WorkspaceHost {
         self.inner.spaces_tx.subscribe()
     }
 
+    // ── agents (zeron_proto::agents) ────────────────────────────────────────
+
+    pub fn watch_agents(&self) -> watch::Receiver<Vec<zeron_proto::agents::AgentRow>> {
+        self.inner.agents_tx.subscribe()
+    }
+
+    pub fn agents(&self) -> Vec<zeron_proto::agents::AgentRow> {
+        self.read(|doc| doc.agents())
+    }
+
+    pub fn agent(&self, id: &str) -> Option<zeron_proto::agents::AgentRow> {
+        self.read(|doc| doc.agent(id))
+    }
+
+    pub fn upsert_agent(&self, agent: &zeron_proto::agents::AgentRow) -> Result<(), EngineError> {
+        Ok(self.mutate(|doc| doc.upsert_agent(agent))?)
+    }
+
+    pub fn update_agent(
+        &self,
+        id: &str,
+        patch: &zeron_proto::agents::AgentPatch,
+    ) -> Result<(), EngineError> {
+        Ok(self.mutate(|doc| doc.update_agent(id, patch))?)
+    }
+
+    /// Repair the Agents this device hosts whose state disagrees with their
+    /// coordinator chat ([`RegistryDoc::reconcile_agent_states`]). The
+    /// comparison and the write happen under one registry lock: the watch
+    /// channels publish Agents and chats separately, and a reader between
+    /// the two would undo the very archive or restore it is reacting to.
+    pub fn reconcile_agent_states(&self) -> Result<Vec<zeron_doc::AgentStateRepair>, EngineError> {
+        let repairs = lock(&self.inner.reg).reconcile_agent_states(&self.inner.config.device_id)?;
+        if !repairs.is_empty() {
+            self.inner.bump_changed();
+            if let Some(room) = lock(&self.inner.room).as_ref() {
+                room.nudge();
+            }
+        }
+        Ok(repairs)
+    }
+
+    /// Retitle the coordinator chats of the Agents this device hosts whose
+    /// title is not the Agent's name ([`RegistryDoc::reconcile_agent_names`]),
+    /// under one registry lock like the state repair above.
+    pub fn reconcile_agent_names(&self) -> Result<Vec<zeron_doc::AgentNameRepair>, EngineError> {
+        let repairs = lock(&self.inner.reg).reconcile_agent_names(&self.inner.config.device_id)?;
+        if !repairs.is_empty() {
+            self.inner.bump_changed();
+            if let Some(room) = lock(&self.inner.room).as_ref() {
+                room.nudge();
+            }
+        }
+        Ok(repairs)
+    }
+
+    pub fn set_agent_home(&self, id: &str, home: &str) {
+        self.mutate(|doc| doc.set_agent_home(id, home));
+    }
+
+    /// Point an Agent at a new coordinator chat without rewriting its settings.
+    pub fn set_agent_chat(&self, id: &str, chat_id: &str) {
+        self.mutate(|doc| doc.set_agent_chat(id, chat_id));
+    }
+
+    /// Record a coordinator chat this Agent no longer uses.
+    pub fn note_retired_coordinator(&self, id: &str, previous_chat_id: &str) {
+        self.mutate(|doc| doc.note_retired_coordinator(id, previous_chat_id));
+    }
+
+    /// Move every chat whose parent is `from_parent` under `to_parent`.
+    /// One publish, so the sidebar does not briefly show them as top-level.
+    pub fn reparent_chats(&self, from_parent: &str, to_parent: &str) -> Result<usize, EngineError> {
+        let ids: Vec<String> = self
+            .read_chats()?
+            .into_iter()
+            .filter(|chat| chat.parent_chat_id.as_deref() == Some(from_parent))
+            .map(|chat| chat.id)
+            .collect();
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        self.mutate(|doc| {
+            for id in &ids {
+                doc.set_chat_parent(id, Some(to_parent))?;
+            }
+            Ok::<_, zeron_doc::DocError>(())
+        })?;
+        Ok(ids.len())
+    }
+
+    pub fn set_agent_open_questions(&self, id: &str, count: u32) {
+        self.mutate(|doc| doc.set_agent_open_questions(id, count));
+    }
+
+    pub fn delete_agent(&self, id: &str) {
+        self.mutate(|doc| doc.delete_agent(id));
+    }
+
     pub fn watch_sidebar_preferences(&self) -> watch::Receiver<SidebarPreferencesState> {
         self.inner.sidebar_preferences_tx.subscribe()
     }
@@ -1059,13 +1188,14 @@ impl WorkspaceHost {
     // ── host-side row writes ────────────────────────────────────────────────
 
     /// Sidebar freshness on message persist: preview = first 120 chars of the last
-    /// message's text. Claims the row first so a pre-workspace chat gains one.
-    pub fn note_message(&self, chat_id: &str, text: &str) {
+    /// message's text, tagged with who wrote it (`view::live_activity` shows
+    /// only replies). Claims the row first so a pre-workspace chat gains one.
+    pub fn note_message(&self, chat_id: &str, text: &str, role: zeron_proto::MessageAuthor) {
         // Annotation tokens carry their element as hex; previews read the label.
         let text = zeron_proto::annotation::annotation_display(text);
         let preview: String = text.chars().take(120).collect();
         let result = self.claim_chat(chat_id, None).and_then(|_| {
-            self.mutate(|doc| doc.set_chat_last_message(chat_id, &preview, Utc::now()))
+            self.mutate(|doc| doc.set_chat_last_message(chat_id, &preview, role, Utc::now()))
                 .map_err(EngineError::from)
         });
         if let Err(err) = result {
@@ -1129,6 +1259,63 @@ impl WorkspaceHost {
         }
         if let Err(err) = self.mutate(|doc| doc.upsert_session(session)) {
             tracing::warn!(chat = %session.chat_id, error = %err, "registry session write failed");
+        }
+    }
+
+    /// Liveness heartbeat for this device's running sessions: rows whose
+    /// only change since their last publish is `updated_at`. One small
+    /// `live` frame (chat ids + one timestamp) replaces N full-row upserts —
+    /// each of which would carry every field plus a clock per field, be
+    /// persisted by the room, and fan out to every phone.
+    ///
+    /// The beat is ephemeral: the room keeps it in memory and peers move
+    /// only `updatedAt` on their replica ([`RegistryDoc::apply_liveness`]).
+    /// The row itself is rewritten only when a field actually changes
+    /// ([`Self::record_session`]).
+    ///
+    /// Returns `false` when the room predates liveness beats (or no room is
+    /// attached yet while one is configured): the caller then falls back to
+    /// row writes, so an old edge keeps seeing heartbeats as before. A
+    /// local-only host has nobody to tell and only moves its own replica.
+    pub fn beat_sessions(&self, at: chrono::DateTime<Utc>, chats: &[String]) -> bool {
+        if chats.is_empty() {
+            return true;
+        }
+        let at_ms = at.timestamp_millis();
+        let device = self.inner.config.device_id.clone();
+        if !self.inner.config.local_only {
+            let supported = lock(&self.inner.room)
+                .as_ref()
+                .is_some_and(|room| room.supports_liveness());
+            if !supported {
+                return false;
+            }
+        }
+        // Own replica first, so the local snapshot and the lists this host
+        // derives (sidebar, MCP) agree with what peers will see.
+        let moved = lock(&self.inner.reg).apply_liveness(&device, at_ms, chats);
+        if moved {
+            self.inner.publish();
+        }
+        if let Some(room) = lock(&self.inner.room).as_ref() {
+            room.set_liveness(at_ms, chats.to_vec());
+        }
+        true
+    }
+
+    /// Publish the chat2 head this host has applied for `chat_id` on its
+    /// chat row (`headSeq`), so viewers can tell a stale local copy without
+    /// opening the room. Monotonic; nothing is written (and nothing
+    /// re-derives) when the row already carries `head_seq` or more.
+    pub fn record_chat_head(&self, chat_id: &str, head_seq: u64) {
+        if self
+            .read(|doc| doc.chat_head(chat_id))
+            .is_some_and(|current| current >= head_seq)
+        {
+            return;
+        }
+        if let Err(err) = self.mutate(|doc| doc.set_chat_head(chat_id, head_seq)) {
+            tracing::warn!(chat = %chat_id, error = %err, "registry chat head write failed");
         }
     }
 
@@ -1236,7 +1423,9 @@ impl WorkspaceHost {
                 checkout_id: None,
                 source_context: None,
                 config,
+                next_config: None,
                 last_message_preview: None,
+                last_message_author: None,
                 last_message_at: None,
                 created_at: Utc::now(),
                 harness_session_id: None,
@@ -1374,6 +1563,43 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.delete_space(space_id))?)
     }
 
+    /// Owner-side cleanup of a project whose folder is gone (SpacesSync):
+    /// removes the space and keeps its chats, detached and archived. Leaves
+    /// the space alone when another device owns it, when another device
+    /// hosts one of its chats (writer discipline), or while one of its
+    /// chats is working or waiting for input.
+    pub fn retire_stale_space(&self, space_id: &str) -> Result<SpaceRetirement, EngineError> {
+        let device_id = &self.inner.config.device_id;
+        let Some(space) = self.read(|doc| doc.space(space_id))? else {
+            return Ok(SpaceRetirement::Missing);
+        };
+        if &space.device_id != device_id {
+            return Ok(SpaceRetirement::Kept(SpaceKeptReason::OtherOwner));
+        }
+        let chats: Vec<Chat> = self
+            .read(|doc| doc.read_chats())?
+            .into_iter()
+            .filter(|chat| chat.space_id.as_deref() == Some(space_id))
+            .collect();
+        if chats.iter().any(|chat| &chat.device_id != device_id) {
+            return Ok(SpaceRetirement::Kept(SpaceKeptReason::ForeignChats));
+        }
+        let active = self
+            .read(|doc| doc.read_sessions())?
+            .into_iter()
+            .any(|session| {
+                matches!(
+                    session.status,
+                    zeron_proto::SessionStatus::Working | zeron_proto::SessionStatus::AwaitingInput
+                ) && chats.iter().any(|chat| chat.id == session.chat_id)
+            });
+        if active {
+            return Ok(SpaceRetirement::Kept(SpaceKeptReason::ActiveChats));
+        }
+        let retired = self.mutate(|doc| doc.retire_space(space_id))?;
+        Ok(SpaceRetirement::Retired(retired.chat_ids))
+    }
+
     /// A chat put to sleep until `until` (any device; `None` wakes it).
     pub fn set_chat_sleep(
         &self,
@@ -1488,6 +1714,16 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.rename_chat(chat_id, title))?)
     }
 
+    /// Rename a chat as the user does: an Agent's coordinator chat takes the
+    /// Agent's name with it ([`RegistryDoc::rename_chat_with_agent`]), and
+    /// the name is held to what an Agent may be called.
+    pub fn rename_chat_with_agent(&self, chat_id: &str, title: &str) -> Result<bool, EngineError> {
+        if self.agents().iter().any(|agent| agent.chat_id == chat_id) {
+            zeron_proto::agents::validate_name(title).map_err(EngineError::Other)?;
+        }
+        Ok(self.mutate(|doc| doc.rename_chat_with_agent(chat_id, title))?)
+    }
+
     /// Backdate a chat's activity timestamps (epoch ms). Returns false when
     /// the chat doesn't exist.
     pub fn set_chat_activity(
@@ -1527,6 +1763,18 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.set_chat_room_gen(chat_id, room_gen))?)
     }
 
+    /// Archive or restore a chat and, when it is an Agent's coordinator, the
+    /// Agent with it ([`RegistryDoc::set_chat_archived_with_agent`]).
+    pub fn set_chat_archived_with_agent(
+        &self,
+        chat_id: &str,
+        archived: bool,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_archived_with_agent(chat_id, archived))?)
+    }
+
+    /// Archive or restore the chat row alone (an Agent's previous coordinator
+    /// after a refresh; anything that is not a coordinator).
     pub fn set_chat_archived(&self, chat_id: &str, archived: bool) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_archived(chat_id, archived))?)
     }
@@ -1536,6 +1784,28 @@ impl WorkspaceHost {
     /// when the chat doesn't exist.
     pub fn set_chat_config(&self, chat_id: &str, config: &ChatConfig) -> Result<bool, EngineError> {
         Ok(self.mutate(|doc| doc.set_chat_config(chat_id, config))?)
+    }
+
+    /// The config the chat's next user turn runs with (a pick made while a
+    /// turn ran); `None` withdraws it. Returns false when the chat doesn't
+    /// exist.
+    pub fn set_chat_next_config(
+        &self,
+        chat_id: &str,
+        config: Option<&ChatConfig>,
+    ) -> Result<bool, EngineError> {
+        Ok(self.mutate(|doc| doc.set_chat_next_config(chat_id, config))?)
+    }
+
+    /// Promote the chat's pending next-turn config to its config, returning
+    /// it; `None` when nothing was pending (no write, no change event: this
+    /// runs on every turn start).
+    pub fn apply_chat_next_config(&self, chat_id: &str) -> Result<Option<ChatConfig>, EngineError> {
+        let pending = self.read(|doc| doc.chat(chat_id))?.is_some_and(|chat| chat.next_config.is_some());
+        if !pending {
+            return Ok(None);
+        }
+        Ok(self.mutate(|doc| doc.apply_chat_next_config(chat_id))?)
     }
 
     /// Tombstone: removes the chats (and session-status) row; the per-chat session
@@ -1626,6 +1896,9 @@ impl WorkspaceHostInner {
             }
             Ok(zeron_sync::RegistryEvent::Applied) => self.bump_changed(),
             Ok(zeron_sync::RegistryEvent::Presence) => self.publish_presence(),
+            // Ephemera: republish the lists a beat moved (session rows), but
+            // don't mark the registry changed (no snapshot, no ops).
+            Ok(zeron_sync::RegistryEvent::Liveness) => self.publish(),
             Ok(zeron_sync::RegistryEvent::Disconnected) => {}
             // Events were dropped (the pump fell behind): any of them may
             // have been an applied frame, and a presence frame no longer
@@ -1710,10 +1983,12 @@ impl WorkspaceHostInner {
             Err(error) => tracing::warn!(%error, "sidebar pin cleanup failed"),
         }
         self.publish_sidebar_preferences(&doc, registry_synced);
-        drop(doc);
         let mut failed = false;
         // Retain the latest value even with no subscribers, but don't wake
         // every list for unrelated registry/presence changes.
+        // Chats before Agents, both under the lock: an Agent and its
+        // coordinator chat archive in one write, and a reader between the
+        // two sends must not see the Agent's new state beside the old chat.
         match chats {
             Some(Ok(chats)) => publish_if_changed(&self.chats_tx, chats),
             Some(Err(err)) => {
@@ -1722,6 +1997,8 @@ impl WorkspaceHostInner {
             }
             None => {}
         }
+        publish_if_changed(&self.agents_tx, doc.agents());
+        drop(doc);
         match devices {
             Some(Ok(mut devices)) => {
                 self.overlay_presence(&mut devices);

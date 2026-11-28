@@ -278,6 +278,11 @@ impl WorkspaceDoc {
             "lastMessagePreview",
             chat.last_message_preview.as_deref(),
         )?;
+        set_opt_str(
+            &row,
+            "lastMessageAuthor",
+            chat.last_message_author.map(zeron_proto::MessageAuthor::as_str),
+        )?;
         set_opt_ms(&row, "lastMessageAt", chat.last_message_at)?;
         row.insert("createdAt", chat.created_at.timestamp_millis())?;
         // Preserved on full-row upserts (set_chat_activity/set_chat_host read →
@@ -454,18 +459,20 @@ impl WorkspaceDoc {
         Ok(true)
     }
 
-    /// Host-side sidebar freshness: preview + timestamp of the latest message.
-    /// `false` when no such row.
+    /// Host-side sidebar freshness: preview, author and timestamp of the
+    /// latest message. `false` when no such row.
     pub fn set_chat_last_message(
         &self,
         chat_id: &str,
         preview: &str,
+        role: zeron_proto::MessageAuthor,
         at: DateTime<Utc>,
     ) -> Result<bool, DocError> {
         let Some(row) = self.existing_row("chats", chat_id) else {
             return Ok(false);
         };
         row.insert("lastMessagePreview", preview)?;
+        row.insert("lastMessageAuthor", role.as_str())?;
         row.insert("lastMessageAt", at.timestamp_millis())?;
         self.doc.commit();
         Ok(true)
@@ -740,8 +747,13 @@ pub(crate) struct RawChat {
     /// up-to-date devices still see the real config.
     #[serde(default, deserialize_with = "lenient_chat_config")]
     config: Option<ChatConfig>,
+    #[serde(default, deserialize_with = "lenient_chat_config")]
+    next_config: Option<ChatConfig>,
     #[serde(default)]
     last_message_preview: Option<String>,
+    /// `user` / `assistant`; anything else reads as unknown.
+    #[serde(default)]
+    last_message_author: Option<String>,
     #[serde(default)]
     last_message_at: Option<i64>,
     #[serde(default)]
@@ -804,7 +816,12 @@ impl From<RawChat> for Chat {
             checkout_id: raw.checkout_id,
             source_context: raw.source_context,
             config: raw.config,
+            next_config: raw.next_config,
             last_message_preview: raw.last_message_preview,
+            last_message_author: raw
+                .last_message_author
+                .as_deref()
+                .and_then(zeron_proto::MessageAuthor::parse),
             last_message_at: raw.last_message_at.map(dt),
             created_at: dt(raw.created_at),
             harness_session_id: raw.harness_session_id,
@@ -950,7 +967,9 @@ mod tests {
                 access: Default::default(),
                 plan: false,
             }),
+            next_config: None,
             last_message_preview: None,
+            last_message_author: None,
             last_message_at: None,
             created_at: ts(2_000),
             harness_session_id: None,
@@ -1146,7 +1165,7 @@ mod tests {
         assert!(ws.rename_chat("chat-1", "Renamed").unwrap());
         assert!(ws.set_chat_archived("chat-1", true).unwrap());
         assert!(
-            ws.set_chat_last_message("chat-1", "preview text", ts(5_000))
+            ws.set_chat_last_message("chat-1", "preview text", zeron_proto::MessageAuthor::Assistant, ts(5_000))
                 .unwrap()
         );
         assert!(ws.rename_device("dev-a", "workstation").unwrap());
@@ -1160,6 +1179,7 @@ mod tests {
         assert_eq!(chat.title.as_deref(), Some("Renamed"));
         assert!(chat.archived);
         assert_eq!(chat.last_message_preview.as_deref(), Some("preview text"));
+        assert_eq!(chat.last_message_author, Some(zeron_proto::MessageAuthor::Assistant));
         assert_eq!(chat.last_message_at, Some(ts(5_000)));
         let dev = &ws.read_devices().unwrap()[0];
         assert_eq!(dev.name, "workstation");

@@ -1,0 +1,10 @@
+[package]
+name = "zeron-screen-wire"
+description = "Binary wire types for Zeron screen share: video/input/control frames, datagram fragmentation, adaptive bitrate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[dependencies]
+thiserror = { workspace = true }

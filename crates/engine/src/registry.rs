@@ -16,6 +16,16 @@ use serde::{Deserialize, Serialize};
 use zeron_harness::{Harness, HarnessError, mock::MockHarness};
 use zeron_proto::{AccessMode, AgentEvent, DoneStatus, HarnessId, ReasoningLevel, SteeringMode};
 
+#[path = "cursor_source.rs"]
+pub mod cursor_source;
+#[path = "invocation_cache.rs"]
+mod invocation_cache;
+#[path = "title_frequency.rs"]
+pub mod title_frequency;
+
+use futures::FutureExt;
+use invocation_cache::{CatalogCache, CatalogResult};
+
 /// What `ListHarnesses` reports per harness.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -116,6 +126,8 @@ struct HarnessPrefsFile {
     /// Harnesses the user turned "Only Zeron's MCP servers" on for (off
     /// until they do).
     zeron_mcp_only_on: Vec<HarnessId>,
+    title_frequency: title_frequency::TitleFrequency,
+    cursor_source: cursor_source::CursorSource,
     /// The allow-list written back when enablement was a fixed default set.
     /// Read once, folded into `disabled`, and never written again.
     #[serde(skip_serializing)]
@@ -271,6 +283,8 @@ pub struct HarnessRegistry {
     /// runner only, [`Self::follow_cloud_choices`]): in place of this
     /// device's prefs, which a machine made for one chat never has.
     cloud_choices: std::sync::OnceLock<Box<CloudChoices>>,
+    command_catalogs: Arc<CatalogCache<Vec<zeron_proto::SlashCommand>>>,
+    skill_catalogs: Arc<CatalogCache<Option<Vec<zeron_proto::invocation::Skill>>>>,
 }
 
 /// An agent's choices on Cloud, as the account's registry holds them.
@@ -315,8 +329,8 @@ impl HarnessRegistry {
         .map_err(|error| HarnessError::Protocol(format!("model discovery task failed: {error}")))?
     }
 
-    /// A caller such as titling already holds a lease. Reacquiring after an
-    /// update queues would deadlock it against its own existing reader.
+    /// For a caller that already holds a lease. Reacquiring after an update
+    /// queues would deadlock it against its own existing reader.
     pub(crate) async fn discover_models_with_lease(
         &self,
         id: HarnessId,
@@ -334,39 +348,47 @@ impl HarnessRegistry {
     }
 
     pub async fn discover_commands(
-        &self,
+        self: &Arc<Self>,
         id: HarnessId,
         cwd: &Path,
-    ) -> Result<Vec<zeron_proto::SlashCommand>, HarnessError> {
-        let cwd = cwd.to_owned();
-        let lease = self.execution_lease(id).await;
-        let harness = self.resolve(id)?;
-        tokio::spawn(async move {
-            let _lease = lease;
-            harness.commands_for(&cwd).await
-        })
-        .await
-        .map_err(|error| {
-            HarnessError::Protocol(format!("command discovery task failed: {error}"))
-        })?
+    ) -> CatalogResult<Vec<zeron_proto::SlashCommand>> {
+        let harness = self.resolve(id).map_err(Arc::new)?;
+        let registry = self.clone();
+        let root = cwd.to_owned();
+        self.command_catalogs
+            .get((id, cwd.to_owned()), self.update_generation(), move || {
+                async move {
+                    // The probe task owns the lease through the adapter's
+                    // deadline and cleanup, even when the RPC is dropped.
+                    let _lease = registry.execution_lease(id).await;
+                    harness.commands_for(&root).await
+                }
+                .boxed()
+            })
+            .await
     }
 
     pub async fn discover_skills(
-        &self,
+        self: &Arc<Self>,
         id: HarnessId,
         cwd: &Path,
-    ) -> Result<Option<Vec<zeron_proto::invocation::Skill>>, HarnessError> {
-        let cwd = cwd.to_owned();
-        let lease = self.execution_lease(id).await;
-        let harness = self.resolve(id)?;
-        tokio::spawn(async move {
-            // Retain the read lease through the adapter's deadline and cleanup,
-            // even when the requesting RPC is dropped.
-            let _lease = lease;
-            harness.skills(&cwd).await
-        })
-        .await
-        .map_err(|error| HarnessError::Protocol(format!("skill discovery task failed: {error}")))?
+    ) -> CatalogResult<Option<Vec<zeron_proto::invocation::Skill>>> {
+        let harness = self.resolve(id).map_err(Arc::new)?;
+        let registry = self.clone();
+        let root = cwd.to_owned();
+        self.skill_catalogs
+            .get((id, cwd.to_owned()), self.update_generation(), move || {
+                async move {
+                    let _lease = registry.execution_lease(id).await;
+                    harness.skills(&root).await
+                }
+                .boxed()
+            })
+            .await
+    }
+
+    fn update_generation(&self) -> u64 {
+        *self.update_generation.borrow()
     }
 
     pub fn new() -> Self {
@@ -386,6 +408,8 @@ impl HarnessRegistry {
             commit_credit: std::sync::OnceLock::new(),
             catalog_publisher: std::sync::OnceLock::new(),
             cloud_choices: std::sync::OnceLock::new(),
+            command_catalogs: Default::default(),
+            skill_catalogs: Default::default(),
         }
     }
 
@@ -648,6 +672,7 @@ impl HarnessRegistry {
             .lock()
             .unwrap_or_else(PoisonError::into_inner) = Some(path);
         self.migrate_legacy_prefs();
+        self.apply_cursor_source();
     }
 
     /// Fold a legacy allow-list into the opt-out shape: a registered harness
@@ -1022,10 +1047,19 @@ impl HarnessRegistry {
                         descriptor,
                         installed,
                         ..
-                    }) => HarnessDescriptor {
-                        installed: installed(),
-                        ..descriptor.clone()
-                    },
+                    }) => {
+                        let mut descriptor = HarnessDescriptor {
+                            installed: installed(),
+                            ..descriptor.clone()
+                        };
+                        if *id == HarnessId::Cursor {
+                            cursor_source::describe_source(
+                                &mut descriptor,
+                                &zeron_harness::cursor_source::CursorSourceHarness::new(),
+                            );
+                        }
+                        descriptor
+                    }
                     None => return None,
                 };
                 descriptor.enabled = Some(enabled.contains(id));
@@ -1174,9 +1208,11 @@ fn full_registry() -> HarnessRegistry {
         Box::new(|| zeron_harness::CodexHarness::new().installed()),
         Box::new(|| Ok(Arc::new(zeron_harness::CodexHarness::new()) as Arc<dyn Harness>)),
     );
-    // Cursor via the pinned @cursor/sdk shim (NOT ACP — that surface strips
-    // subagent transcripts), same lazy pattern: the static descriptor mirrors
-    // CursorHarness exactly. Native step-boundary steering; no effort ladder.
+    // Cursor via the pinned @cursor/sdk shim or the `cursor-agent` CLI, as
+    // the device chose (`cursor_source`), same lazy pattern: the static
+    // descriptor mirrors CursorHarness, the SDK's. Its steering, access
+    // modes and plan mode are the chosen source's, which `descriptors`
+    // reads as it lists (`cursor_source::describe_source`). No effort ladder.
     registry.register_lazy(
         HarnessDescriptor {
             icon: None,
@@ -1191,8 +1227,13 @@ fn full_registry() -> HarnessRegistry {
             access_modes: vec![AccessMode::FullAccess],
             supports_plan: false,
         },
-        Box::new(|| zeron_harness::CursorHarness::new().installed()),
-        Box::new(|| Ok(Arc::new(zeron_harness::CursorHarness::new()) as Arc<dyn Harness>)),
+        Box::new(|| zeron_harness::cursor_source::CursorSourceHarness::new().installed()),
+        Box::new(|| {
+            Ok(
+                Arc::new(zeron_harness::cursor_source::CursorSourceHarness::new())
+                    as Arc<dyn Harness>,
+            )
+        }),
     );
     // Devin over ACP (`devin acp`), same lazy pattern: the static descriptor
     // mirrors AcpHarness::devin() exactly. No steering extension (turn
@@ -1443,6 +1484,11 @@ mod tests {
     fn lazy_descriptors_offer_the_modes_their_harness_honors() {
         let registry = full_registry();
         for described in registry.descriptors() {
+            // Cursor's follow a setting other tests change as this runs:
+            // `cursor_source::tests`, a source at a time.
+            if described.id == HarnessId::Cursor {
+                continue;
+            }
             let harness = registry.resolve(described.id).unwrap();
             assert_eq!(
                 (described.access_modes.as_slice(), described.supports_plan),
@@ -1502,7 +1548,6 @@ mod tests {
         let cursor = registry.resolve(HarnessId::Cursor).unwrap();
         assert_eq!(cursor.id(), HarnessId::Cursor);
         assert_eq!(cursor.display_name(), "Cursor");
-        assert_eq!(cursor.steering_mode(), SteeringMode::StepBoundary);
         assert!(cursor.reasoning_levels().is_empty());
         let devin = registry.resolve(HarnessId::Devin).unwrap();
         assert_eq!(devin.id(), HarnessId::Devin);
@@ -2167,8 +2212,13 @@ mod gate_tests {
                             .discover_commands(HarnessId::Codex, Path::new("/tmp"))
                             .await
                             .map(|_| ())
+                            .map_err(|error| error.to_string())
                     } else {
-                        registry.discover_models(HarnessId::Codex).await.map(|_| ())
+                        registry
+                            .discover_models(HarnessId::Codex)
+                            .await
+                            .map(|_| ())
+                            .map_err(|error| error.to_string())
                     }
                 }
             });

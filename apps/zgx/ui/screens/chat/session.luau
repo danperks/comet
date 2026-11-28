@@ -16,6 +16,9 @@ local route = require("@app/screens/shell/route")
 -- bar's "Show session details").
 local lanes = require("@app/screens/chat/lanes")
 local TurnGlue = require("@app/screens/chat/turn_glue")
+-- Forge: the chat's side chats at work, in a card under its latest message.
+local RunningChildren = require("@app/screens/chat/forge_running_children")
+local TurnRecovery = require("@app/screens/chat/forge_turn_recovery")
 local shared = require("@app/screens/chat/shared")
 local prefs = require("@app/screens/settings/prefs")
 local ReplyImages = require("@app/screens/chat/reply_images")
@@ -45,6 +48,8 @@ export type Id = string | () -> string? | State<string?> | nil
 -- The docked composer's geometry and the room the transcript keeps under
 -- it (screens/chat/dock: a side chat's tab docks its composer the same).
 local Dock = require("@app/screens/chat/dock")
+-- What the agent's tools ask of the person, in cards over the composer.
+local ToolTray = require("@app/screens/chat/tool_tray")
 
 local function resolve(id: Id): () -> string?
 	if type(id) == "string" then
@@ -130,9 +135,9 @@ local function Session(id: Id?): Node
 	end)
 	local offset = shared.offset
 	local room = Dock.room(function(): number
-		return shared.dock_h:get()
+		return shared.dock_h:get() + ToolTray.room()
 	end, function(): number
-		return shared.dock_target:get()
+		return shared.dock_target:get() + ToolTray.room()
 	end)
 	-- Another session opened: where it was left (its place kept as the
 	-- reader left it), else its latest; the one left keeps its place for
@@ -315,6 +320,19 @@ local function Session(id: Id?): Node
 								lanes.open(s, { kind = "side_chat", id = chat, title = title })
 							end
 						end,
+						-- Forge: its side chats at work, while its own turn
+						-- isn't on (a prompt on its way counts as on).
+						-- (Over them, what a finished turn left to say:
+						-- screens/chat/forge_turn_recovery.)
+						tail = TurnRecovery.tail(RunningChildren.tail(which, function(): boolean
+							local now = store.session:get()
+							if now and now.running == true then
+								return true
+							end
+							local n = store.messages:len()
+							local newest = if n > 0 then store.messages:at(n) else nil
+							return newest ~= nil and (newest.waiting == "sending" or newest.waiting == "working" or newest.streaming == true)
+						end)),
 						-- An unfinished turn whose host is gone says so, not
 						-- its working word (screens/chat/turn_state).
 						turn_state = TurnGlue.of(function(): any
@@ -352,6 +370,9 @@ local function Session(id: Id?): Node
 				},
 			}
 		end, { w_full = true, grow = 1, min_h = 0 }),
+		ToolTray.Tray(which, function(): number
+			return shared.dock_h:get()
+		end),
 		lanes.Overlay(),
 	}
 end

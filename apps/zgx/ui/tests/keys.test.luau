@@ -27,7 +27,9 @@ test("Zeron's defaults", function()
 		["shell.toggle_files_tab"] = "cmd+e",
 		["shell.toggle_terminal"] = "cmd+j",
 		["shell.model_picker"] = "cmd+/",
-		["shell.archive"] = "cmd+shift+a",
+		-- (Forge's: ⌘W archives, Close is ⇧⌘W.)
+		["shell.archive"] = "cmd+w",
+		["shell.close"] = "cmd+shift+w",
 		["shell.next_session"] = "ctrl+tab",
 		["shell.previous_session"] = "ctrl+shift+tab",
 		["shell.new_chat"] = "cmd+n",

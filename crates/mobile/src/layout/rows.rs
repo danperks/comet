@@ -16,6 +16,7 @@ use zeron_doc::parts::MessageStatus;
 use zeron_client::workspace::WorkspaceSnapshot;
 use zeron_doc::schema::{MessageRole, SessionMessageEntry};
 use zeron_markdown::parser::{IncrementalParser, TopBlock};
+use zeron_proto::agents::{InboxItem, PromptCard, prompt_card};
 use zeron_text::WhiteSpace;
 
 use super::display::{ColorRole, DisplayBuilder, FadeEdge, TextRun, WidgetKind};
@@ -23,6 +24,8 @@ use super::file_icons::file_icon_asset;
 use super::markdown::{Ctx, PBlock, PText, Px, place, place_text, prepare_block, prepare_plain};
 use super::style::{Family, TYPE, Weight};
 use super::tools::{ThoughtState, ToolGroup, place_tools};
+
+mod agent_line;
 
 /// Row kinds the painter may style differently (e.g. context menus).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
@@ -85,8 +88,14 @@ pub(crate) struct UserBubble {
     /// Non-image attachments (desktop-sent ZIPs, docs): icon asset + name.
     pub files: Vec<(String, PText)>,
     pub pending: bool,
+    /// Stop cancelled this send before it ran.
+    pub not_sent: bool,
     pub expanded: bool,
     pub more: PText,
+    /// "Not sent: …" under a cancelled bubble.
+    pub not_sent_caption: Option<PText>,
+    /// Plain prompt Send again submits. Empty when the row was sent.
+    pub resend: String,
 }
 
 pub(crate) struct Chip {
@@ -102,6 +111,23 @@ pub(crate) struct Notice {
     pub action: Option<(&'static str, &'static str)>,
 }
 
+/// A decision the chat's coordinator put to the user (`ask_human`), as a
+/// card: the question, then a button per option and "Other…" while the
+/// Agent's host says it is open. Closed, the options are plain lines and a
+/// last line says how it ended.
+pub(crate) struct Ask {
+    pub question: PText,
+    pub options: Vec<(String, PText)>,
+    pub state: PromptCard,
+    pub footer: Option<PText>,
+}
+
+/// An option button's action: `payload` is the prompt's id, a newline, and
+/// the answer.
+pub const ANSWER_ACTION: &str = "agent-answer";
+/// "Other…": the app asks for typed text. `payload` is the prompt's id.
+pub const ANSWER_OTHER_ACTION: &str = "agent-answer-other";
+
 // Cores are built once and shared behind Arc; boxing variants only adds a hop.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Content {
@@ -110,6 +136,7 @@ pub(crate) enum Content {
     Tools(ToolGroup),
     Chip(Chip),
     Notice(Notice),
+    Ask(Ask),
     /// One muted line on the agent's side: `Message to [mark] Chat` for a
     /// message this chat's agent sent. Faded while sending.
     Caption { text: PText, pending: bool },
@@ -170,6 +197,9 @@ pub(crate) mod geom {
     pub const NOTICE_PAD: f32 = 12.0;
     pub const NOTICE_BUTTON: f32 = 32.0;
     pub const NOTICE_BUTTON_W: f32 = 80.0;
+    /// Ask cards: an option button's height, and the space between rows.
+    pub const ASK_BUTTON: f32 = 40.0;
+    pub const ASK_GAP: f32 = 8.0;
     pub const IMAGE: f32 = 260.0;
     pub const WORKING: f32 = 36.0;
     pub const VISUAL_LOADING: f32 = 18.0;
@@ -219,6 +249,9 @@ pub(crate) struct RowBuilder {
     /// Visual rows' links to their workers, by visual id (kept across
     /// rebuilds: the worker holds the same slot).
     pub visual_slots: HashMap<String, Arc<crate::visual::VisualSlot>>,
+    /// The inbox of the Agent this chat coordinates, as its host last sent
+    /// it (`None` until then): what says whether an ask card is open.
+    pub prompts: Option<Arc<Vec<InboxItem>>>,
 }
 
 pub(crate) fn quick_hash(s: &str) -> u64 {
@@ -292,7 +325,7 @@ impl RowBuilder {
                 .filter(|(text, _)| *text == p.text)
                 .map(|(_, row)| row.clone());
             let core = cached.unwrap_or_else(|| {
-                let row = Arc::new(self.user_row(ctx, &p.id, &p.text, true, None));
+                let row = Arc::new(self.user_row(ctx, &p.id, &p.text, true, false, None));
                 self.pending.insert(p.id.clone(), (p.text.clone(), row.clone()));
                 row
             });
@@ -361,6 +394,26 @@ impl RowBuilder {
                     });
                     recipient_chat(&message.chat, workspace).hash(h);
                 }
+                if let Some(card) = self.ask_card(part) {
+                    let h = h.get_or_insert_with(|| {
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        gaps.hash(&mut h);
+                        h
+                    });
+                    card.hash(h);
+                }
+                if let MessagePart::Tool { output, .. } = part
+                    && let Some(started) = zeron_proto::agent_messages::started_chats(call, output.as_deref())
+                {
+                    for chat in started {
+                        let h = h.get_or_insert_with(|| {
+                            let mut h = std::collections::hash_map::DefaultHasher::new();
+                            gaps.hash(&mut h);
+                            h
+                        });
+                        started_caption(&chat, workspace).hash(h);
+                    }
+                }
             }
             return h.map_or(gaps, |h| h.finish());
         }
@@ -373,7 +426,18 @@ impl RowBuilder {
         let mut h = std::collections::hash_map::DefaultHasher::new();
         gaps.hash(&mut h);
         sender_chat(&sender, workspace).hash(&mut h);
+        agent_line::sig(&sender, workspace, &mut h);
         h.finish()
+    }
+
+    /// What the ask card for `part` shows, when `part` is an `ask_human`
+    /// call that went through (a refused one stays an ordinary failed tool).
+    fn ask_card(&self, part: &MessagePart) -> Option<PromptCard> {
+        let MessagePart::Tool { call, is_error: false, resolved, output, .. } = part else {
+            return None;
+        };
+        let asked = zeron_proto::agent_messages::asked_human(call, output.as_deref())?;
+        Some(prompt_card(self.prompts.as_ref().map(|inbox| inbox.as_slice()), asked.item_id.as_deref(), &asked.question, !*resolved))
     }
 
     fn entry_rows(
@@ -418,7 +482,12 @@ impl RowBuilder {
             if zeron_proto::delegation::wake_notice(&text).is_some() {
                 return rows;
             }
-            rows.push(Placed { core: Arc::new(self.user_row(ctx, &entry.id, &text, false, workspace)), gap });
+            if let Some(label) = zeron_client::sleep::wake_badge_label(&text) {
+                rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, "wake", "moon", ColorRole::TextTertiary, &label, WhiteSpace::Normal)), gap });
+                return rows;
+            }
+            let not_sent = entry.status == Some(MessageStatus::Aborted);
+            rows.push(Placed { core: Arc::new(self.user_row(ctx, &entry.id, &text, false, not_sent, workspace)), gap });
             return rows;
         }
         let streaming = entry.status == Some(MessageStatus::Streaming);
@@ -475,6 +544,27 @@ impl RowBuilder {
                             workspace,
                         );
                         rows.push(Placed { core: Arc::new(core), gap });
+                    }
+                }
+                // A chat this agent started (`start_worker`, `create_chat`)
+                // reads as one line naming it, out of the tool fold. The
+                // line opens the chat once the call returned its id.
+                MessagePart::Tool { id, call, is_error, resolved, output, .. }
+                    if let Some(started) = zeron_proto::agent_messages::started_chats(call, output.as_deref()) =>
+                {
+                    flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
+                    for (ci, chat) in started.iter().enumerate() {
+                        let gap = gap_for(&rows, false);
+                        let row = self.started_row(ctx, &entry.id, &format!("{id}.c{ci}"), chat, !*resolved, *is_error, workspace);
+                        rows.push(Placed { core: Arc::new(row), gap });
+                    }
+                }
+                // A decision put to the user is a card they answer in place.
+                MessagePart::Tool { id, call, output, .. } if self.ask_card(part).is_some() => {
+                    flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
+                    if let (Some(asked), Some(state)) = (zeron_proto::agent_messages::asked_human(call, output.as_deref()), self.ask_card(part)) {
+                        let gap = gap_for(&rows, false);
+                        rows.push(Placed { core: Arc::new(ask_row(ctx, &entry.id, &format!("{id}.ask"), &asked, state)), gap });
                     }
                 }
                 MessagePart::Tool { call, .. } => {
@@ -651,12 +741,43 @@ impl RowBuilder {
         }
     }
 
-    fn user_row(&mut self, ctx: &mut Ctx, id: &str, content: &str, pending: bool, workspace: Option<&WorkspaceSnapshot>) -> RowCore {
+    /// A chat this agent started: "Started worker" / "Started chat", naming
+    /// the new chat. Faded until the call returns; a failure says so.
+    /// Wording matches the desktop transcript; live status stays on the board.
+    #[allow(clippy::too_many_arguments)]
+    fn started_row(
+        &mut self,
+        ctx: &mut Ctx,
+        entry_id: &str,
+        part_id: &str,
+        chat: &zeron_proto::agent_messages::StartedChat,
+        pending: bool,
+        failed: bool,
+        workspace: Option<&WorkspaceSnapshot>,
+    ) -> RowCore {
+        let lead = match (failed, chat.worker) {
+            (true, true) => "Couldn't start worker",
+            (true, false) => "Couldn't start chat",
+            (false, true) => "Started worker",
+            (false, false) => "Started chat",
+        };
+        let (title, harness, open) = started_caption(chat, workspace);
+        RowCore {
+            key: row_key(&format!("{entry_id}#{part_id}")),
+            version: next_version(),
+            kind: RowKind::Markdown,
+            entry_id: Arc::from(entry_id),
+            content: Content::Caption { text: chat_caption(ctx, lead, &title, harness.as_deref(), open.as_deref()), pending },
+            copy_text: format!("{lead} {title}"),
+        }
+    }
+
+    fn user_row(&mut self, ctx: &mut Ctx, id: &str, content: &str, pending: bool, not_sent: bool, workspace: Option<&WorkspaceSnapshot>) -> RowCore {
         let key = row_key(&format!("{id}#u"));
         // An agent's message: its sender rides over the bubble, and only the
         // body under the routing header goes in it.
         let (sender, content) = match zeron_proto::agent_messages::agent_message_sender(content) {
-            Some((sender, body)) => (Some(sender_caption(ctx, &sender, workspace)), body),
+            Some((sender, body)) => (Some(agent_line::caption(ctx, content, &sender, workspace, self.expanded.contains(&key))), body),
             None => (None, content),
         };
         // Shared parser: strips the image trailer *and* hidden Appshot context.
@@ -679,7 +800,15 @@ impl RowBuilder {
                 Some((mention.index, image.path.clone()))
             })
             .collect();
-        let text = prepare_user_text(ctx, parsed.text.trim(), style, lh, &previews);
+        let link_style = ctx.typo.style(Family::Sans, Weight::Medium, false, size);
+        let text = prepare_user_text(
+            ctx,
+            parsed.text.trim(),
+            style,
+            link_style,
+            lh,
+            &previews,
+        );
         // Copied text reads attachment chips as their plain label.
         let body = zeron_proto::attachment_mentions::attachment_mention_prompt(&parsed.text);
         let (msize, mlh) = TYPE.small;
@@ -719,8 +848,13 @@ impl RowBuilder {
                 images,
                 files,
                 pending,
+                not_sent,
                 expanded,
                 more,
+                not_sent_caption: not_sent.then(|| {
+                    prepare_plain(ctx, "Not sent: stopped before it ran", mstyle, ctx.typo.px(mlh), ColorRole::TextSecondary, WhiteSpace::Pre)
+                }),
+                resend: if not_sent { body.clone() } else { String::new() },
             }),
             copy_text: body,
         }
@@ -752,7 +886,8 @@ fn image_preview_link(reference: &str) -> String {
 
 /// The chips a sent prompt's canonical links read as, like the desktop's:
 /// files and folders (`zeron-file:`), skills and commands (`zeron-invoke:`),
-/// and attachments (`zeron-image:` / `zeron-attachment:`), in text order.
+/// attachments (`zeron-image:` / `zeron-attachment:`) and chats
+/// (`zeron-chat:`), in text order.
 /// `previews` pairs image chip numbers with the uploads they open.
 fn user_chips(body: &str, previews: &[(u32, String)]) -> Vec<UserChip> {
     let mut chips: Vec<UserChip> = zeron_proto::file_mentions::file_mention_links(body)
@@ -783,6 +918,12 @@ fn user_chips(body: &str, previews: &[(u32, String)]) -> Vec<UserChip> {
             label: mention.label,
         }
     }));
+    chips.extend(zeron_proto::chat_mentions::chat_mention_links(body).into_iter().map(|link| UserChip {
+        range: link.range,
+        label: link.title,
+        icon: "bubble.left".to_owned(),
+        open: Some(format!("zeron://open/chat/{}", link.chat_id)),
+    }));
     chips.sort_by_key(|chip| chip.range.start);
     // Links never nest; drop any overlap rather than paint two chips at once.
     let mut end = 0;
@@ -796,13 +937,46 @@ fn user_chips(body: &str, previews: &[(u32, String)]) -> Vec<UserChip> {
     chips
 }
 
-/// User prompt text with its canonical links shown as atomic chips: the
-/// desktop's soft pill with an icon well, the label in the body font.
-fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, lh: f32, previews: &[(u32, String)]) -> PText {
+/// A linked piece of a sent prompt, in text order.
+enum UserLink {
+    Chip(UserChip),
+    /// A bare `http(s)://` URL, linked as in agent replies.
+    Url(std::ops::Range<usize>),
+}
+
+/// User prompt text with its canonical links shown as atomic chips (the
+/// desktop's soft pill with an icon well, the label in the body font), and its
+/// bare URLs as tappable links.
+#[allow(clippy::too_many_arguments)]
+fn prepare_user_text(
+    ctx: &mut Ctx,
+    body: &str,
+    style: super::style::Resolved,
+    link_style: super::style::Resolved,
+    lh: f32,
+    previews: &[(u32, String)],
+) -> PText {
     let chips = user_chips(body, previews);
-    if chips.is_empty() {
+    let urls: Vec<_> = zeron_markdown::bare_urls(body)
+        .into_iter()
+        .filter(|url| {
+            !chips
+                .iter()
+                .any(|chip| chip.range.start < url.end && url.start < chip.range.end)
+        })
+        .collect();
+    if chips.is_empty() && urls.is_empty() {
         return prepare_plain(ctx, body, style, lh, ColorRole::Text, WhiteSpace::PreWrap);
     }
+    let mut pieces: Vec<UserLink> = chips
+        .into_iter()
+        .map(UserLink::Chip)
+        .chain(urls.into_iter().map(UserLink::Url))
+        .collect();
+    pieces.sort_by_key(|piece| match piece {
+        UserLink::Chip(chip) => chip.range.start,
+        UserLink::Url(range) => range.start,
+    });
     // The pill sits two points inside the line box, centered like the
     // desktop's; its icon well is the pill's height less a point each side.
     let chip_h = lh - ctx.typo.px(4.0);
@@ -814,7 +988,12 @@ fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, l
     let mut links = Vec::new();
     let mut at = 0;
     // Returns the index of the span pushed for a non-empty piece.
-    let mut push = |text: &mut String, piece: &str, pad: (f32, f32), atomic: bool, link: Option<u16>| {
+    let mut push = |text: &mut String,
+                    piece: &str,
+                    url: bool,
+                    pad: (f32, f32),
+                    atomic: bool,
+                    link: Option<u16>| {
         if piece.is_empty() {
             return None;
         }
@@ -822,32 +1001,75 @@ fn prepare_user_text(ctx: &mut Ctx, body: &str, style: super::style::Resolved, l
         text.push_str(piece);
         spans.push(zeron_text::Span {
             range: start..text.len(),
-            style: style.id,
+            style: if url { link_style.id } else { style.id },
             pad_start: pad.0,
             pad_end: pad.1,
             atomic,
             inline_box: None,
         });
         paints.push(super::markdown::SpanPaint {
-            color: ColorRole::Text,
+            color: if url {
+                ColorRole::Link
+            } else {
+                ColorRole::Text
+            },
             decoration: super::display::Decoration::None,
             link,
             chip: false,
         });
         Some(spans.len() - 1)
     };
-    for chip in chips {
-        push(&mut text, &body[at..chip.range.start], (0.0, 0.0), false, None);
-        let link = chip.open.map(|url| {
-            links.push(url);
-            (links.len() - 1) as u16
-        });
-        if let Some(span) = push(&mut text, &chip.label, chip_pad, true, link) {
-            badges.push((span, chip.icon));
+    let mut link = |url: String| {
+        links.push(url);
+        (links.len() - 1) as u16
+    };
+    for piece in pieces {
+        match piece {
+            UserLink::Chip(chip) => {
+                push(
+                    &mut text,
+                    &body[at..chip.range.start],
+                    false,
+                    (0.0, 0.0),
+                    false,
+                    None,
+                );
+                let open = chip.open.map(&mut link);
+                if let Some(span) = push(&mut text, &chip.label, false, chip_pad, true, open) {
+                    badges.push((span, chip.icon));
+                }
+                at = chip.range.end;
+            }
+            UserLink::Url(range) => {
+                push(
+                    &mut text,
+                    &body[at..range.start],
+                    false,
+                    (0.0, 0.0),
+                    false,
+                    None,
+                );
+                let open = link(body[range.clone()].to_owned());
+                push(
+                    &mut text,
+                    &body[range.clone()],
+                    true,
+                    (0.0, 0.0),
+                    false,
+                    Some(open),
+                );
+                at = range.end;
+            }
         }
-        at = chip.range.end;
     }
-    push(&mut text, &body[at..], (0.0, 0.0), false, None);
+    push(
+        &mut text,
+        &body[at..],
+        false,
+        (0.0, 0.0),
+        false,
+        None,
+    );
     let p = zeron_text::prepare(
         &ctx.typo.book,
         ctx.cache,
@@ -973,6 +1195,52 @@ fn delegated_state(chat: &str, workspace: Option<&WorkspaceSnapshot>) -> Option<
     }
 }
 
+fn ask_row(ctx: &mut Ctx, entry_id: &str, part_id: &str, asked: &zeron_proto::agent_messages::AskedHuman, state: PromptCard) -> RowCore {
+    let (size, lh) = TYPE.small;
+    let lh = ctx.typo.px(lh);
+    let medium = ctx.typo.style(Family::Sans, Weight::Medium, false, size);
+    let regular = ctx.typo.style(Family::Sans, Weight::Regular, false, size);
+    let open = matches!(state, PromptCard::Open { .. });
+    let chosen = match &state {
+        PromptCard::Answered(answer) => Some(answer.as_str()),
+        _ => None,
+    };
+    let footer = match &state {
+        // A typed answer is on no option, so it is spelled out.
+        PromptCard::Answered(answer) if !asked.options.iter().any(|o| o == answer) => Some(format!("You answered: {answer}")),
+        PromptCard::Closed(why) => Some((*why).to_owned()),
+        _ => None,
+    };
+    let options = asked
+        .options
+        .iter()
+        .map(|option| {
+            let picked = chosen == Some(option.as_str());
+            let line = if picked { format!("✓ {option}") } else { format!("• {option}") };
+            let color = if picked { ColorRole::Text } else { ColorRole::TextSecondary };
+            (option.clone(), prepare_plain(ctx, &line, if picked { medium } else { regular }, lh, color, WhiteSpace::Normal))
+        })
+        .collect();
+    let mut copy_text = asked.question.clone();
+    for option in &asked.options {
+        copy_text.push_str("\n• ");
+        copy_text.push_str(option);
+    }
+    RowCore {
+        key: row_key(&format!("{entry_id}#{part_id}")),
+        version: next_version(),
+        kind: RowKind::Notice,
+        entry_id: Arc::from(entry_id),
+        content: Content::Ask(Ask {
+            question: prepare_plain(ctx, &asked.question, medium, lh, if open { ColorRole::Text } else { ColorRole::TextSecondary }, WhiteSpace::Normal),
+            options,
+            state,
+            footer: footer.map(|line| prepare_plain(ctx, &line, regular, lh, ColorRole::TextTertiary, WhiteSpace::Normal)),
+        }),
+        copy_text,
+    }
+}
+
 /// An agent message's sender as this workspace lists it: its live title
 /// (the header's for an untitled or unlisted chat), its provider, and
 /// whether it is listed (and so opens).
@@ -989,6 +1257,20 @@ fn sender_chat(sender: &zeron_proto::agent_messages::AgentSender, workspace: Opt
 /// The chat a message this agent sent went to, as this workspace lists it:
 /// its title (the call's own key when unlisted), its provider, and its id
 /// when listed (and so it opens).
+/// What a started-chat line names: the live title when the workspace lists
+/// the chat (and so the line opens it), otherwise the label the call itself
+/// named. Same words as the desktop caption: no status suffix.
+fn started_caption(chat: &zeron_proto::agent_messages::StartedChat, workspace: Option<&WorkspaceSnapshot>) -> (String, Option<String>, Option<String>) {
+    let Some(id) = chat.chat_id.as_deref() else {
+        return (chat.label.clone(), None, None);
+    };
+    let (title, harness, open) = recipient_chat(id, workspace);
+    match open {
+        Some(open) => (title, harness, Some(open)),
+        None => (chat.label.clone(), None, None),
+    }
+}
+
 fn recipient_chat(key: &str, workspace: Option<&WorkspaceSnapshot>) -> (String, Option<String>, Option<String>) {
     let row = workspace.and_then(|ws| {
         let chats: Vec<(&str, Option<&str>)> = ws
@@ -1075,7 +1357,7 @@ fn chat_caption_with(
         links: open.map(|id| format!("{OPEN_CHAT_SCHEME}://open?id={id}")).into_iter().collect(),
         chip: (0.0, 0.0),
         badges: Vec::new(),
-        marks: vec![(1, icon)],
+        marks: vec![(1, icon, ColorRole::TextSecondary)],
         math: Vec::new(),
     }
 }
@@ -1099,7 +1381,11 @@ fn switch_row(ctx: &mut Ctx, entry_id: &str, part_id: &str, from: (&str, Option<
         let pad = if harness.is_some() { mark + 4.0 } else { 0.0 };
         spans.push(zeron_text::Span { range: start..text.len(), style: style.id, pad_start: pad, pad_end: 0.0, atomic: harness.is_some(), inline_box: None });
         if let Some(harness) = harness {
-            marks.push((spans.len() - 1, format!("brand:{harness}")));
+            marks.push((
+                spans.len() - 1,
+                format!("brand:{harness}"),
+                ColorRole::TextSecondary,
+            ));
         }
     };
     push(&mut text, "Switched from ", None);
@@ -1220,6 +1506,61 @@ pub(crate) fn place_row(
             }
             h
         }
+        Content::Ask(a) => {
+            // Card: the question, then the options one under another (as
+            // buttons while it is open, as lines once it closed), then how
+            // it ended. Measured first so the card fills under its content.
+            let pad = px.v(NOTICE_PAD);
+            let gap = px.v(ASK_GAP);
+            let inner = cw - pad * 2.0;
+            let item_id = match &a.state {
+                PromptCard::Open { item_id } => Some(item_id.as_str()),
+                _ => None,
+            };
+            let button_h = px.v(ASK_BUTTON);
+            let mut h = pad + place_text(&a.question, x + pad, top + pad, inner, None) + gap;
+            let options_h: f32 = match item_id {
+                // One more button for "Other…".
+                Some(_) => (a.options.len() + 1) as f32 * (button_h + gap) - gap,
+                None => a.options.iter().map(|(_, line)| place_text(line, x + pad, 0.0, inner, None)).sum(),
+            };
+            h += options_h;
+            if let Some(footer) = &a.footer {
+                h += gap + place_text(footer, x + pad, 0.0, inner, None);
+            }
+            h += pad;
+            if let Some(out) = out {
+                out.fill(x, top, cw, h, px.v(14.0), ColorRole::ChipBackground);
+                let mut y = top + pad;
+                y += place_text(&a.question, x + pad, y, inner, Some(&mut *out)) + gap;
+                match item_id {
+                    Some(item_id) => {
+                        for (option, _) in &a.options {
+                            out.widget(
+                                WidgetKind::Action { action: ANSWER_ACTION.into(), label: option.clone() },
+                                (x + pad, y, inner, button_h),
+                                Some(format!("{item_id}\n{option}")),
+                            );
+                            y += button_h + gap;
+                        }
+                        out.widget(
+                            WidgetKind::Action { action: ANSWER_OTHER_ACTION.into(), label: "Other…".into() },
+                            (x + pad, y, inner, button_h),
+                            Some(item_id.to_owned()),
+                        );
+                    }
+                    None => {
+                        for (_, line) in &a.options {
+                            y += place_text(line, x + pad, y, inner, Some(&mut *out));
+                        }
+                        if let Some(footer) = &a.footer {
+                            place_text(footer, x + pad, y + gap, inner, Some(&mut *out));
+                        }
+                    }
+                }
+            }
+            h
+        }
         Content::Image { reference } => {
             let side = px.v(IMAGE).min(cw);
             if let Some(out) = out {
@@ -1293,12 +1634,16 @@ pub(crate) fn place_text_lines(t: &PText, x: f32, y: f32, width: f32, max_lines:
 
 fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut DisplayBuilder>) -> f32 {
     use geom::*;
+    if let Some(caption) = u.sender.as_ref().filter(|_| !u.expanded) {
+        return agent_line::place_folded(u, caption, px, x, y, cw, out);
+    }
     let pad_x = px.v(BUBBLE_PAD_X);
     let pad_y = px.v(BUBBLE_PAD_Y);
     let max_w = (cw * 0.86).max(cw - px.v(56.0)).min(cw);
     let text_w = (max_w - pad_x * 2.0).max(20.0);
     let stats = u.text.p.stats(text_w);
-    let folds = stats.line_count > BUBBLE_FOLD_LINES;
+    // An agent's message always folds back to its line.
+    let folds = stats.line_count > BUBBLE_FOLD_LINES || u.sender.is_some();
     let shown = if folds && !u.expanded { BUBBLE_FOLD_SHOW } else { stats.line_count };
     let text_h = shown as f32 * u.text.lh;
     let more_h = if folds { u.more.lh + px.v(4.0) } else { 0.0 };
@@ -1312,7 +1657,8 @@ fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut 
     let attach_h = (files_y + u.files.len() as f32 * (pill_h + gap) - gap).max(0.0);
     let thumbs_h = if attach_h > 0.0 { attach_h + if bubble_h > 0.0 { px.v(8.0) } else { 0.0 } } else { 0.0 };
     let caption_h = u.sender.as_ref().map_or(0.0, |c| c.lh + px.v(CAPTION_GAP));
-    let h = caption_h + thumbs_h + bubble_h;
+    let foot_h = u.not_sent_caption.as_ref().map_or(0.0, |c| c.lh + px.v(6.0) + px.v(28.0));
+    let h = caption_h + thumbs_h + bubble_h + foot_h;
     let Some(out) = out else { return h };
     // The sender caption, right-aligned over everything and never wider than
     // the bubble under it; a long title fades.
@@ -1354,11 +1700,22 @@ fn place_user(u: &UserBubble, px: Px, x: f32, y: f32, cw: f32, out: Option<&mut 
             place_text(&u.more, bx + pad_x, my, mw + 1.0, Some(out));
             out.widget(WidgetKind::Disclosure { expanded: u.expanded }, (bx, my - px.v(8.0), bubble_w, u.more.lh + px.v(16.0)), None);
         }
-        if u.pending {
-            // Faded until the host echoes it; the painter animates alpha.
+        if u.pending || u.not_sent {
+            // Faded until the host echoes it, or dimmed because Stop cancelled
+            // it before it ran.
             for r in out.runs.iter_mut().rev().take_while(|r| r.baseline >= by) {
                 r.color = ColorRole::TextSecondary;
             }
+        }
+        if let Some(caption) = &u.not_sent_caption {
+            let fy = by + bubble_h + px.v(6.0);
+            let cw_cap = caption.p.max_content_width().ceil().min(cw * 0.7);
+            place_text_lines(caption, x + cw - cw_cap - px.v(96.0), fy, cw_cap, 1, px, out);
+            out.widget(
+                WidgetKind::Action { action: "resend".into(), label: "Send again".into() },
+                (x + cw - px.v(96.0), fy - px.v(4.0), px.v(96.0), px.v(28.0)),
+                Some(u.resend.clone()),
+            );
         }
     }
     h
@@ -1389,11 +1746,16 @@ pub(crate) fn content_heap_bytes(content: &Content) -> usize {
     }
     match content {
         Content::Block(b) => block(b),
-        Content::User(u) => u.sender.as_ref().map_or(0, |c| c.p.heap_bytes()) + u.text.p.heap_bytes() + u.more.p.heap_bytes() + u.files.iter().map(|(_, n)| n.p.heap_bytes()).sum::<usize>(),
+        Content::User(u) => u.sender.as_ref().map_or(0, |c| c.p.heap_bytes()) + u.text.p.heap_bytes() + u.more.p.heap_bytes() + u.not_sent_caption.as_ref().map_or(0, |c| c.p.heap_bytes()) + u.resend.len() + u.files.iter().map(|(_, n)| n.p.heap_bytes()).sum::<usize>(),
         Content::Tools(t) => super::tools::heap_bytes(t),
         Content::Chip(c) => c.text.p.heap_bytes(),
         Content::Caption { text, .. } => text.p.heap_bytes(),
         Content::Notice(n) => n.text.p.heap_bytes(),
+        Content::Ask(a) => {
+            a.question.p.heap_bytes()
+                + a.options.iter().map(|(label, line)| label.len() + line.p.heap_bytes()).sum::<usize>()
+                + a.footer.as_ref().map_or(0, |f| f.p.heap_bytes())
+        }
         Content::Image { reference } => reference.len(),
         Content::Working { .. } | Content::Visual(_) => 0,
     }

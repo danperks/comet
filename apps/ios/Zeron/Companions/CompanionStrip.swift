@@ -15,6 +15,21 @@ final class CompanionStrip: UIView {
         var liveTerminals = 0
 
         var isEmpty: Bool { agents == 0 && sideChats == 0 && terminals == 0 }
+
+        /// What the session has alongside it. A side chat's own siblings
+        /// live on its parent, same as the session screen's badge.
+        @MainActor
+        static func current(app: AppModel, chatId: String) -> State {
+            let agents = app.sessionSubagents(chatId)
+            let tabs = app.terminals.tabs(for: chatId)
+            return State(
+                agents: agents.count,
+                runningAgents: agents.filter { $0.state == .running }.count,
+                sideChats: app.row(chatId)?.parentChatId == nil ? app.sideChats(of: chatId).count : 0,
+                terminals: tabs.count,
+                liveTerminals: tabs.filter(\.isLive).count
+            )
+        }
     }
 
     var onTap: ((CompanionsViewController.Section) -> Void)?
@@ -136,6 +151,13 @@ final class CompanionChip: UIControl {
         label.textColor = tint ?? (spinning ? Palette.text : Palette.secondary)
         icon.tintColor = tint ?? Palette.secondary
         accessibilityLabel = a11y
+    }
+
+    /// Replaces the SF symbol with a rendered asset (the Slack mark).
+    func setIconImage(_ image: UIImage?) {
+        icon.isHidden = image == nil
+        icon.image = image
+        glyph.isHidden = true
     }
 
     override var isHighlighted: Bool {

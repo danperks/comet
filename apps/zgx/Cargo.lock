@@ -3747,6 +3747,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d55d956fa96f5ec02be2e13af0e20391a5aa83d6a074e3ad368959d0fab299ea"
 
 [[package]]
+name = "qrcode"
+version = "0.14.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d68782463e408eb1e668cf6152704bd856c78c5b6417adaee3203d8f4c1fc9ec"
+
+[[package]]
 name = "quick-error"
 version = "2.0.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -6767,9 +6773,11 @@ dependencies = [
  "objc",
  "objc2 0.6.4",
  "objc2-app-kit 0.3.2",
+ "objc2-core-foundation",
  "objc2-foundation 0.3.2",
  "open",
  "png 0.18.1",
+ "qrcode",
  "resvg",
  "rusqlite",
  "rustc-hash 2.1.3",
@@ -6781,7 +6789,9 @@ dependencies = [
  "tokio",
  "ttf-parser",
  "tungstenite",
+ "unicode-segmentation",
  "ureq 2.12.1",
+ "url",
  "usvg",
  "windows-sys 0.61.2",
  "zatex",
@@ -6922,7 +6932,7 @@ dependencies = [
  "objc2-foundation 0.3.2",
  "parking_lot",
  "percent-encoding",
- "windows-sys 0.52.0",
+ "windows-sys 0.60.2",
  "x11rb",
 ]
 

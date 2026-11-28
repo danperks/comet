@@ -45,7 +45,7 @@ final class GitHubConnectViewController: UIViewController {
         let tile = CloudUI.tile(image: CloudUI.githubMark, side: 56)
         let header = CloudUI.header("Connect GitHub", "Enter this code on GitHub to let Cloud agents clone your repositories and push their work.", alignment: .center)
 
-        codeLabel.font = UIFont.monospacedSystemFont(ofSize: 34, weight: .semibold)
+        codeLabel.font = UIFont.monospacedSystemFont(ofSize: TypeScale.size(34), weight: .semibold)
         codeLabel.textColor = Palette.text
         codeLabel.textAlignment = .center
         codeLabel.text = "· · · ·"

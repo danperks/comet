@@ -51,6 +51,8 @@ local Lightbox = require("@self/lightbox")
 local dock = require("@self/composer_dock")
 local ask = require("@self/composer_ask")
 local mentions = require("@self/composer_mentions")
+-- Forge: bare addresses in the draft as chips (link-previews).
+local LinkChips = require("@self/forge_link_chips")
 local locale = require("@self/locale")
 local Tooltip = require("@self/tooltip")
 local VoiceWave = require("@self/voice_wave").VoiceWave
@@ -61,6 +63,7 @@ local Layout = require("@self/composer_layout")
 local ComposerMotion = require("@self/composer_motion")
 local EditorMenu = require("@self/editor_menu")
 local ComposerAtoms = require("@self/composer_atoms")
+local QueueNow = require("@self/forge_queue_now")
 
 type ViewGeometry = {
 	height: number, header_height: number, tray_inset: number,
@@ -162,6 +165,8 @@ export type Props = {
 	-- What runs while no model is chosen, shown and not sent
 	-- (ds.ModelPicker's `default_model`).
 	default_model: (() -> string?)?,
+	-- Forge: the model the chat is locked to (ds.ModelPicker's `lock`).
+	model_lock: (() -> ModelPicker.Lock?)?,
 	-- A model's agent's accounts, putting one in use, and asking after them
 	-- again (ds.ModelPicker's).
 	accounts: ((harness: string, model: string, provider: string?) -> { ModelPicker.Account }?)?,
@@ -247,6 +252,10 @@ export type Props = {
 	-- A turn runs (the queue's Send now stops it, for an agent that can't steer).
 	turn_running: (() -> boolean)?,
 	on_queue_send: ((id: string) -> ())?,
+	-- Forge (queue-send-now): a queued message sent now, stopping the turn
+	-- that runs: ↩ on the empty composer while one does (the queue's first,
+	-- ds/forge_queue_now), and a row's "Send now (interrupt)".
+	on_queue_now: ((id: string) -> ())?,
 	on_queue_edit: ((id: string) -> ())?,
 	on_queue_remove: ((id: string) -> ())?,
 	on_queue_reorder: ((from: number, to: number) -> ())?,
@@ -271,6 +280,9 @@ export type Props = {
 	-- The trays' pill's width while it shows (for "Scroll to end" to make
 	-- room in turn).
 	on_pill_width: ((w: number?) -> ())?,
+	-- Forge: what floats over its left end, out of the layout (the chat's
+	-- pull request and Slack threads: ds/forge_composer_pills' row).
+	forge_pills: Node?,
 
 	-- What the agent asks: a question (its chosen options kept by the
 	-- caller), or an approval.
@@ -320,6 +332,9 @@ export type Props = {
 	open_model: State<number>?,
 	-- Set to whether the model picker is open.
 	model_open: State<boolean>?,
+	-- Bumped, where-it-works's panel opens on its projects (a new chat's
+	-- `/space`).
+	open_where: State<number>?,
 	-- Which of `@`, `/`, `$` open their list (an agent's completion
 	-- settings), and what an empty list says, by trigger.
 	mention_enabled: ((trigger: string) -> boolean)?,
@@ -588,7 +603,10 @@ local function submenu(
 	-- Choices named by the row but not listed (one an action picks).
 	unlisted: ({ Choice } | () -> { Choice })?,
 	-- Told of a pick, after `value` takes it.
-	on_choose: ((v: string) -> ())?
+	on_choose: ((v: string) -> ())?,
+	-- True once each time it's asked to open (followed: it may be asked
+	-- before the panel it's in has opened and built it).
+	asked: (() -> boolean)?
 ): Node
 	local function current(): Choice
 		local v = value:get()
@@ -619,6 +637,13 @@ local function submenu(
 		-- row it opens from sits 5 inside it, its inset and border).
 		placement = { side = "right", align = "start", offset = 7 },
 		trigger = function(menu: Dropdown.Menu): Node
+			if asked then
+				ui.effect(function()
+					if asked() and not menu.open:peek() then
+						menu.toggle()
+					end
+				end)
+			end
 			return ui.menu_item(Menu.look {
 				label = label,
 				bg = function()
@@ -699,8 +724,22 @@ local function work_in(
 	device: State<string?>?,
 	devices: ({ Device } | State<{ Device }> | () -> { Device })?,
 	reach: State<string?>?,
-	reach_default: (() -> string?)?
+	reach_default: (() -> string?)?,
+	open_projects: State<number>?
 ): Node
+	-- Each bump of `open_projects` opens the projects once.
+	local projects_asked: (() -> boolean)? = nil
+	if open_projects then
+		local handled = open_projects:peek()
+		projects_asked = function(): boolean
+			local n = open_projects:get()
+			if n == handled then
+				return false
+			end
+			handled = n
+			return true
+		end
+	end
 	local rows: { Node } = {
 		Menu.Heading { locale.t("ds.composer.work_in") },
 	}
@@ -767,7 +806,7 @@ local function work_in(
 				worded({ icon = "plus", on_click = on_new_project }, { label = "ds.composer.project.new" }),
 			}, function(): { Choice }
 				return { worded({ value = NO_PROJECT, icon = "folder" }, { label = "ds.composer.project.none" }) }
-			end)
+			end, nil, projects_asked)
 		)
 	end
 	if checkout then
@@ -1292,6 +1331,9 @@ return ui.component(function(props: Props): Node
 			end
 		end)
 	end
+	-- Forge (link-previews): bare addresses in the draft as chips, while
+	-- Link previews is on.
+	local links = LinkChips.use { field = field, value = value }
 	-- Asked to: the keys, the caret at the end.
 	if props.focus then
 		local focus = props.focus
@@ -1574,6 +1616,7 @@ return ui.component(function(props: Props): Node
 			loading = props.models_loading,
 			model_label = props.model_label,
 			default_model = props.default_model,
+			lock = props.model_lock,
 			accounts = props.accounts,
 			account_group = props.account_group,
 			on_account = props.on_account,
@@ -1637,6 +1680,10 @@ return ui.component(function(props: Props): Node
 		on_click = props.on_dictate,
 		Icon { name = "microphone", size = 18 },
 	})
+	-- (Forge: the key that sends, as `send_with` has it.)
+	local function send_key(): string
+		return if props.send_with ~= nil and props.send_with() == "mod_enter" then "cmd+enter" else "enter"
+	end
 	local function send_control(): Node
 		return Button {
 			shape = "pill",
@@ -1650,6 +1697,18 @@ return ui.component(function(props: Props): Node
 			end,
 			on_press = if spoken then spoken.on_send_press else nil,
 			on_click = send,
+			-- Forge (queue-send-now): what ↩ does while a turn runs.
+			tooltip = Tooltip {
+				function(): string
+					if not (running and running:get()) then
+						return locale.s("ds.composer.send_message")
+					end
+					if send_key() ~= "enter" then
+						return locale.s("ds.composer.forge_queue_tip_mod", { key = ui.shortcut_text(send_key()) })
+					end
+					return locale.s("ds.composer.forge_queue_tip", { key = ui.shortcut_text("enter") })
+				end,
+			},
 			Icon { name = "arrow-up", size = 14 },
 		}
 	end
@@ -1678,6 +1737,17 @@ return ui.component(function(props: Props): Node
 		icon = true,
 		label = locale.t("ds.composer.stop"),
 		on_click = props.on_stop,
+		-- Forge (queue-send-now): with a message queued that can go, what ↩
+		-- does here.
+		tooltip = Tooltip {
+			function(): string
+				local next_up = props.on_queue_now ~= nil and props.queue ~= nil and QueueNow.head(props.queue:get()) ~= nil
+				if next_up and send_key() == "enter" then
+					return locale.s("ds.composer.forge_stop_tip", { key = ui.shortcut_text("enter") })
+				end
+				return locale.s("ds.composer.stop")
+			end,
+		},
 		ui.div { w = 10, h = 10, rounded = ui.raw(3, "the stop glyph's corner"), bg = "$zeron.primary.text" },
 	}
 	-- A question's way through: Back (from the second page), then Submit
@@ -2213,13 +2283,19 @@ return ui.component(function(props: Props): Node
 				-- and struck text in their faces, code washed; and a wash
 				-- behind each file, command or skill mentioned.
 				highlight = mentions.highlight,
+				-- Forge (link-previews): an address shown as its chip.
+				atoms = links.atoms,
+				on_atoms = links.on_atoms,
+				on_atom_hover = links.on_atom_hover,
+				on_atom_press = links.on_atom_press,
 				active_descendant = m.descendant,
-				on_caret = if spoken
-					then function(line, column, anchor, focus)
-						m.on_caret(line, column, anchor, focus)
+				on_caret = function(line, column, anchor, focus)
+					m.on_caret(line, column, anchor, focus)
+					links.on_caret(line, column, anchor, focus)
+					if spoken then
 						spoken.on_caret()
 					end
-					else m.on_caret,
+				end,
 				on_change = if spoken then spoken.on_change else nil,
 				on_focus = function()
 					m.on_focus(true)
@@ -2312,6 +2388,13 @@ return ui.component(function(props: Props): Node
 							end
 						end
 						if stopping() then
+							-- Forge (queue-send-now): empty while a turn runs, ↩
+							-- sends the next queued message now. (⌘↩ above keeps
+							-- the newest row's own action.)
+							local head = if props.on_queue_now and props.queue then QueueNow.head(props.queue:peek()) else nil
+							if head and props.on_queue_now then
+								props.on_queue_now(head)
+							end
 							return true
 						end
 						send()
@@ -2335,6 +2418,9 @@ return ui.component(function(props: Props): Node
 					return false
 				end,
 			}, { takes_paste = props.on_paste_image ~= nil or props.on_files ~= nil })),
+			-- Forge (link-previews): over the chip under the pointer, to
+			-- say its address.
+			links.cover(),
 		},
 		-- The controls, on the pill's foot.
 		ui.div {
@@ -2413,7 +2499,8 @@ return ui.component(function(props: Props): Node
 						props.device,
 						props.devices :: any,
 						props.reach,
-						props.reach_default
+						props.reach_default,
+						props.open_where
 					)
 					else nil
 			end
@@ -2512,6 +2599,7 @@ return ui.component(function(props: Props): Node
 				list_when = in_project,
 				width = 280,
 				corridor = picker_corridor,
+				open_with = props.open_where,
 				head = head_node(),
 				trigger = function(menu: Dropdown.Menu): Node
 					return chip(menu, locale.t("ds.composer.branch.label"), {
@@ -2696,6 +2784,7 @@ return ui.component(function(props: Props): Node
 			can_steer = props.can_steer,
 			turn_running = props.turn_running,
 			on_queue_send = props.on_queue_send,
+			on_queue_now = props.on_queue_now,
 			on_queue_edit = props.on_queue_edit,
 			on_queue_remove = props.on_queue_remove,
 			on_queue_reorder = props.on_queue_reorder,
@@ -2837,6 +2926,8 @@ return ui.component(function(props: Props): Node
 				tray_pill,
 			}
 			else nil,
+		-- Forge: the chat's pull request and Slack threads, over its left end.
+		props.forge_pills,
 	}
 
 	if props.on_sizes then

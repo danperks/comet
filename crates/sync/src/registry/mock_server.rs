@@ -20,14 +20,38 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+/// One device's latest liveness beat (`live` frame).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveBeat {
+    pub at: i64,
+    pub chats: Vec<String>,
+}
+
+/// Inbound bytes per frame kind (`push`, `live`, `presence`, …) and the
+/// size of the last frame of each kind — the assertion surface for "small
+/// deltas" tests.
+#[derive(Debug, Clone, Default)]
+pub struct WireAccount {
+    pub frames: HashMap<String, u64>,
+    pub bytes: HashMap<String, u64>,
+    pub last_bytes: HashMap<String, u64>,
+}
+
 #[derive(Default)]
 struct Shared {
     rows: HashMap<(String, String), RegistryRow>,
     seq: u64,
     gc_floor: u64,
     presence: HashMap<String, i64>,
+    /// device → latest liveness beat (memory-only, like the DO).
+    live: HashMap<String, LiveBeat>,
     /// Pushes accepted per device (assertion surface for tests).
     pushes: HashMap<String, u64>,
+    /// Inbound frames per device.
+    account: HashMap<String, WireAccount>,
+    /// An edge from before liveness beats: no `caps` in `state`, and a
+    /// `live` frame is an unknown frame (error, not fatal).
+    legacy: bool,
 }
 
 /// A running mock registry server on a local TCP port.
@@ -45,9 +69,21 @@ type Frame = (Option<u64>, String);
 
 impl MockRegistryServer {
     pub async fn start() -> Self {
+        Self::start_with(false).await
+    }
+
+    /// An edge that predates liveness beats (compatibility tests).
+    pub async fn start_legacy() -> Self {
+        Self::start_with(true).await
+    }
+
+    async fn start_with(legacy: bool) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
         let addr = listener.local_addr().expect("addr");
-        let state = Arc::new(Mutex::new(Shared::default()));
+        let state = Arc::new(Mutex::new(Shared {
+            legacy,
+            ..Shared::default()
+        }));
         let (tx, _) = broadcast::channel::<Frame>(1024);
         let (drop_all, drop_rx) = tokio::sync::watch::channel(0u64);
         let accept_state = state.clone();
@@ -118,6 +154,20 @@ impl MockRegistryServer {
         lock(&self.state).pushes.get(device).copied().unwrap_or(0)
     }
 
+    /// The latest liveness beat `device` sent, if any.
+    pub fn liveness(&self, device: &str) -> Option<LiveBeat> {
+        lock(&self.state).live.get(device).cloned()
+    }
+
+    /// Inbound frame accounting for `device` (bytes per frame kind).
+    pub fn wire(&self, device: &str) -> WireAccount {
+        lock(&self.state)
+            .account
+            .get(device)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Simulate an operator wipe (`POST /reset`): clients re-seed on rejoin.
     pub fn reset(&self) {
         let mut state = lock(&self.state);
@@ -165,14 +215,28 @@ async fn serve(
                 let Ok(frame) = serde_json::from_str::<Value>(&text) else {
                     return;
                 };
-                match frame.get("t").and_then(Value::as_str) {
-                    Some("hello") => {
+                let kind = frame
+                    .get("t")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string();
+                if kind == "hello" {
+                    device = frame
+                        .get("device")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                }
+                {
+                    let mut state = lock(&state);
+                    let account = state.account.entry(device.clone()).or_default();
+                    *account.frames.entry(kind.clone()).or_default() += 1;
+                    *account.bytes.entry(kind.clone()).or_default() += text.len() as u64;
+                    account.last_bytes.insert(kind.clone(), text.len() as u64);
+                }
+                match kind.as_str() {
+                    "hello" => {
                         let cursor = frame.get("cursor").and_then(Value::as_u64);
-                        device = frame
-                            .get("device")
-                            .and_then(Value::as_str)
-                            .unwrap_or("")
-                            .to_string();
                         ready = true;
                         let reply = {
                             let state = lock(&state);
@@ -185,21 +249,29 @@ async fn serve(
                                 .values()
                                 .filter(|r| full || r.seq > cursor.unwrap_or(0))
                                 .collect();
-                            json!({
+                            let mut reply = json!({
                                 "t": "state",
                                 "seq": state.seq,
                                 "full": full,
                                 "gcFloor": state.gc_floor,
                                 "rows": rows,
                                 "presence": state.presence,
-                            })
-                            .to_string()
+                            });
+                            if !state.legacy {
+                                reply["caps"] = json!(["live"]);
+                                reply["live"] = json!(state
+                                    .live
+                                    .iter()
+                                    .map(|(d, b)| (d.clone(), json!({"at": b.at, "chats": b.chats})))
+                                    .collect::<serde_json::Map<_, _>>());
+                            }
+                            reply.to_string()
                         };
                         if sink.send(WsMessage::Text(reply)).await.is_err() {
                             return;
                         }
                     }
-                    Some("push") if ready => {
+                    "push" if ready => {
                         let batch = frame
                             .get("batch")
                             .and_then(Value::as_str)
@@ -273,7 +345,7 @@ async fn serve(
                             return;
                         }
                     }
-                    Some("presence") if ready => {
+                    "presence" if ready => {
                         let at = frame.get("at").and_then(Value::as_i64).unwrap_or(0);
                         lock(&state).presence.insert(device.clone(), at);
                         // Every OTHER socket, as the DO's handlePresence.
@@ -282,7 +354,31 @@ async fn serve(
                             json!({"t":"presence","device":device,"at":at}).to_string(),
                         ));
                     }
-                    Some("probe") => {
+                    "live" if ready && !lock(&state).legacy => {
+                        // Memory-only, relayed as a `beat` like the DO does.
+                        // Every mock client declares `live`, so no legacy
+                        // `rows` synthesis here.
+                        let at = frame.get("at").and_then(Value::as_i64).unwrap_or(0);
+                        let chats: Vec<String> = frame
+                            .get("chats")
+                            .and_then(Value::as_array)
+                            .map(|a| {
+                                a.iter()
+                                    .filter_map(|v| v.as_str().map(str::to_owned))
+                                    .collect()
+                            })
+                            .unwrap_or_default();
+                        let beat = LiveBeat { at, chats };
+                        let relay = json!({
+                            "t": "beat",
+                            "presence": {},
+                            "live": { device.clone(): {"at": beat.at, "chats": beat.chats} },
+                        })
+                        .to_string();
+                        lock(&state).live.insert(device.clone(), beat);
+                        let _ = bcast.send((Some(conn), relay));
+                    }
+                    "probe" => {
                         let seq = lock(&state).seq;
                         if sink
                             .send(WsMessage::Text(

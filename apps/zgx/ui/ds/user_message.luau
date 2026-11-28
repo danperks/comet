@@ -54,6 +54,8 @@ export type Props = {
 	link_menu: ((target: string) -> { Markdown.LinkEntry }?)?,
 	pictures: ReplyPicture.Pictures?,
 	find: any?,
+	-- (Forge: dimmed, a message that never ran, ds/forge_not_sent.)
+	opacity: (() -> number)?,
 }
 
 -- What a prompt carries, by the name its words give each (an `@`
@@ -328,6 +330,7 @@ return ui.component(function(props: Props): Node
 		items = "end",
 		gap = "$space.2",
 		role = "article",
+		opacity = props.opacity,
 		label = locale.t("ds.user_message.you"),
 		-- What came with it rides above the words, at the right, as Zeron's do
 		-- (not part of a selection of the words: it isn't what was said).

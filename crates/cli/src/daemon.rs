@@ -32,6 +32,7 @@ const CAPTURED_ENV: &[&str] = &[
     "ZERON_CALLBACK_PORT",
     "ZERON_HARNESS",
     "ZERON_DEVICE_NAME",
+    "ZERON_AUTO_UPDATE",
     "RUST_LOG",
 ];
 
@@ -72,8 +73,11 @@ pub fn install(data_dir: &Path) -> anyhow::Result<()> {
     println!(
         "Without a saved account the engine stays local-only; sign-in and restart are optional for sync."
     );
+    // The service's stdout is not a terminal, so its events go to the
+    // rotating file only; the service manager's log is left with raw stderr.
     println!(
-        "Logs: {}",
+        "Logs: {} (crash output: {})",
+        data_dir.join("logs/zeron-headless.log").display(),
         if cfg!(target_os = "macos") {
             format!("{}", data_dir.join("daemon.log").display())
         } else {

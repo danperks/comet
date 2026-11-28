@@ -153,6 +153,16 @@ end
 -- (A headless host draws no WebP: a new chat on no picture.)
 local appearance = require("@app/screens/shell/appearance")
 appearance.wallpaper:set("none")
+-- The window comes back to the front (a test's kit can't send it to the
+-- back): what the shell does then (screens/shell/activation_focus).
+ui.command {
+	id = "fixture.window_activated",
+	title = "Fixture: the window comes back to the front",
+	menu = "Fixture",
+	run = function()
+		require("@app/screens/shell/activation_focus").activated()
+	end,
+}
 -- A wallpaper chosen, for what stands over a new chat's art (v2's
 -- title-bar island): its picture needn't draw.
 ui.command {
@@ -313,6 +323,19 @@ local function find(id: string): any
 	end
 	return nil
 end
+
+-- Forge: Zeron Agents' host calls, and their chats among these sessions
+-- (forge_agents_stub; tests/forge_agents_sidebar).
+require("./forge_agents_stub").shell(model, publish)
+-- Forge: the sidebar's view options' fixtures (forge_sidebar_stub;
+-- tests/forge_sidebar_*).
+require("./forge_sidebar_stub").shell(model, publish)
+-- Forge: the account's transcript level, for Settings → Appearance's row
+-- (forge_density_stub; tests/forge_density).
+require("./forge_density_stub")
+-- Forge (sound-pack): the interface's cues, kept instead of played
+-- (forge_cues_stub; tests/forge_cues).
+require("./forge_cues_stub")
 
 -- What the shell asked of the host, in order (`calls`).
 local said: { string } = {}

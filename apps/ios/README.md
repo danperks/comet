@@ -35,7 +35,8 @@ Zeron/
   Core/        Generated UniFFI bindings; Fonts (the exact bytes Rust measures,
                registered with CoreText) + CoreText fallback measurer
   Design/      Palette (Zeron color roles → light/dark), Glass helpers,
-               cell-grid status glyph, harness brand marks
+               cell-grid status glyph, harness brand marks, the Home Screen
+               icons Settings offers (AppIcon: Light, the primary, and Dark)
   Transcript/  TranscriptListView (virtualized scroll host over LayoutFrame),
                RowView/RowModel (CoreText painter for Rust display lists,
                streaming veil), FrameRelay
@@ -49,6 +50,10 @@ Zeron/
                send/queue/steer/stop), question and queue panels, attachments
   Threads/     Sessions (foldable sidebar sections)/folder/search lists,
                cells, new-project folder browser
+  Files/       A chat's workspace (the session's folder button): tree with
+               Git status and live updates, name/content search, preview and
+               editing, rename/move/delete, Add to chat — the desktop
+               explorer's workspace-file RPCs over the host bridge
   Shell/       Tab bar (Sessions, Settings, search; "New session" accessory
                with live summary), sign-in
   Debug/       Transcript lab + hitch meter

@@ -65,7 +65,7 @@ pub fn encode_component(value: &str) -> String {
     out
 }
 
-fn decode_component(value: &str) -> Result<String, &'static str> {
+pub fn decode_component(value: &str) -> Result<String, &'static str> {
     let bytes = value.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut index = 0;

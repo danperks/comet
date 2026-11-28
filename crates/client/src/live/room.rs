@@ -1,8 +1,17 @@
 //! One chat's chat2 room membership: the viewer sink (remote rows → the
 //! session doc), durable local publication (own commands/queue rows → the
-//! outbox → the room), debounced snapshot+cursor persistence, and the join
-//! loop that NEVER gives up (the legacy one-shot join left a chat dark until
+//! outbox → the room), debounced incremental persistence, and the join loop
+//! that NEVER gives up (the legacy one-shot join left a chat dark until
 //! relaunch).
+//!
+//! Persistence is a snapshot row plus an append-only log of Loro updates
+//! (`DocsStore::append_snapshot_update`): while rows stream in, each debounce
+//! window writes only the ops since the last write (~100 B per commit) with
+//! the cursor as of then, never the multi-MB doc. The log is folded into a
+//! fresh snapshot (compaction, one transaction) only when it grows past
+//! [`COMPACT_LOG_BYTES`]/[`COMPACT_LOG_ROWS`], or past the smaller idle
+//! thresholds on close/eviction/background. Load = snapshot, then the log in
+//! order. A kill between appends loses at most one debounce window.
 //!
 //! Shape follows the engine's `EngineChatSink` / `ChatPersistence`, minus
 //! host duties (checkpoint posting, command execution).
@@ -12,7 +21,7 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use loro::VersionVector;
+use loro::{ExportMode, VersionVector};
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 use zeron_doc::SessionDoc;
@@ -29,13 +38,40 @@ use crate::lock;
 
 /// chat2 doc epoch stamped on every snapshot (pre-chat2 epochs are ignored).
 pub(crate) const CHAT2_DOC_EPOCH: u32 = 2;
-/// Snapshot flush cadence while rows stream in.
-const SAVE_INTERVAL: Duration = Duration::from_secs(1);
+/// Debounce for non-urgent writes while rows stream in: everything that
+/// lands in the window goes out as one appended update.
+const SAVE_INTERVAL: Duration = Duration::from_secs(3);
+/// Fold the update log into a fresh snapshot once it holds this much. Both
+/// bound the replay on open; the snapshot rewrite they trigger is the only
+/// doc-sized write on the streaming path, once per megabyte of deltas.
+pub(crate) const COMPACT_LOG_BYTES: u64 = 1024 * 1024;
+pub(crate) const COMPACT_LOG_ROWS: u64 = 2048;
+/// Lower bar when the room closes, is evicted or the app backgrounds: a
+/// log this size is worth folding while nothing is on screen, a few small
+/// rows are not (a 5 MB rewrite for 100 B of delta is the thing this module
+/// exists to stop).
+pub(crate) const IDLE_COMPACT_LOG_BYTES: u64 = 128 * 1024;
+pub(crate) const IDLE_COMPACT_LOG_ROWS: u64 = 256;
+
+/// What the store holds for a chat as [`load_local`] found it — the point the
+/// [`Persister`] continues from.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct Persisted {
+    /// Oplog version on disk (snapshot plus logged updates).
+    pub vv: VersionVector,
+    /// Verified chat2 cursor on disk (0 when unverified or absent).
+    pub cursor: u64,
+    /// A verified epoch-2 snapshot row imported cleanly, so updates can be
+    /// appended to it. Otherwise the first write is a fresh snapshot.
+    pub has_base: bool,
+    pub log_rows: u64,
+    pub log_bytes: u64,
+}
 
 /// Loaded local state for a chat (instant open).
 pub(crate) struct LocalDoc {
     pub doc: SessionDoc,
-    pub cursor: u64,
+    pub persisted: Persisted,
     /// A snapshot or outbox existed — content is on screen immediately.
     pub had_content: bool,
     /// Newest journal row replayed here: the next save covers it.
@@ -49,19 +85,49 @@ pub(crate) fn parked_inbox(chat_id: &str) -> String {
 }
 
 /// Restore a chat doc from disk: the chat2 snapshot (epoch ≥ 2 only — a
-/// retired s2 lineage is never imported), any unacknowledged own writes, and what
-/// came by relay since the last save, which nothing on the edge can give back.
+/// retired s2 lineage is never imported), the incremental updates logged on
+/// top of it, any unacknowledged own writes, and what came by relay since the
+/// last save, which nothing on the edge can give back.
 pub(crate) fn load_local(store: &DocsStore, chat_id: &str) -> LocalDoc {
     let raw = loro::LoroDoc::new();
-    let mut cursor = 0;
+    let mut persisted = Persisted::default();
     let mut had_content = false;
     match store.load_snapshot_with_cursor(chat_id) {
         Ok(Some((bytes, stored_cursor, epoch))) if epoch >= CHAT2_DOC_EPOCH => {
             match raw.import(&bytes) {
                 Ok(_) => {
                     had_content = true;
-                    if store.snapshot_cursor_verified(chat_id).unwrap_or(false) {
-                        cursor = stored_cursor;
+                    let verified = store.snapshot_cursor_verified(chat_id).unwrap_or(false);
+                    if verified {
+                        persisted.cursor = stored_cursor;
+                        persisted.has_base = true;
+                    }
+                    // The log was appended by the persister on top of a
+                    // verified snapshot; its cursors supersede the row's.
+                    match store.load_snapshot_updates(chat_id) {
+                        Ok(updates) => {
+                            for update in updates {
+                                persisted.log_rows += 1;
+                                persisted.log_bytes += update.bytes.len() as u64;
+                                if !update.bytes.is_empty()
+                                    && let Err(err) = raw.import(&update.bytes)
+                                {
+                                    // Stop at the first bad row: the cursor
+                                    // stays at content we hold, and the next
+                                    // write is a fresh snapshot (clearing the
+                                    // log) rather than more rows on top of it.
+                                    tracing::warn!(chat = %chat_id, error = %err, "logged chat update unreadable; recompacting");
+                                    persisted.has_base = false;
+                                    break;
+                                }
+                                if verified {
+                                    persisted.cursor = update.cursor;
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(chat = %chat_id, error = %err, "chat update log load failed")
+                        }
                     }
                 }
                 Err(err) => {
@@ -72,6 +138,7 @@ pub(crate) fn load_local(store: &DocsStore, chat_id: &str) -> LocalDoc {
         Ok(_) => {}
         Err(err) => tracing::warn!(chat = %chat_id, error = %err, "chat snapshot load failed"),
     }
+    persisted.vv = raw.oplog_vv();
     if let Ok(pending) = store.pending_chat_updates(chat_id) {
         for (_, bytes) in pending {
             if raw.import(&bytes).is_ok() {
@@ -112,14 +179,24 @@ pub(crate) fn load_local(store: &DocsStore, chat_id: &str) -> LocalDoc {
     }
     LocalDoc {
         doc: SessionDoc::from_doc(raw),
-        cursor,
+        persisted,
         had_content,
         journaled,
     }
 }
 
-/// Debounced snapshot + cursor writer (cursor sampled BEFORE export, both
-/// committed in one transaction).
+/// Where the last write left the store (guarded by the write lock).
+struct Saved {
+    vv: VersionVector,
+    cursor: u64,
+    has_base: bool,
+    log_rows: u64,
+    log_bytes: u64,
+}
+
+/// Debounced incremental writer: appends `export(updates(since saved))` +
+/// the cursor sampled before it, in one transaction; compacts rarely (see
+/// the module docs). Nothing is written when neither doc nor cursor moved.
 pub(crate) struct Persister {
     doc: Weak<SessionDoc>,
     store: Arc<DocsStore>,
@@ -128,8 +205,10 @@ pub(crate) struct Persister {
     generation: AtomicU64,
     saved: AtomicU64,
     urgent: AtomicBool,
-    write: Mutex<()>,
+    write: Mutex<Saved>,
     wake: Arc<Notify>,
+    /// Compactions performed (tests / diagnostics).
+    compactions: AtomicU64,
     /// Newest row in the relay journal, and how far a save has retired it. A row is
     /// journaled after its import, so an export begun once it's noted holds it.
     journaled: AtomicI64,
@@ -141,18 +220,25 @@ impl Persister {
         doc: &Arc<SessionDoc>,
         store: Arc<DocsStore>,
         chat_id: &str,
-        cursor: u64,
+        persisted: Persisted,
     ) -> Arc<Self> {
         Arc::new(Self {
             doc: Arc::downgrade(doc),
             store,
             chat_id: chat_id.to_owned(),
-            cursor: AtomicU64::new(cursor),
+            cursor: AtomicU64::new(persisted.cursor),
             generation: AtomicU64::new(0),
             saved: AtomicU64::new(0),
             urgent: AtomicBool::new(false),
-            write: Mutex::new(()),
+            write: Mutex::new(Saved {
+                vv: persisted.vv,
+                cursor: persisted.cursor,
+                has_base: persisted.has_base,
+                log_rows: persisted.log_rows,
+                log_bytes: persisted.log_bytes,
+            }),
             wake: Arc::new(Notify::new()),
+            compactions: AtomicU64::new(0),
             journaled: AtomicI64::new(0),
             retired: AtomicI64::new(0),
         })
@@ -172,7 +258,7 @@ impl Persister {
                 tokio::select! {
                     _ = cancel.cancelled() => {
                         if let Some(this) = weak.upgrade() {
-                            let _ = tokio::task::spawn_blocking(move || this.flush()).await;
+                            let _ = tokio::task::spawn_blocking(move || this.settle()).await;
                         }
                         return;
                     }
@@ -195,6 +281,12 @@ impl Persister {
         self.cursor.load(Ordering::Acquire)
     }
 
+    /// A verified snapshot is on disk, so the cursor means something and
+    /// updates can be appended to it.
+    pub(crate) fn has_base(&self) -> bool {
+        lock(&self.write).has_base
+    }
+
     pub(crate) fn applied(&self, cursor: u64, urgent: bool) {
         self.cursor.fetch_max(cursor, Ordering::AcqRel);
         self.dirty(urgent);
@@ -213,45 +305,132 @@ impl Persister {
         self.wake.notify_one();
     }
 
-    /// Write now if anything changed since the last save (blocking I/O).
+    /// Write the delta since the last save, if anything changed (blocking
+    /// I/O). Compacts only past [`COMPACT_LOG_BYTES`]/[`COMPACT_LOG_ROWS`].
     pub(crate) fn flush(&self) {
-        let _serial = lock(&self.write);
+        self.write(false);
+    }
+
+    /// Close/eviction/background: flush, and fold a log past the idle
+    /// thresholds into a snapshot while nothing is on screen.
+    pub(crate) fn settle(&self) {
+        self.write(true);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn compactions(&self) -> u64 {
+        self.compactions.load(Ordering::Acquire)
+    }
+
+    fn write(&self, settling: bool) {
+        let mut saved = lock(&self.write);
         let generation = self.generation.load(Ordering::Acquire);
-        if generation == self.saved.load(Ordering::Acquire) {
+        // Idle fold: a log past the idle bar is worth a snapshot even when
+        // nothing new arrived since the last append.
+        let idle_fold = settling
+            && saved.has_base
+            && (saved.log_rows >= IDLE_COMPACT_LOG_ROWS
+                || saved.log_bytes >= IDLE_COMPACT_LOG_BYTES);
+        if generation == self.saved.load(Ordering::Acquire) && !idle_fold {
             return;
         }
         let Some(doc) = self.doc.upgrade() else {
             return;
         };
+        // Cursor and version are sampled BEFORE the export: ops that land in
+        // between go out now and again next time (a Loro re-import is a
+        // no-op), never get skipped.
         let cursor = self.cursor();
         // Before the export: only what's noted by now is certainly in it.
         let journaled = self.journaled.load(Ordering::Acquire);
-        let bytes = match doc.export_snapshot() {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                tracing::warn!(chat = %self.chat_id, error = %err, "chat snapshot export failed");
-                return;
-            }
-        };
-        match self.store.save_verified_snapshot_with_cursor(
-            &self.chat_id,
-            &bytes,
-            cursor,
-            CHAT2_DOC_EPOCH,
-        ) {
-            Ok(()) => {
-                self.saved.store(generation, Ordering::Release);
-                if journaled > self.retired.load(Ordering::Acquire) {
-                    match self.store.retire_chat_inbox(&self.chat_id, journaled) {
-                        Ok(()) => self.retired.store(journaled, Ordering::Release),
-                        Err(err) => {
-                            tracing::warn!(chat = %self.chat_id, error = %err, "relay journal retirement failed")
-                        }
-                    }
+        let vv = doc.doc().oplog_vv();
+        let doc_changed = vv != saved.vv;
+        let cursor_changed = cursor != saved.cursor;
+        if !doc_changed && !cursor_changed && !idle_fold {
+            // Spurious wake (a duplicate row, a no-op import): nothing to write.
+            self.saved.store(generation, Ordering::Release);
+            return;
+        }
+        let delta = if saved.has_base && doc_changed {
+            match doc.doc().export(ExportMode::updates(&saved.vv)) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    tracing::warn!(chat = %self.chat_id, error = %err, "chat update export failed");
+                    return;
                 }
             }
+        } else {
+            Vec::new()
+        };
+        let log_rows = saved.log_rows + u64::from(doc_changed || cursor_changed);
+        let log_bytes = saved.log_bytes + delta.len() as u64;
+        let compact = !saved.has_base
+            || log_rows > COMPACT_LOG_ROWS
+            || log_bytes > COMPACT_LOG_BYTES
+            || (settling
+                && (log_rows >= IDLE_COMPACT_LOG_ROWS || log_bytes >= IDLE_COMPACT_LOG_BYTES));
+        if compact {
+            let bytes = match doc.export_snapshot() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    tracing::warn!(chat = %self.chat_id, error = %err, "chat snapshot export failed");
+                    return;
+                }
+            };
+            match self.store.save_verified_snapshot_with_cursor(
+                &self.chat_id,
+                &bytes,
+                cursor,
+                CHAT2_DOC_EPOCH,
+            ) {
+                Ok(()) => {
+                    *saved = Saved {
+                        vv,
+                        cursor,
+                        has_base: true,
+                        log_rows: 0,
+                        log_bytes: 0,
+                    };
+                    self.compactions.fetch_add(1, Ordering::AcqRel);
+                    self.saved.store(generation, Ordering::Release);
+                    self.retire_journal(journaled);
+                }
+                Err(err) => {
+                    tracing::warn!(chat = %self.chat_id, error = %err, "chat snapshot save failed")
+                }
+            }
+            return;
+        }
+        match self
+            .store
+            .append_snapshot_update(&self.chat_id, &delta, cursor)
+        {
+            Ok(()) => {
+                saved.vv = vv;
+                saved.cursor = cursor;
+                saved.log_rows = log_rows;
+                saved.log_bytes = log_bytes;
+                self.saved.store(generation, Ordering::Release);
+                self.retire_journal(journaled);
+            }
             Err(err) => {
-                tracing::warn!(chat = %self.chat_id, error = %err, "chat snapshot save failed")
+                tracing::warn!(chat = %self.chat_id, error = %err, "chat update append failed; next write snapshots");
+                // Whatever is on disk is no longer a base we can trust to
+                // append to (e.g. the row vanished); rebuild it next time.
+                saved.has_base = false;
+            }
+        }
+    }
+
+    /// The relay journal up to `journaled` is in what was just saved.
+    fn retire_journal(&self, journaled: i64) {
+        if journaled <= self.retired.load(Ordering::Acquire) {
+            return;
+        }
+        match self.store.retire_chat_inbox(&self.chat_id, journaled) {
+            Ok(()) => self.retired.store(journaled, Ordering::Release),
+            Err(err) => {
+                tracing::warn!(chat = %self.chat_id, error = %err, "relay journal retirement failed")
             }
         }
     }
@@ -601,13 +780,27 @@ impl CheckpointFetcher for ChatHttp {
 }
 
 impl ChatHttp {
-    fn pull(&self, after: u64, reader: PullReader) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+    /// `GET /chat2/{id}/rows?after=` at `priority`: the raw length-prefixed
+    /// frame body (state, rows, rowsDone).
+    pub(crate) fn fetch_rows_with(
+        &self,
+        after: u64,
+        priority: zeron_sync::budget::Priority,
+    ) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
+        let reader = if self.relay { PullReader::Relay } else { PullReader::Stored };
+        self.pull(after, reader, priority)
+    }
+
+    fn pull(
+        &self,
+        after: u64,
+        reader: PullReader,
+        priority: zeron_sync::budget::Priority,
+    ) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
         let bearer = self.bearer.clone();
         let url = urls::chat_rows(&self.edge, &self.chat_id, after, &self.device_id, reader);
         Box::pin(async move {
-            let _permit = zeron_sync::budget::shared()
-                .http(zeron_sync::budget::Priority::Interactive)
-                .await?;
+            let _permit = zeron_sync::budget::shared().http(priority).await?;
             let token = bearer.get().await?;
             let response = crate::auth::http()
                 .get(url)
@@ -629,13 +822,12 @@ impl ChatHttp {
 
 impl ChatTransport for ChatHttp {
     fn fetch_rows(&self, after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
-        let reader = if self.relay { PullReader::Relay } else { PullReader::Stored };
-        self.pull(after, reader)
+        self.fetch_rows_with(after, zeron_sync::budget::Priority::Interactive)
     }
 
     fn fetch_rows_fallback(&self, after: u64) -> BoxFuture<'static, Result<Vec<u8>, SyncError>> {
         let reader = if self.relay { PullReader::Socketless } else { PullReader::Stored };
-        self.pull(after, reader)
+        self.pull(after, reader, zeron_sync::budget::Priority::Interactive)
     }
 
     fn push(
@@ -711,7 +903,6 @@ pub(crate) struct Room {
     pub(crate) status: Arc<RoomStatus>,
     pub(crate) persister: Arc<Persister>,
     cancel: CancellationToken,
-    _local_updates: loro::Subscription,
     /// The relay layer's state. None: this client doesn't run it.
     relay: Option<RoomRelay>,
 }
@@ -731,10 +922,17 @@ struct RoomRelay {
 #[derive(Default)]
 struct Slot {
     client: Option<ChatClient>,
-    /// Own updates committed before the client existed (also durable in the
-    /// store's outbox; handed to the client on join — duplicates are
+    /// Own updates published before the client existed (durable in the
+    /// store's outbox too; handed to the client on join — duplicates are
     /// idempotent: batch-id dedupe + Loro re-import no-op).
     unsent: Vec<(String, Vec<u8>)>,
+    /// The store's outbox held rows for this chat when the room started
+    /// (a send from before a restart, or before this room opened). Counts
+    /// as pending until the client exists — it loads that outbox itself and
+    /// is authoritative after.
+    durable_pending: bool,
+    /// No live relays wanted ([`Room::set_attached`]); applied on join too.
+    detached: bool,
 }
 
 pub(crate) struct RoomDeps {
@@ -760,23 +958,30 @@ pub(crate) struct RoomDeps {
 }
 
 impl Room {
-    /// Start publishing local writes and joining the room. `cursor` is the
-    /// verified cursor from [`load_local`].
+    /// Join the room and push what the outbox holds. `persister` is the
+    /// session's (already started): it outlives the room, so a room reopened
+    /// after a close resumes from the cursor the last one reached. Own
+    /// writes reach the room through [`Room::publish`]; the session journals
+    /// them to the store's outbox first, whether or not a room exists.
     pub(crate) fn start(
         doc: &Arc<SessionDoc>,
         chat_id: &str,
-        cursor: u64,
+        persister: Arc<Persister>,
         deps: RoomDeps,
     ) -> Arc<Self> {
-        let persister = Persister::new(doc, deps.store.clone(), chat_id, cursor);
         let cancel = deps.cancel.child_token();
-        persister.start(cancel.clone());
         if deps.journaled > 0 {
             // Replayed at load: the next save holds it, and only then does it go.
             persister.note_journaled(deps.journaled);
             persister.dirty(false);
         }
-        let slot = Arc::new(Mutex::new(Slot::default()));
+        let slot = Arc::new(Mutex::new(Slot {
+            durable_pending: deps
+                .store
+                .has_pending_chat_updates(chat_id)
+                .unwrap_or(false),
+            ..Slot::default()
+        }));
         let sink = Arc::new(ViewerSink {
             doc: Arc::downgrade(doc),
             store: deps.store.clone(),
@@ -810,49 +1015,37 @@ impl Room {
             .as_ref()
             .map_or_else(|| Arc::new(Mutex::new(deps.route.host.clone())), |r| r.host.clone());
 
-        // Own writes (commands, queue rows): durable outbox first, then the
-        // live client (or the pre-join buffer).
-        let publish_slot = slot.clone();
-        let store = deps.store.clone();
-        let publish_chat = chat_id.to_owned();
-        let publish_persister = persister.clone();
-        // The durable copy above is what counts: this one only schedules the
-        // follow-up announce that lets the host check it has everything.
-        let shortcut = relay
-            .as_ref()
-            .map(|r| (r.handle.clone(), r.relayed.clone()));
-        let local_updates = doc
-            .doc()
-            .subscribe_local_update(Box::new(move |bytes: &Vec<u8>| {
-                let batch_id = crate::new_id();
-                let mut slot = lock(&publish_slot);
-                if let Err(err) = store.enqueue_chat_update(&publish_chat, &batch_id, bytes) {
-                    tracing::warn!(chat = %publish_chat, error = %err, "outbox enqueue failed");
-                }
-                match &slot.client {
-                    Some(client) => client.enqueue_batch(batch_id, bytes.clone()),
-                    None => slot.unsent.push((batch_id, bytes.clone())),
-                }
-                if let Some((relay, relayed)) = &shortcut
-                    && relayed.load(Ordering::Acquire)
-                {
-                    relay.local_update(bytes.clone(), false);
-                }
-                publish_persister.dirty(false);
-                true
-            }));
-
         let room = Arc::new(Self {
             chat_id: chat_id.to_owned(),
             slot,
             status: Arc::new(RoomStatus::default()),
             persister,
             cancel,
-            _local_updates: local_updates,
             relay,
         });
         room.spawn_join(sink, host, deps);
         room
+    }
+
+    /// An own update the session has already journaled to the outbox: hand
+    /// it to the live client, or hold it for the join (the client loads the
+    /// outbox when it is built; a batch it already has is deduped by id).
+    pub(crate) fn publish(&self, batch_id: String, bytes: Vec<u8>) {
+        // The durable copy is what counts: the relay only schedules the
+        // follow-up announce that lets the host check it has everything.
+        let announce = self
+            .relay
+            .as_ref()
+            .filter(|relay| relay.relayed.load(Ordering::Acquire))
+            .map(|relay| (relay.handle.clone(), bytes.clone()));
+        let mut slot = lock(&self.slot);
+        match &slot.client {
+            Some(client) => client.enqueue_batch(batch_id, bytes),
+            None => slot.unsent.push((batch_id, bytes)),
+        }
+        if let Some((relay, bytes)) = announce {
+            relay.local_update(bytes, false);
+        }
     }
 
     /// The chat, its host or this screen changed.
@@ -873,7 +1066,6 @@ impl Room {
             *since = None;
         }
     }
-
 
     fn spawn_join(self: &Arc<Self>, sink: Arc<ViewerSink>, host: Arc<Mutex<String>>, deps: RoomDeps) {
         let url: Arc<dyn UrlProvider> = Arc::new(ChatUrl {
@@ -947,6 +1139,9 @@ impl Room {
                 for (batch_id, bytes) in std::mem::take(&mut slot.unsent) {
                     client.enqueue_batch(batch_id, bytes);
                 }
+                if slot.detached {
+                    client.set_attached(false);
+                }
                 slot.client = Some(client);
             }
             on_status();
@@ -992,6 +1187,24 @@ impl Room {
         }
     }
 
+    /// Whether this room wants live relays. A chat nobody is looking at,
+    /// with nothing to send, detaches: the socket stays (membership, acks,
+    /// presence) but the room relays no commits to it, so a busy chat in
+    /// the background costs nothing per commit. Attaching catches up from
+    /// the cursor ([`ChatClient::set_attached`]).
+    pub(crate) fn set_attached(&self, attached: bool) {
+        let mut slot = lock(&self.slot);
+        slot.detached = !attached;
+        if let Some(client) = &slot.client {
+            client.set_attached(attached);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn attached(&self) -> bool {
+        !lock(&self.slot).detached
+    }
+
     /// Fresh socket (retry delivery).
     pub(crate) fn redial(&self) {
         if let Some(client) = &lock(&self.slot).client {
@@ -1017,19 +1230,15 @@ impl Room {
     pub(crate) fn has_pending_pushes(&self) -> bool {
         let slot = lock(&self.slot);
         !slot.unsent.is_empty()
-            || slot
-                .client
-                .as_ref()
-                .is_some_and(|c| c.stats().pending_pushes > 0)
+            || match &slot.client {
+                Some(client) => client.stats().pending_pushes > 0,
+                None => slot.durable_pending,
+            }
     }
 
     pub(crate) fn retry_at_ms(&self) -> Option<i64> {
         let at = self.status.retry_at_ms.load(Ordering::Acquire);
         (at > 0).then_some(at)
-    }
-
-    pub(crate) fn flush(&self) {
-        self.persister.flush();
     }
 }
 
@@ -1039,7 +1248,482 @@ impl Drop for Room {
         if let Some(client) = lock(&self.slot).client.take() {
             crate::runtime::shared().spawn(client.shutdown());
         }
-        self.persister.flush();
+        self.persister.settle();
+    }
+}
+
+#[cfg(test)]
+mod persist_tests {
+    use super::*;
+    use loro::LoroDoc;
+    use zeron_doc::{MessagePart, MessageRole, MessageStatus, SessionMessageEntry};
+
+    const CHAT: &str = "chat-room-persist";
+
+    fn open(dir: &std::path::Path) -> Arc<DocsStore> {
+        Arc::new(DocsStore::open(dir).unwrap())
+    }
+
+    fn entry(id: &str, text: String) -> SessionMessageEntry {
+        SessionMessageEntry {
+            id: id.into(),
+            role: MessageRole::Assistant,
+            parts: vec![MessagePart::Text {
+                id: format!("{id}-t"),
+                text,
+            }],
+            created_at: 1,
+            device_id: "host".into(),
+            status: Some(MessageStatus::Complete),
+            continuation_of: None,
+            duration_ms: None,
+        }
+    }
+
+    /// Host writes `count` messages of `bytes_each` text (one commit each).
+    /// Pseudo-random letters: real prose, not a repeating pattern the
+    /// snapshot encoder would squeeze away.
+    fn fill(host: &SessionDoc, from: usize, count: usize, bytes_each: usize) {
+        for i in from..from + count {
+            let mut x = (i as u64 + 1).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            let text: String = (0..bytes_each)
+                .map(|_| {
+                    x ^= x << 13;
+                    x ^= x >> 7;
+                    x ^= x << 17;
+                    (b'a' + (x % 26) as u8) as char
+                })
+                .collect();
+            host.push_message(&entry(&format!("m{i}"), text)).unwrap();
+        }
+    }
+
+    /// What the room sink does: import the host's delta into the viewer and
+    /// tell the persister which cursor that content stands at.
+    fn relay(host: &SessionDoc, viewer: &SessionDoc, persister: &Persister, cursor: u64) {
+        let delta = host
+            .doc()
+            .export(ExportMode::updates(&viewer.doc().oplog_vv()))
+            .unwrap();
+        viewer.doc().import(&delta).unwrap();
+        persister.applied(cursor, false);
+    }
+
+    fn same(a: &LoroDoc, b: &LoroDoc) -> bool {
+        a.oplog_vv() == b.oplog_vv() && a.get_deep_value() == b.get_deep_value()
+    }
+
+    fn snapshot_row(store: &DocsStore) -> (Vec<u8>, u64, u32) {
+        store.load_snapshot_with_cursor(CHAT).unwrap().unwrap()
+    }
+
+    fn log_len(store: &DocsStore) -> usize {
+        store.load_snapshot_updates(CHAT).unwrap().len()
+    }
+
+    /// Bytes SQLite wrote for the work since the last `reclaim_free_space`
+    /// (which checkpoints and truncates the WAL to zero).
+    fn wal_bytes(dir: &std::path::Path) -> u64 {
+        std::fs::metadata(dir.join("docs.sqlite3-wal")).map_or(0, |m| m.len())
+    }
+
+    /// Viewer doc + persister over a fresh store, hydrated from `host` at
+    /// `cursor` and compacted once (the first write establishes the base).
+    fn hydrated(
+        store: &Arc<DocsStore>,
+        host: &SessionDoc,
+        cursor: u64,
+    ) -> (Arc<SessionDoc>, Arc<Persister>) {
+        let viewer = Arc::new(SessionDoc::from_doc(LoroDoc::new()));
+        let persister = Persister::new(&viewer, store.clone(), CHAT, Persisted::default());
+        relay(host, &viewer, &persister, cursor);
+        persister.flush();
+        assert_eq!(
+            persister.compactions(),
+            1,
+            "first write is the base snapshot"
+        );
+        assert_eq!(log_len(store), 0);
+        (viewer, persister)
+    }
+
+    #[test]
+    fn room_streams_persist_as_appended_deltas_and_round_trip_on_load() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 50, 200);
+        let (viewer, persister) = hydrated(&store, &host, 1);
+        let base = snapshot_row(&store);
+        assert_eq!(base.1, 1);
+
+        for i in 0..20u64 {
+            fill(&host, 50 + i as usize, 1, 200);
+            relay(&host, &viewer, &persister, 2 + i);
+            persister.flush();
+        }
+        assert_eq!(log_len(&store), 20, "one appended row per flush");
+        assert_eq!(
+            persister.compactions(),
+            1,
+            "streaming never rewrites the snapshot"
+        );
+        assert_eq!(
+            snapshot_row(&store),
+            base,
+            "snapshot row untouched by appends"
+        );
+        assert!(store.snapshot_cursor_verified(CHAT).unwrap());
+
+        let loaded = load_local(&store, CHAT);
+        assert!(loaded.had_content);
+        assert!(
+            same(loaded.doc.doc(), host.doc()),
+            "snapshot + log == live doc"
+        );
+        assert_eq!(loaded.persisted.cursor, 21, "newest logged cursor wins");
+        assert!(loaded.persisted.has_base);
+        assert_eq!(loaded.persisted.log_rows, 20);
+        assert_eq!(loaded.persisted.vv, host.doc().oplog_vv());
+
+        // A persister resumed from that state keeps appending from the
+        // saved version: no re-export of history, no compaction.
+        let viewer2 = Arc::new(loaded.doc);
+        let resumed = Persister::new(&viewer2, store.clone(), CHAT, loaded.persisted);
+        fill(&host, 70, 1, 200);
+        relay(&host, &viewer2, &resumed, 22);
+        resumed.flush();
+        assert_eq!(log_len(&store), 21);
+        assert_eq!(resumed.compactions(), 0);
+        let updates = store.load_snapshot_updates(CHAT).unwrap();
+        assert!(
+            updates.last().unwrap().bytes.len() < 2048,
+            "last row is one message's delta"
+        );
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+    }
+
+    #[test]
+    fn room_flush_writes_nothing_when_neither_doc_nor_cursor_moved() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 10, 200);
+        let (viewer, persister) = hydrated(&store, &host, 5);
+        let base = snapshot_row(&store);
+
+        // Spurious wakes: dirty with nothing new, a duplicate import of
+        // bytes already held, a settle with a trivial log.
+        store.reclaim_free_space();
+        for _ in 0..5 {
+            persister.dirty(false);
+            persister.flush();
+        }
+        relay(&host, &viewer, &persister, 5); // duplicate: same content, same cursor
+        persister.flush();
+        persister.settle();
+        assert_eq!(wal_bytes(dir.path()), 0, "no SQLite write at all");
+        assert_eq!(log_len(&store), 0);
+        assert_eq!(snapshot_row(&store), base);
+
+        // A cursor-only advance (own-push ACK) is one tiny row, not a doc write.
+        persister.applied(6, true);
+        persister.flush();
+        let updates = store.load_snapshot_updates(CHAT).unwrap();
+        assert_eq!(updates.len(), 1);
+        assert!(updates[0].bytes.is_empty());
+        assert_eq!(updates[0].cursor, 6);
+        assert_eq!(load_local(&store, CHAT).persisted.cursor, 6);
+        assert_eq!(snapshot_row(&store), base);
+    }
+
+    #[test]
+    fn room_compacts_only_past_the_log_threshold() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 5, 50);
+        let (viewer, persister) = hydrated(&store, &host, 1);
+
+        for i in 0..COMPACT_LOG_ROWS {
+            fill(&host, 5 + i as usize, 1, 8);
+            relay(&host, &viewer, &persister, 2 + i);
+            persister.flush();
+        }
+        assert_eq!(log_len(&store) as u64, COMPACT_LOG_ROWS);
+        assert_eq!(persister.compactions(), 1);
+
+        // One more row crosses the threshold: snapshot in, log out, atomically.
+        fill(&host, 5 + COMPACT_LOG_ROWS as usize, 1, 8);
+        relay(&host, &viewer, &persister, 2 + COMPACT_LOG_ROWS);
+        persister.flush();
+        assert_eq!(persister.compactions(), 2);
+        assert_eq!(log_len(&store), 0);
+        let (bytes, cursor, epoch) = snapshot_row(&store);
+        assert_eq!((cursor, epoch), (2 + COMPACT_LOG_ROWS, CHAT2_DOC_EPOCH));
+        let fresh = LoroDoc::new();
+        fresh.import(&bytes).unwrap();
+        assert!(same(&fresh, host.doc()));
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+
+        // The byte threshold works the same way.
+        let before = persister.compactions();
+        let mut appended = 0u64;
+        let mut i = 0;
+        while appended <= COMPACT_LOG_BYTES && persister.compactions() == before {
+            fill(&host, 10_000 + i, 1, 16 * 1024);
+            relay(&host, &viewer, &persister, 5_000 + i as u64);
+            persister.flush();
+            appended += 16 * 1024;
+            i += 1;
+        }
+        assert_eq!(
+            persister.compactions(),
+            before + 1,
+            "byte threshold compacts"
+        );
+        assert_eq!(log_len(&store), 0);
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+    }
+
+    #[test]
+    fn room_settle_folds_only_a_log_past_the_idle_bar() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 5, 50);
+        let (viewer, persister) = hydrated(&store, &host, 1);
+
+        // A handful of rows: backgrounding flushes the delta, no rewrite.
+        for i in 0..5u64 {
+            fill(&host, 5 + i as usize, 1, 8);
+            relay(&host, &viewer, &persister, 2 + i);
+            persister.flush();
+        }
+        fill(&host, 100, 1, 8);
+        relay(&host, &viewer, &persister, 100);
+        persister.settle();
+        assert_eq!(persister.compactions(), 1);
+        assert_eq!(log_len(&store), 6, "settle appended the pending delta");
+        assert_eq!(load_local(&store, CHAT).persisted.cursor, 100);
+
+        // Past the idle bar, close/background folds it while nothing is on screen.
+        for i in 0..IDLE_COMPACT_LOG_ROWS {
+            fill(&host, 200 + i as usize, 1, 8);
+            relay(&host, &viewer, &persister, 200 + i);
+            persister.flush();
+        }
+        assert_eq!(persister.compactions(), 1, "the hot path left it alone");
+        persister.settle();
+        assert_eq!(persister.compactions(), 2);
+        assert_eq!(log_len(&store), 0);
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+        // Settling again with nothing new is a no-op.
+        store.reclaim_free_space();
+        persister.settle();
+        assert_eq!(wal_bytes(dir.path()), 0);
+    }
+
+    #[test]
+    fn room_recovers_from_a_kill_between_appends() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 10, 100);
+        let (viewer, persister) = hydrated(&store, &host, 1);
+        for i in 0..10u64 {
+            fill(&host, 10 + i as usize, 1, 100);
+            relay(&host, &viewer, &persister, 2 + i);
+            persister.flush();
+        }
+        let durable = host.export_snapshot().unwrap();
+
+        // Rows land inside the debounce window, then the process dies: no
+        // flush, no settle (the Drop path never runs).
+        fill(&host, 20, 3, 100);
+        relay(&host, &viewer, &persister, 14);
+        drop(persister);
+        drop(viewer);
+        drop(store);
+
+        let store = open(dir.path());
+        let loaded = load_local(&store, CHAT);
+        let expect = LoroDoc::new();
+        expect.import(&durable).unwrap();
+        assert!(
+            same(loaded.doc.doc(), &expect),
+            "everything up to the last append"
+        );
+        assert_eq!(
+            loaded.persisted.cursor, 11,
+            "cursor never runs ahead of content"
+        );
+        assert!(loaded.persisted.has_base);
+        assert_eq!(loaded.persisted.log_rows, 10);
+
+        // Rejoining replays from cursor 11: the lost window comes back and
+        // persistence continues incrementally from the saved version.
+        let viewer = Arc::new(loaded.doc);
+        let persister = Persister::new(&viewer, store.clone(), CHAT, loaded.persisted);
+        relay(&host, &viewer, &persister, 14);
+        persister.flush();
+        assert_eq!(persister.compactions(), 0);
+        assert_eq!(log_len(&store), 11);
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+        assert_eq!(load_local(&store, CHAT).persisted.cursor, 14);
+    }
+
+    #[test]
+    fn room_loads_pre_log_snapshot_rows_unchanged_and_migrates_on_first_write() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 20, 100);
+        let snapshot = host.export_snapshot().unwrap();
+
+        // What the previous persister wrote: a verified whole snapshot, no log.
+        store
+            .save_verified_snapshot_with_cursor(CHAT, &snapshot, 7, CHAT2_DOC_EPOCH)
+            .unwrap();
+        let loaded = load_local(&store, CHAT);
+        assert!(loaded.had_content);
+        assert!(same(loaded.doc.doc(), host.doc()));
+        assert_eq!(loaded.persisted.cursor, 7);
+        assert!(loaded.persisted.has_base);
+        assert_eq!(
+            (loaded.persisted.log_rows, loaded.persisted.log_bytes),
+            (0, 0)
+        );
+        // First write after upgrade appends on top of the old row.
+        let viewer = Arc::new(loaded.doc);
+        let persister = Persister::new(&viewer, store.clone(), CHAT, loaded.persisted);
+        fill(&host, 20, 1, 100);
+        relay(&host, &viewer, &persister, 8);
+        persister.flush();
+        assert_eq!(persister.compactions(), 0);
+        assert_eq!(log_len(&store), 1);
+        assert_eq!(snapshot_row(&store), (snapshot.clone(), 7, CHAT2_DOC_EPOCH));
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+        assert_eq!(load_local(&store, CHAT).persisted.cursor, 8);
+
+        // An unverified legacy row: content loads, cursor is not trusted, and
+        // the first write is a fresh verified snapshot (then increments).
+        store
+            .save_snapshot_with_cursor(CHAT, &snapshot, 7, CHAT2_DOC_EPOCH)
+            .unwrap();
+        let loaded = load_local(&store, CHAT);
+        assert!(loaded.had_content);
+        assert_eq!(loaded.persisted.cursor, 0);
+        assert!(!loaded.persisted.has_base);
+        let viewer = Arc::new(loaded.doc);
+        let persister = Persister::new(&viewer, store.clone(), CHAT, loaded.persisted);
+        relay(&host, &viewer, &persister, 9);
+        persister.flush();
+        assert_eq!(persister.compactions(), 1);
+        assert!(store.snapshot_cursor_verified(CHAT).unwrap());
+        assert_eq!(snapshot_row(&store).1, 9);
+        fill(&host, 21, 1, 100);
+        relay(&host, &viewer, &persister, 10);
+        persister.flush();
+        assert_eq!(persister.compactions(), 1);
+        assert_eq!(log_len(&store), 1);
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
+
+        // A pre-chat2 lineage (epoch 0) is still never imported.
+        store
+            .save_snapshot_with_cursor(CHAT, &snapshot, 0, 0)
+            .unwrap();
+        let loaded = load_local(&store, CHAT);
+        assert!(!loaded.had_content);
+        assert!(!loaded.persisted.has_base);
+    }
+
+    /// Micro-benchmark: on a multi-MB doc, bytes SQLite writes per streaming
+    /// flush track the delta, not the document. The old persister wrote the
+    /// whole snapshot every second; that number is measured here too.
+    #[test]
+    fn room_streaming_bytes_written_scale_with_the_delta_not_the_doc() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = open(dir.path());
+        let host = SessionDoc::init(CHAT).unwrap();
+        fill(&host, 0, 3000, 1024);
+        let (viewer, persister) = hydrated(&store, &host, 1);
+        let snapshot_bytes = snapshot_row(&store).0.len() as u64;
+        assert!(
+            snapshot_bytes >= 2 * 1024 * 1024,
+            "multi-MB doc: {snapshot_bytes}"
+        );
+
+        // Before: one whole-snapshot write per streaming second, the doc one
+        // small message bigger each time. (An identical blob would be
+        // overwritten in place by SQLite and prove nothing.)
+        fill(&host, 5_000, 1, 300);
+        relay(&host, &viewer, &persister, 2);
+        let grown = viewer.export_snapshot().unwrap();
+        store.reclaim_free_space();
+        store
+            .save_verified_snapshot_with_cursor(CHAT, &grown, 2, CHAT2_DOC_EPOCH)
+            .unwrap();
+        let before_per_second = wal_bytes(dir.path());
+        assert!(
+            before_per_second >= snapshot_bytes,
+            "{before_per_second} < {snapshot_bytes}"
+        );
+
+        let measure = |delta_text: usize, ticks: u64, base_index: usize| -> Vec<u64> {
+            (0..ticks)
+                .map(|i| {
+                    fill(&host, base_index + i as usize, 1, delta_text);
+                    relay(&host, &viewer, &persister, 1000 + base_index as u64 + i);
+                    store.reclaim_free_space();
+                    let started = std::time::Instant::now();
+                    persister.flush();
+                    let cpu = started.elapsed();
+                    let bytes = wal_bytes(dir.path());
+                    assert!(bytes > 0, "every tick had new content to write");
+                    eprintln!(
+                        "delta={delta_text}B wal={bytes}B flush={}us",
+                        cpu.as_micros()
+                    );
+                    bytes
+                })
+                .collect()
+        };
+        let small = measure(300, 20, 10_000);
+        let large = measure(3_000, 20, 20_000);
+        assert_eq!(
+            persister.compactions(),
+            1,
+            "no snapshot rewrite while streaming"
+        );
+
+        let avg = |v: &[u64]| v.iter().sum::<u64>() / v.len() as u64;
+        eprintln!(
+            "snapshot={snapshot_bytes}B before={before_per_second}B/s after: 300B delta → {}B/s, 3KB delta → {}B/s",
+            avg(&small),
+            avg(&large)
+        );
+        // Each append is a few SQLite pages (row + index), never the doc.
+        let page_overhead = 48 * 1024;
+        for &bytes in &small {
+            assert!(
+                bytes <= page_overhead + 4 * 300,
+                "small delta wrote {bytes}B"
+            );
+        }
+        for &bytes in &large {
+            assert!(
+                bytes <= page_overhead + 4 * 3_000,
+                "3 KB delta wrote {bytes}B"
+            );
+        }
+        // 20 streaming seconds now cost less than a quarter of ONE old flush.
+        assert!(small.iter().sum::<u64>() * 4 < before_per_second);
+        assert!(
+            avg(&small) * 50 <= before_per_second,
+            "≥ 50× fewer bytes per second"
+        );
+        assert!(same(load_local(&store, CHAT).doc.doc(), host.doc()));
     }
 }
 
@@ -1052,7 +1736,7 @@ mod tests {
             doc: Arc::downgrade(doc),
             store: store.clone(),
             chat_id: chat.into(),
-            persister: Persister::new(doc, store, chat, 0),
+            persister: Persister::new(doc, store, chat, Persisted::default()),
             on_applied: Arc::new(|| {}),
             relay: true,
             defer_checkpoint: Arc::new(AtomicBool::new(false)),

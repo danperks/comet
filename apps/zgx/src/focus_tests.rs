@@ -164,3 +164,113 @@ fn escape_gives_focus_back_without_a_ring() {
     // Shift+F10 on a tab opens it.)
     assert!(f.is_empty(), "{}", f.join("\n"));
 }
+
+/// Coming back to the window gives the composer the keys (Forge's
+/// activation focus, ui/screens/shell/activation_focus.luau), so typing
+/// works straight after switching to the app: only from nothing. What has
+/// the keyboard keeps it (a sidebar row, the palette's field, a file's
+/// editor), Settings has no composer to give it to, and the panel that had
+/// the keyboard last keeps its claim. The window sent to the back and
+/// brought forward, as the desktop tells it.
+#[test]
+fn coming_back_to_the_window_gives_the_composer_the_keys_from_nothing() {
+    let mut app = mount();
+    app.ui.set_window_active(true);
+    app.host.window_state(&app.ui);
+    app.frames(10);
+    let back = |app: &mut TestApp| {
+        app.ui.set_window_active(false);
+        app.frames(10);
+        app.ui.set_window_active(true);
+        app.frames(20);
+    };
+    let composer_has = |app: &mut TestApp| focused(app).is_some_and(|l| l.contains("textbox \"Message\""));
+
+    // A new chat, nothing focused.
+    nothing(&mut app);
+    app.frames(5);
+    assert_eq!(focused(&mut app), None);
+    back(&mut app);
+    assert!(composer_has(&mut app), "a new chat: the composer didn't take the keys, {:?}", focused(&mut app));
+    // (Going to the back alone moves nothing.)
+    nothing(&mut app);
+    app.ui.set_window_active(false);
+    app.frames(20);
+    assert_eq!(focused(&mut app), None, "the window left, and focus moved");
+    app.ui.set_window_active(true);
+    app.frames(20);
+    assert!(composer_has(&mut app));
+
+    // A session, nothing focused.
+    app.click("#shell-sidebar >> role:button \"Write the docs\"");
+    app.frames(20);
+    nothing(&mut app);
+    app.frames(5);
+    back(&mut app);
+    assert!(composer_has(&mut app), "a session: the composer didn't take the keys, {:?}", focused(&mut app));
+
+    // A sidebar row with the keyboard keeps it.
+    session(&mut app);
+    let row = focused(&mut app);
+    assert!(row.as_deref().is_some_and(|l| l.contains("Fix the build")), "{row:?}");
+    back(&mut app);
+    assert_eq!(focused(&mut app), row, "a row's focus moved");
+
+    // The palette's field keeps it.
+    palette(&mut app);
+    app.frames(20);
+    let field = focused(&mut app);
+    assert!(field.as_deref().is_some_and(|l| l.contains(" textbox ")), "{field:?}");
+    back(&mut app);
+    assert_eq!(focused(&mut app), field, "the palette's field lost the keys");
+    app.key(zgx::input::Key::Escape);
+    app.frames(20);
+
+    // Settings: nothing focused stays nothing.
+    assert!(app.host.run_command("shell.settings"));
+    app.frames(20);
+    nothing(&mut app);
+    app.frames(5);
+    back(&mut app);
+    assert_eq!(focused(&mut app), None, "Settings: focus went somewhere");
+    assert!(app.host.run_command("shell.new_chat"));
+    app.frames(20);
+
+    // A file's editor in the panel keeps it; and with nothing focused after
+    // it, the panel had the keyboard last: the composer stays out of it.
+    app.click("#shell-sidebar >> role:button \"Fix the build\"");
+    app.frames(20);
+    app.click("#titlebar >> role:button \"Panel\"");
+    app.frames(40);
+    app.click("#panel-open-files");
+    app.frames(40);
+    let readme = "#shell-files >> role:treeitem \"README.md\"";
+    assert!(app.wait_until(|app| app.find(readme).is_some()), "README.md never showed in the panel");
+    app.click(readme);
+    app.frames(20);
+    let editor = app.target("#shell-files >> role:textbox").expect("the file's editor");
+    assert!(app.ui.input.focus(&app.ui.scene, Some(editor)), "the editor takes focus");
+    app.frames(5);
+    let in_editor = focused(&mut app);
+    back(&mut app);
+    assert_eq!(focused(&mut app), in_editor, "the editor lost the keys");
+    nothing(&mut app);
+    app.frames(5);
+    back(&mut app);
+    assert_eq!(focused(&mut app), None, "the panel had the keyboard last, and the composer took it");
+}
+
+/// The rest of activation focus (ui/tests/activation_focus.test.luau): its
+/// rule, a rename's field, the panel's tab.
+#[test]
+fn activation_focus_follows_forges_rule() {
+    let ui = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("ui");
+    let report = zgx_script::test_runner::run(&ui, Some("activation focus:"), |outcome| {
+        if let Some(failure) = &outcome.failure {
+            eprintln!("{}: {failure}", outcome.name);
+        }
+    })
+    .expect("activation focus's tests load");
+    assert_eq!(report.outcomes.len(), 6, "all of activation focus's tests ran");
+    assert_eq!(report.failed(), 0, "{report:?}");
+}

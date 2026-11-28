@@ -15,6 +15,27 @@ local sessions = require("@account/sessions")
 local files = require("@app/screens/files/api")
 -- Cloud for the new chat's Work in (none until `cloud_stub.offer`).
 require("./cloud_stub")
+-- Forge: Zeron Agents' host calls, and a coordinator's reply
+-- (forge_agents_stub; tests/forge_agents_blocks).
+require("./forge_agents_stub")
+-- Forge: a signed-out agent's sign-in card (tests/forge_sign_in).
+require("./forge_sign_in_stub")
+-- Forge: a chat locked to Opus 4.8 (tests/forge_opus_lock).
+require("./forge_opus_lock_stub")
+-- Forge: the transcript's level of tool calls and thinking, and a reply at
+-- work to show at each (tests/forge_density).
+require("./forge_density_stub")
+-- Forge: the Slack threads a chat links to (tests/forge_slack_pills).
+require("./forge_slack_stub")
+-- Forge: the queue's rows that can be sent now, and turns that stop
+-- (tests/forge_queue_now).
+require("./forge_turns_stub")
+-- Forge: what a reply's linked pull requests are doing
+-- (tests/forge_pr_links).
+require("./forge_pr_links_stub")
+-- Forge: Link previews, a draft's addresses as chips
+-- (tests/forge_link_previews).
+require("./forge_link_previews_stub")
 
 local EFFORT = {
 	{ value = "low", label = "Low" },
@@ -695,6 +716,10 @@ stub.answer = function() end
 -- next one not go.
 local STEER_FAILS = ui.state("fixture_steer_fails", false)
 stub.queue = function(id: string, op: any, failed: (() -> ())?)
+	-- (Forge, queue-send-now: the turn stopped for a row.)
+	if op.op == "now" then
+		note(`queue:{id}:now:{op.item}`)
+	end
 	if op.op ~= "send" then
 		return
 	end
@@ -1085,6 +1110,10 @@ ui.command {
 		store.messages:push { id = "notime1", role = "assistant", text = "Answered with no clock.", copy = "Answered with no clock." }
 	end,
 }
+
+-- Forge: subagents waited on and running, other chats' replies
+-- (forge_subagents_stub; tests/forge_*).
+require("./forge_subagents_stub")
 
 -- Messages from other chats, as the host gives them: one from a chat that's
 -- listed, one from a chat that isn't, one with a long title (tests/chat_sender).

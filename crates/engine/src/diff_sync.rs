@@ -44,7 +44,7 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
@@ -72,6 +72,17 @@ pub const MAX_PATCH_BYTES: usize = 3 * 1024 * 1024;
 pub const MAX_DIFF_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 /// Trailing debounce after a filesystem event burst.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
+/// Rest after a capture, as a multiple of what it cost: on a monorepo one
+/// `git status` + `git diff` takes seconds, and a checkout agents keep writing
+/// to kicked the next capture the moment the last ended, pinning a core per
+/// busy checkout. Kicks during the rest still accumulate into one more pass.
+const CAPTURE_COOLDOWN_FACTOR: u32 = 4;
+const CAPTURE_COOLDOWN_MIN: Duration = Duration::from_secs(2);
+const CAPTURE_COOLDOWN_MAX: Duration = Duration::from_secs(5 * 60);
+/// How long a snapshot of a checkout too large to watch live answers
+/// requests. Its edits already wait on the repair tick; this keeps a file
+/// view's paired captures and several viewers from each re-running git.
+const UNWATCHED_SNAPSHOT_TTL: Duration = Duration::from_secs(30);
 /// Slow repair pass: re-reconcile + re-sync every checkout.
 const REPAIR_INTERVAL: Duration = Duration::from_secs(120);
 /// How long a chat stays tracked after its last viewer leaves —
@@ -135,6 +146,26 @@ pub struct DiffFileTextPair {
     pub truncated: bool,
 }
 
+/// The entry's kick channel, counting every kick. A snapshot taken at
+/// generation `g` is current while the count is still `g`: no change has
+/// been signalled since, so callers can share it instead of re-running git.
+#[derive(Clone)]
+struct Kick {
+    tx: mpsc::UnboundedSender<()>,
+    generation: Arc<AtomicU64>,
+}
+
+impl Kick {
+    fn send(&self, (): ()) -> Result<(), mpsc::error::SendError<()>> {
+        self.generation.fetch_add(1, Ordering::AcqRel);
+        self.tx.send(())
+    }
+
+    fn generation(&self) -> u64 {
+        self.generation.load(Ordering::Acquire)
+    }
+}
+
 struct CheckoutEntry {
     identity: CheckoutIdentity,
     chats: Mutex<Vec<Chat>>,
@@ -153,7 +184,9 @@ struct CheckoutEntry {
     /// Cancels queued and in-flight captures when the last viewer leaves.
     cancel: CancellationToken,
     /// Kick channel into the entry's debounce/sync task.
-    kick_tx: mpsc::UnboundedSender<()>,
+    kick_tx: Kick,
+    /// Newest working-tree snapshot and the kick generation it started at.
+    latest: Mutex<Option<(u64, std::time::Instant, Arc<DiffSnapshot>)>>,
     /// Keeps the recursive fs watches alive on the shared [`FsWatchHub`];
     /// dropped on entry close. Filled asynchronously — watcher setup (budget
     /// walk + FSEvents registration) can block for seconds, so [`add_entry`]
@@ -525,6 +558,29 @@ impl CheckoutDiffSync {
         lock(&self.inner.turn_trees).get(chat_id).cloned()
     }
 
+    /// The checkout's working-tree diff (the default Changes scope). A tracked
+    /// checkout with no change signalled since its newest snapshot answers
+    /// from that snapshot; otherwise this captures, and the capture becomes
+    /// the shared snapshot. On a monorepo a capture is tens of seconds of git,
+    /// and the Changes pane asked for one per request (two per file opened).
+    pub async fn working_diff(
+        &self,
+        identity: &CheckoutIdentity,
+    ) -> Result<DiffSnapshot, EngineError> {
+        let entry = lock(&self.inner.entries).get(&identity.id).cloned();
+        let Some(entry) = entry else {
+            return capture_diff(&self.inner.repos, &identity.root).await;
+        };
+        let generation = entry.kick_tx.generation();
+        if let Some(snapshot) = entry.current(generation) {
+            return Ok(snapshot);
+        }
+        let started = std::time::Instant::now();
+        let snapshot = capture_diff(&self.inner.repos, &entry.identity.root).await?;
+        entry.remember(generation, started, &snapshot);
+        Ok(snapshot)
+    }
+
     /// Discard the complete uncommitted state of a checkout after verifying
     /// that the UI acted on the latest full snapshot. A checkout without an
     /// entry (e.g. only archived chats, interest not yet reconciled) is
@@ -564,6 +620,30 @@ impl CheckoutDiffSync {
         })
         .await
         .map_err(|error| EngineError::Other(format!("discard task failed: {error}")))?
+    }
+}
+
+impl CheckoutEntry {
+    /// The newest snapshot if it was taken at `generation`.
+    fn current(&self, generation: u64) -> Option<DiffSnapshot> {
+        // Watched whole, every edit kicks. A tree over the watch budget only
+        // catches up on the repair tick, so its snapshot counts as current
+        // for [`UNWATCHED_SNAPSHOT_TTL`] only.
+        let watched = self.watched_whole.load(Ordering::Acquire);
+        lock(&self.latest)
+            .as_ref()
+            .filter(|(taken, started, _)| {
+                *taken == generation && (watched || started.elapsed() < UNWATCHED_SNAPSHOT_TTL)
+            })
+            .map(|(_, _, snapshot)| DiffSnapshot::clone(snapshot))
+    }
+
+    /// Keep `snapshot` unless a snapshot from a later generation is held.
+    fn remember(&self, generation: u64, started: std::time::Instant, snapshot: &DiffSnapshot) {
+        let mut latest = lock(&self.latest);
+        if latest.as_ref().is_none_or(|(taken, at, _)| (*taken, *at) <= (generation, started)) {
+            *latest = Some((generation, started, Arc::new(snapshot.clone())));
+        }
     }
 }
 
@@ -808,7 +888,11 @@ fn watch_targets(identity: &CheckoutIdentity) -> Vec<PathBuf> {
 }
 
 fn add_entry(inner: &Arc<DiffSyncInner>, identity: CheckoutIdentity, chats: Vec<Chat>) {
-    let (kick_tx, kick_rx) = mpsc::unbounded_channel();
+    let (tx, kick_rx) = mpsc::unbounded_channel();
+    let kick_tx = Kick {
+        tx,
+        generation: Arc::new(AtomicU64::new(0)),
+    };
     let entry = Arc::new(CheckoutEntry {
         identity,
         chats: Mutex::new(chats),
@@ -817,6 +901,7 @@ fn add_entry(inner: &Arc<DiffSyncInner>, identity: CheckoutIdentity, chats: Vec<
         skipped_while_orphaned: AtomicBool::new(false),
         cancel: inner.cancel.child_token(),
         kick_tx: kick_tx.clone(),
+        latest: Mutex::new(None),
         watchers: Mutex::new(Vec::new()),
         watched_whole: AtomicBool::new(false),
     });
@@ -857,7 +942,7 @@ fn add_entry(inner: &Arc<DiffSyncInner>, identity: CheckoutIdentity, chats: Vec<
 fn build_watchers(
     hub: &Arc<FsWatchHub>,
     identity: &CheckoutIdentity,
-    kick_tx: &mpsc::UnboundedSender<()>,
+    kick_tx: &Kick,
 ) -> (Vec<FsWatch>, bool) {
     let mut watchers = Vec::new();
     let targets = watch_targets(identity);
@@ -921,11 +1006,23 @@ async fn entry_task(
         }
         // The upgraded Arc would let a sync outlive shutdown — race the token
         // so an in-flight sidecar POST is dropped, not completed.
+        let started = std::time::Instant::now();
         tokio::select! {
             _ = cancel.cancelled() => return,
             _ = sync_entry(&inner, &entry) => {}
         }
+        drop((inner, entry));
+        let rest = capture_cooldown(started.elapsed());
+        tokio::select! {
+            _ = cancel.cancelled() => return,
+            () = tokio::time::sleep(rest) => {}
+        }
     }
+}
+
+/// How long a checkout rests after a capture that took `cost`.
+fn capture_cooldown(cost: Duration) -> Duration {
+    (cost * CAPTURE_COOLDOWN_FACTOR).clamp(CAPTURE_COOLDOWN_MIN, CAPTURE_COOLDOWN_MAX)
 }
 
 // ---------------------------------------------------------------------------
@@ -951,6 +1048,8 @@ async fn gated<T>(
 }
 
 async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
+    let generation = entry.kick_tx.generation();
+    let started = std::time::Instant::now();
     let snapshot = gated(
         &inner.capture_gate,
         CAPTURE_GATE_HOLD,
@@ -958,7 +1057,10 @@ async fn sync_entry(inner: &Arc<DiffSyncInner>, entry: &Arc<CheckoutEntry>) {
     )
     .await;
     let snapshot = match snapshot {
-        Ok(snapshot) => snapshot,
+        Ok(snapshot) => {
+            entry.remember(generation, started, &snapshot);
+            snapshot
+        }
         Err(err) => {
             tracing::debug!(checkout = %entry.identity.root.display(), error = %err,
                 "diff-sync: capture failed");
@@ -2247,9 +2349,13 @@ mod watch_budget_tests {
         let root = std::fs::canonicalize(tmp.path()).unwrap();
         std::fs::write(root.join("a.txt"), "one\n").unwrap();
         let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let kick = super::Kick {
+            tx,
+            generation: Default::default(),
+        };
         let hub = crate::fs_watch::FsWatchHub::new();
         let (watchers, whole) =
-            super::build_watchers(&hub, &identity(&root, &root.join(".git")), &tx);
+            super::build_watchers(&hub, &identity(&root, &root.join(".git")), &kick);
         // (Its root holds its git dir: one watch covers the whole checkout,
         // so the repair tick leaves it to its events.)
         assert!(whole);

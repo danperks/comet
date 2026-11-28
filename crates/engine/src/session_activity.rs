@@ -77,15 +77,34 @@ impl SessionsEngine {
                 // arrives (the chats watch wakes this loop) — not at the
                 // chat's next transition.
                 let mut unpublished = std::collections::HashSet::new();
+                // Rows whose only movement is `updated_at` are heartbeats
+                // (`touch_session`, terminal leases): one liveness beat covers
+                // them all instead of a full row write each.
+                let mut beat = Vec::<&Session>::new();
                 for row in &current {
-                    if previous_by_id
+                    let Some(change) = previous_by_id
                         .get(row.chat_id.as_str())
-                        .is_none_or(|old| *old != row)
-                    {
-                        if workspace.chat(&row.chat_id).ok().flatten().is_some() {
+                        .map_or(Some(RowChange::Fields), |old| classify(old, row))
+                    else {
+                        continue;
+                    };
+                    if workspace.chat(&row.chat_id).ok().flatten().is_none() {
+                        unpublished.insert(row.chat_id.clone());
+                        continue;
+                    }
+                    match change {
+                        RowChange::Fields => workspace.record_session(row),
+                        RowChange::Liveness => beat.push(row),
+                    }
+                }
+                if !beat.is_empty() {
+                    let at = beat.iter().map(|row| row.updated_at).max().unwrap_or(now);
+                    let chats: Vec<String> = beat.iter().map(|row| row.chat_id.clone()).collect();
+                    if !workspace.beat_sessions(at, &chats) {
+                        // The room predates liveness beats: heartbeats stay
+                        // row writes so an old edge keeps seeing them.
+                        for row in beat {
                             workspace.record_session(row);
-                        } else {
-                            unpublished.insert(row.chat_id.clone());
                         }
                     }
                 }
@@ -159,6 +178,29 @@ impl SessionsEngine {
             }
         }
         tx.send_replace(final_rows);
+    }
+}
+
+/// What a projected row changed since its last publish.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum RowChange {
+    /// Some field other than `updated_at` moved: a real row write.
+    Fields,
+    /// Only `updated_at` advanced: a heartbeat, published as a liveness beat.
+    Liveness,
+}
+
+/// `None` when `row` equals `old` (nothing to publish).
+fn classify(old: &Session, row: &Session) -> Option<RowChange> {
+    if old == row {
+        return None;
+    }
+    let mut refreshed = old.clone();
+    refreshed.updated_at = row.updated_at;
+    if refreshed == *row && row.updated_at > old.updated_at {
+        Some(RowChange::Liveness)
+    } else {
+        Some(RowChange::Fields)
     }
 }
 
@@ -257,6 +299,176 @@ mod tests {
         })
         .await
         .expect("the held status is published once the chat row exists");
+    }
+
+    use zeron_sync::registry::mock_server::MockRegistryServer;
+
+    async fn wait_for<F: FnMut() -> bool>(mut predicate: F, what: &str) {
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !predicate() {
+            assert!(tokio::time::Instant::now() < deadline, "timed out waiting for {what}");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    /// An engine joined to `server` with `n` chats running (rows landed).
+    async fn running_engine(
+        dir: &std::path::Path,
+        server: &MockRegistryServer,
+        n: usize,
+    ) -> (crate::EngineCore, Vec<String>) {
+        let core = crate::EngineCore::assemble(
+            dir,
+            Arc::new(crate::HarnessRegistry::new()),
+            zeron_proto::HarnessId::Mock,
+            None,
+        )
+        .unwrap();
+        core.workspace.connect_registry_url(&server.url());
+        let chats: Vec<String> = (0..n).map(|i| format!("chat-{i:02}")).collect();
+        for chat in &chats {
+            core.workspace
+                .create_chat(chat, None, Some(&core.device_id), None, Some("/tmp".into()))
+                .unwrap();
+            core.sessions.set_status(chat, SessionStatus::Working, true);
+        }
+        wait_for(
+            || {
+                chats.iter().all(|chat| {
+                    server
+                        .row("sessions", chat)
+                        .is_some_and(|row| row.fields["status"] == "working")
+                })
+            },
+            "running rows at the room",
+        )
+        .await;
+        (core, chats)
+    }
+
+    /// F4 in docs/ios-energy-profile-2026-11.md: the 15 s heartbeat for a
+    /// running chat used to re-upsert the whole session row (11 fields, a
+    /// clock each). Now the projection sees only `updated_at` moved and
+    /// sends one small `live` frame — no push, no row rewrite, no seq bump.
+    #[tokio::test]
+    async fn heartbeat_for_unchanged_running_chat_is_a_liveness_beat_not_a_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockRegistryServer::start().await;
+        let (core, chats) = running_engine(dir.path(), &server, 1).await;
+        let device = core.device_id.clone();
+        let chat = chats[0].clone();
+        // Let the join/row traffic settle so the push count is stable.
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let pushes = server.pushes(&device);
+        let seq = server.seq();
+        let row_before = server.row("sessions", &chat).unwrap();
+
+        core.sessions.heartbeat_now(&chat);
+        wait_for(
+            || server.liveness(&device).is_some_and(|beat| beat.chats == vec![chat.clone()]),
+            "liveness beat at the room",
+        )
+        .await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        assert_eq!(server.pushes(&device), pushes, "a heartbeat is not a push");
+        assert_eq!(server.seq(), seq, "a heartbeat does not move the room's seq");
+        assert_eq!(server.row("sessions", &chat).unwrap(), row_before, "row untouched");
+        let wire = server.wire(&device);
+        let live = wire.last_bytes["live"];
+        let row = wire.last_bytes["push"];
+        eprintln!("heartbeat: live frame {live} B vs row push {row} B");
+        assert!(live * 3 < row, "live frame ({live} B) must be a fraction of a row ({row} B)");
+        // The local replica saw the beat too (own freshness moved).
+        let local = core.workspace.read_sessions().unwrap();
+        let local = local.iter().find(|s| s.chat_id == chat).unwrap();
+        assert_eq!(
+            local.updated_at.timestamp_millis(),
+            server.liveness(&device).unwrap().at
+        );
+    }
+
+    /// Rollout: an edge that predates liveness beats never says `caps`, so
+    /// heartbeats stay row writes there — the old path, exactly.
+    #[tokio::test]
+    async fn heartbeat_falls_back_to_row_writes_on_a_legacy_room() {
+        let dir = tempfile::tempdir().unwrap();
+        let server = MockRegistryServer::start_legacy().await;
+        let (core, chats) = running_engine(dir.path(), &server, 1).await;
+        let device = core.device_id.clone();
+        let chat = chats[0].clone();
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let pushes = server.pushes(&device);
+        let updated_at = server.row("sessions", &chat).unwrap().fields["updatedAt"]
+            .as_i64()
+            .unwrap();
+
+        core.sessions.heartbeat_now(&chat);
+        wait_for(|| server.pushes(&device) > pushes, "a row push on the legacy room").await;
+        assert!(
+            server.row("sessions", &chat).unwrap().fields["updatedAt"]
+                .as_i64()
+                .unwrap()
+                > updated_at
+        );
+        assert_eq!(server.liveness(&device), None, "legacy rooms never see a live frame");
+        assert_eq!(server.wire(&device).frames.get("live"), None);
+    }
+
+    /// Bytes per minute on the registry socket for N running chats, before
+    /// (legacy room: one full row push per chat per 15 s) and after (one
+    /// `live` frame per 15 s covering all N).
+    #[tokio::test]
+    async fn heartbeat_bytes_per_minute_for_n_running_chats() {
+        const N: usize = 10;
+        let before = {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockRegistryServer::start_legacy().await;
+            let (core, chats) = running_engine(dir.path(), &server, N).await;
+            let device = core.device_id.clone();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let pushed = server.wire(&device).bytes["push"];
+            let pushes = server.pushes(&device);
+            for chat in &chats {
+                core.sessions.heartbeat_now(chat);
+            }
+            wait_for(
+                || server.pushes(&device) >= pushes + 1,
+                "heartbeat row pushes on the legacy room",
+            )
+            .await;
+            // Heartbeats fired in one tick coalesce into one push batch;
+            // the row count, not the push count, is the steady state.
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            server.wire(&device).bytes["push"] - pushed
+        };
+        let after = {
+            let dir = tempfile::tempdir().unwrap();
+            let server = MockRegistryServer::start().await;
+            let (core, chats) = running_engine(dir.path(), &server, N).await;
+            let device = core.device_id.clone();
+            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            let pushes = server.pushes(&device);
+            for chat in &chats {
+                core.sessions.heartbeat_now(chat);
+            }
+            wait_for(
+                || server.liveness(&device).is_some_and(|beat| beat.chats.len() == N),
+                "one liveness beat covering every running chat",
+            )
+            .await;
+            tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+            assert_eq!(server.pushes(&device), pushes, "no row pushes for heartbeats");
+            server.wire(&device).bytes["live"]
+        };
+        // Four heartbeat rounds a minute (15 s tick), engine → room only;
+        // the room then fans each out to every subscribed phone.
+        let before_min = before * 4;
+        let after_min = after * 4;
+        eprintln!(
+            "heartbeat bytes/min for {N} running chats: before {before_min} B (rows), after {after_min} B (live)"
+        );
+        assert!(after > 0 && after * 5 < before, "after {after} B vs before {before} B");
     }
 
     #[test]

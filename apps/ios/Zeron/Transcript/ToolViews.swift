@@ -231,9 +231,13 @@ final class ToolRailView: UIView {
 /// Shimmer over the live group's title: the same runs re-drawn in `text`
 /// through a moving triangle mask (3.4 s sweep, highlights every 3 title
 /// widths, half-width 0.36 — desktop T:1996-2087).
-final class ShimmerView: UIView {
+final class ShimmerView: UIView, IndicatorClockClient {
     private let text = ShimmerText()
     private let sweepMask = CAGradientLayer()
+    /// One sweep is 3.4 s on the desktop: 54 clock ticks.
+    static let period = 54
+    let ticksPerFrame = 1
+    var isClockPaused = false { didSet { if isClockPaused != oldValue { updateClock() } } }
 
     init(model: RowModel, rect: CGRect) {
         super.init(frame: rect)
@@ -259,35 +263,32 @@ final class ShimmerView: UIView {
         sweepMask.locations = locations
         sweepMask.frame = CGRect(x: -6 * w, y: 0, width: 9 * w, height: rect.height)
         layer.mask = sweepMask
-        guard !UIAccessibility.isReduceMotionEnabled else {
-            isHidden = true
-            return
-        }
-        let sweep = CABasicAnimation(keyPath: "position.x")
-        sweep.fromValue = -6 * w + 4.5 * w
-        sweep.toValue = 4.5 * w
-        sweep.duration = 3.4
-        sweep.repeatCount = .infinity
-        sweep.timingFunction = CAMediaTimingFunction(name: .linear)
-        sweep.isRemovedOnCompletion = false
-        sweepMask.add(sweep, forKey: "sweep")
+        // No sweep under reduced motion: the title stays as the canvas drew it.
+        isHidden = UIAccessibility.isReduceMotionEnabled
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// Whether the sweep is asking the clock for frames.
+    var isSweeping: Bool { window != nil && !isHidden && !isClockPaused }
+
+    private func updateClock() {
+        if isSweeping { IndicatorClock.shared.add(self) } else { IndicatorClock.shared.remove(self) }
+    }
+
     override func didMoveToWindow() {
         super.didMoveToWindow()
-        // Core Animation drops repeat animations when a view leaves a window.
-        if window != nil, sweepMask.animation(forKey: "sweep") == nil, !UIAccessibility.isReduceMotionEnabled {
-            let w = max(bounds.width, 1)
-            let sweep = CABasicAnimation(keyPath: "position.x")
-            sweep.fromValue = -6 * w + 4.5 * w
-            sweep.toValue = 4.5 * w
-            sweep.duration = 3.4
-            sweep.repeatCount = .infinity
-            sweep.isRemovedOnCompletion = false
-            sweepMask.add(sweep, forKey: "sweep")
-        }
+        updateClock()
+    }
+
+    /// The mask's three bands slide one title width per third of a sweep,
+    /// stepped on the shared clock instead of a repeating animation (which
+    /// keeps the display at its full rate for the whole running turn). The
+    /// position comes from the clock, so a rebuilt row carries on mid-sweep.
+    func show(tick: Int) {
+        let w = max(bounds.width, 1)
+        let turn = CGFloat(tick % Self.period) / CGFloat(Self.period)
+        sweepMask.position.x = -1.5 * w + 6 * w * turn
     }
 }
 

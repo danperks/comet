@@ -125,16 +125,48 @@ pub struct Endpoint {
     pub port: u16,
 }
 
+impl Endpoint {
+    /// A self-hosted edge with no sign-in of its own (`AUTH_MODE=none`):
+    /// the engine takes the edge's identity (its `selfhost.json`), so
+    /// there is no account to sign into or out of, and nothing of Zeron's
+    /// hosted accounts (a username, a card, organizations to make and
+    /// invite to) behind it.
+    pub fn open_edge(&self) -> bool {
+        self.name == SELF_HOSTED && self.client.is_empty()
+    }
+}
+
+/// [`Endpoint::name`] for a self-hosted install's edge.
+const SELF_HOSTED: &str = "self-hosted";
+
 pub fn endpoint() -> Endpoint {
     endpoint_with(|key| std::env::var(key).ok().filter(|v: &String| !v.trim().is_empty()))
 }
 
 /// The beta's: production's, whatever the environment says. Nothing
 /// of staging's is built into it (`STAGING` isn't), and no variable reaches
-/// another edge, client or port.
+/// another edge, client or port — but a self-hosted install's
+/// ([`self_hosted`]).
 #[cfg(feature = "beta")]
-fn endpoint_with(_var: impl Fn(&str) -> Option<String>) -> Endpoint {
-    production()
+fn endpoint_with(var: impl Fn(&str) -> Option<String>) -> Endpoint {
+    self_hosted(var).unwrap_or_else(production)
+}
+
+/// A self-hosted install's edge (docs/SELFHOST.md), when the environment
+/// names one: `ZERON_EDGE_URL`, the engine's own variable, which
+/// scripts/selfhost-install-macos.sh writes into the bundle's Info.plist.
+/// Its sign-in is the edge's own unless `ZERON_WORKOS_CLIENT_ID` names a
+/// client (an `AUTH_MODE=none` edge has none: the engine takes the edge's
+/// identity). Without it the app's account calls, its engine and its
+/// updater would all go to production with a fleet engine's data.
+pub fn self_hosted(var: impl Fn(&str) -> Option<String>) -> Option<Endpoint> {
+    let edge = var("ZERON_EDGE_URL")?;
+    Some(Endpoint {
+        name: SELF_HOSTED,
+        edge: edge.trim().trim_end_matches('/').into(),
+        client: var("ZERON_WORKOS_CLIENT_ID").unwrap_or_default(),
+        port: var("ZERON_CALLBACK_PORT").and_then(|p| p.trim().parse().ok()).unwrap_or(PRODUCTION.port),
+    })
 }
 
 /// A development build's: staging's by default, or as the variables say.
@@ -192,6 +224,33 @@ mod endpoint_tests {
             );
         }
         assert_eq!(endpoint().edge, "https://edge.zeron.sh");
+    }
+
+    /// A self-hosted bundle's `ZERON_EDGE_URL` is the one variable a beta
+    /// build follows, and the edge's own sign-in comes with it.
+    #[test]
+    fn a_self_hosted_install_names_its_own_edge() {
+        let vars = |key: &str| (key == "ZERON_EDGE_URL").then(|| "https://zeron.example.dev/".to_owned());
+        let at = self_hosted(vars).unwrap();
+        assert_eq!(
+            (at.name, at.edge.as_str(), at.client.as_str(), at.port),
+            ("self-hosted", "https://zeron.example.dev", "", PRODUCTION.port)
+        );
+        let with_client = |key: &str| match key {
+            "ZERON_EDGE_URL" => Some("https://zeron.example.dev".to_owned()),
+            "ZERON_WORKOS_CLIENT_ID" => Some("client_own".to_owned()),
+            "ZERON_CALLBACK_PORT" => Some("27700".to_owned()),
+            _ => None,
+        };
+        // No client of its own: the edge is open, and there is no sign-in.
+        assert!(at.open_edge());
+        let at = self_hosted(with_client).unwrap();
+        assert_eq!((at.client.as_str(), at.port), ("client_own", 27700));
+        assert!(!at.open_edge());
+        assert!(!production().open_edge());
+        assert!(self_hosted(staging_vars).is_none());
+        #[cfg(feature = "beta")]
+        assert_eq!(endpoint_with(vars).edge, "https://zeron.example.dev");
     }
 
     #[cfg(not(feature = "beta"))]
@@ -439,11 +498,19 @@ pub(crate) fn encode_path(value: &str) -> String {
 }
 
 /// Whether the engine keeps a session, without reading it: a launch signed
-/// in skips the intro.
+/// in skips the intro. An open edge's engine always has one (the edge's
+/// identity, in its `selfhost.json` once it has reached the edge; it keeps
+/// no `session.json`).
 pub fn session_exists() -> bool {
     let account = endpoint();
-    engine::manager::Config::from_env(&account.edge, &account.client, account.port)
-        .is_ok_and(|config| config.data_dir.join("session.json").is_file())
+    session_kept(account.open_edge(), || {
+        engine::manager::Config::from_env(&account.edge, &account.client, account.port)
+            .is_ok_and(|config| config.data_dir.join("session.json").is_file())
+    })
+}
+
+fn session_kept(open_edge: bool, session_file: impl FnOnce() -> bool) -> bool {
+    open_edge || session_file()
 }
 
 /// Whether a launch still without the engine's answer shows signed out.
@@ -495,6 +562,10 @@ impl Auth {
             ("user", user),
             ("failure", self.failure.get().map_or(Value::Nil, Value::from)),
             ("env", Value::from(self.endpoint.name)),
+            // An open self-hosted edge (`Endpoint::open_edge`): no sign-in,
+            // sign-out or hosted account, and `edge` is where it is.
+            ("open_edge", Value::Bool(self.endpoint.open_edge())),
+            ("edge", Value::from(self.endpoint.edge.as_str())),
             // The organization the session works in (Settings' own).
             (
                 "organization_id",
@@ -668,6 +739,11 @@ impl Auth {
     /// Signed out: the engine's session ended (the engine forgets it), as
     /// asked here.
     async fn sign_out(&self) {
+        // An open edge has no session to end: its engine would only forget
+        // the edge's identity until it next started, with no way back in.
+        if self.endpoint.open_edge() {
+            return;
+        }
         self.next_generation();
         self.waiting.set(false);
         self.signed_out_here.set(true);
@@ -960,14 +1036,32 @@ fn session_from(item: &Json) -> Session {
     };
     match item["state"].as_str() {
         Some("signedIn") | Some("needsOrganization") => match user() {
-            Some(user) => Session::SignedIn {
-                user,
-                org: item["orgId"].as_str().map(Into::into),
+            Some(user) => match (item["orgId"].as_str(), edge_identity(&user)) {
+                (Some(org), _) => Session::SignedIn { user, org: Some(org.into()) },
+                (None, Some((id, org))) => Session::SignedIn {
+                    user: User { id, email: user.email, first_name: user.first_name },
+                    org: Some(org),
+                },
+                (None, None) => Session::SignedIn { user, org: None },
             },
             None => Session::SignedOut,
         },
         _ => Session::SignedOut,
     }
+}
+
+/// An open edge's identity, as its engine reports it: with no sign-in the
+/// engine's user is its bearer, `user@org` (crates/engine auth.rs
+/// `detect`), as both id and email, and no organization is named. Its two
+/// halves are the edge's one user and one organization: the session works
+/// in that organization, so nothing waits on one being chosen
+/// ([`set_up`]). A signed-in account's id is never its email.
+fn edge_identity(user: &User) -> Option<(String, String)> {
+    if user.id != user.email {
+        return None;
+    }
+    let (id, org) = user.id.split_once('@')?;
+    (!id.is_empty() && !org.is_empty()).then(|| (id.to_owned(), org.to_owned()))
 }
 
 /// A card as scripts take it (the edge's `PublicCard`).
@@ -1243,5 +1337,56 @@ mod tests {
         ));
         // A user the engine didn't send can't be signed in.
         assert!(matches!(session_from(&json!({ "state": "signedIn" })), Session::SignedOut));
+    }
+
+    /// An `AUTH_MODE=none` edge's engine says signed in as its bearer,
+    /// `user@org`, and names no organization: the session is that user's in
+    /// that organization, so setup has nothing left to choose and the
+    /// calls that wait for an organization (`after_setup`) go ahead.
+    #[test]
+    fn an_open_edges_identity_is_its_user_and_organization() {
+        let status = json!({ "state": "signedIn", "user": { "id": "local@local", "email": "local@local", "name": null } });
+        match session_from(&status) {
+            Session::SignedIn { user, org } => {
+                assert_eq!((user.id.as_str(), user.email.as_str()), ("local", "local@local"));
+                assert_eq!(org.as_deref(), Some("local"));
+                assert!(user.first_name.is_none());
+            }
+            _ => panic!("signed in"),
+        }
+        let auth = AUTH.with(Rc::clone);
+        auth.heard(session_from(&status));
+        assert!(is_set_up());
+        assert_eq!(signed_in(), Some(("local".into(), Some("local".into()))));
+        // A development engine's bare user has no organization half.
+        let bare = json!({ "state": "signedIn", "user": { "id": "dev-user", "email": "dev-user" } });
+        assert!(matches!(session_from(&bare), Session::SignedIn { org: None, .. }));
+        // An account whose email only looks like one keeps its own id.
+        let account = json!({ "state": "needsOrganization", "user": { "id": "user_1", "email": "a@b.c" } });
+        match session_from(&account) {
+            Session::SignedIn { user, org } => assert_eq!((user.id.as_str(), org), ("user_1", None)),
+            _ => panic!("signed in"),
+        }
+    }
+
+    /// A launch on an open edge has a session whatever files there are (the
+    /// engine keeps no `session.json` there): no intro, no sign-in.
+    #[test]
+    fn an_open_edge_always_has_a_session() {
+        assert!(session_kept(true, || false));
+        assert!(session_kept(false, || true));
+        assert!(!session_kept(false, || false));
+    }
+
+    /// Scripts are told the edge is open, and where it is.
+    #[test]
+    fn the_account_says_when_its_edge_is_open() {
+        let mut auth = Auth::new();
+        auth.endpoint = self_hosted(|key| (key == "ZERON_EDGE_URL").then(|| "https://zeron.example.dev".to_owned())).unwrap();
+        let value = auth.value();
+        assert!(matches!(value.field("open_edge"), Some(Value::Bool(true))));
+        assert_eq!(value.field("edge").map(text).as_deref(), Some("https://zeron.example.dev"));
+        auth.endpoint = production();
+        assert!(matches!(auth.value().field("open_edge"), Some(Value::Bool(false))));
     }
 }

@@ -192,7 +192,7 @@ private final class BubbleFlight: UIView {
         label.numberOfLines = 0
         // Never an ellipsis mid-flight (the real bubble lays the text out).
         label.lineBreakMode = .byClipping
-        label.font = Fonts.ui(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
+        label.font = Fonts.exact(.sans, UIFontMetrics(forTextStyle: .body).scaledValue(for: 16.5))
         label.textColor = Palette.text
         addSubview(label)
     }

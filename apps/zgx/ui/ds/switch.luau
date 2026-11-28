@@ -10,6 +10,7 @@ export type Props = {
 }
 
 local motion = require("@self/motion")
+local cues = require("@self/cues")
 
 local W, H, KNOB, INSET = 40, 24, 18, 3
 
@@ -17,6 +18,8 @@ return function(props: Props): Node
 	local value = props.value
 	local function flip()
 		value:toggle()
+		-- Forge (sound-pack).
+		cues.play("toggle")
 		if props.on_change then
 			props.on_change(value:peek())
 		end

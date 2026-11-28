@@ -59,6 +59,7 @@
 //! handlers stay transport-agnostic. This includes the workspace file surface,
 //! whose checkout always lives on the routed target device.
 
+mod forge_steer;
 mod agent_gate;
 mod device_stats;
 mod remote_plugins;
@@ -269,6 +270,9 @@ struct CheckoutChangeRequestParams {
     cwd: String,
     #[serde(default)]
     branch: Option<String>,
+    /// Set when the chat already has a PR URL. Absent means do not ask GitHub.
+    #[serde(default)]
+    pr_url: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -983,6 +987,8 @@ pub struct EngineRpc {
     /// Managed external MCP servers (absent in bare test assemblies).
     mcp_servers: Option<std::sync::Arc<crate::mcp_servers::McpServers>>,
     engine_info: EngineInfo,
+    pub(crate) agent_hubs: crate::agent_rpc::AgentHubs,
+    pub(crate) screen: Option<std::sync::Arc<crate::screen::ScreenService>>,
 }
 
 impl EngineRpc {
@@ -1046,6 +1052,8 @@ impl EngineRpc {
             plugins: None,
             mcp_servers: None,
             engine_info,
+            agent_hubs: Default::default(),
+            screen: None,
         }
     }
 
@@ -2262,42 +2270,6 @@ impl EngineRpc {
         }
     }
 
-    async fn prepare_voice_bridge(
-        &self,
-        chat: &str,
-    ) -> Result<
-        (
-            zeron_harness::codex::realtime::RealtimeHandle,
-            tokio::sync::broadcast::Receiver<zeron_proto::voice::VoiceEvent>,
-            std::sync::Arc<crate::sessions::VoiceActivity>,
-        ),
-        zeron_proto::voice::VoiceRejection,
-    > {
-        use zeron_proto::voice::VoiceRejection;
-        // Without Codex here a retry can never connect: ask for an install.
-        if !self
-            .registry
-            .resolve(HarnessId::Codex)
-            .is_ok_and(|codex| codex.installed())
-        {
-            return Err(VoiceRejection::NativeRuntimeUnavailable);
-        }
-        let mut request = self
-            .doc_host
-            .request_from_chat_row(chat, "")
-            .ok_or(VoiceRejection::Unsupported)?;
-        if request.cwd.is_empty() {
-            request.cwd = "~".into();
-        }
-        self.sessions
-            .start_idle(chat, request)
-            .await
-            .map_err(|_| VoiceRejection::Unsupported)?;
-        self.sessions
-            .take_voice_bridge(chat)
-            .ok_or(VoiceRejection::Unsupported)
-    }
-
     fn mutate(&self, params: MutateParams) -> Result<(), RpcError> {
         let failed = |e: crate::EngineError| RpcError::Failed(e.to_string());
         match params {
@@ -2421,7 +2393,7 @@ impl EngineRpc {
             }
             MutateParams::RenameChat { chat_id, title } => self
                 .workspace
-                .rename_chat(&chat_id, &title)
+                .rename_chat_with_agent(&chat_id, &title)
                 .map_err(failed)
                 .map(drop),
             MutateParams::SetChatBranch { chat_id, branch } => self
@@ -2452,11 +2424,15 @@ impl EngineRpc {
                     .map_err(failed)
                     .map(drop)
             }
-            MutateParams::SetChatArchived { chat_id, archived } => self
-                .workspace
-                .set_chat_archived(&chat_id, archived)
-                .map_err(failed)
-                .map(drop),
+            MutateParams::SetChatArchived { chat_id, archived } => {
+                // An Agent's coordinator chat and the Agent archive and
+                // restore together, whichever list the user did it from
+                // (the same write the local-first client makes).
+                self.workspace
+                    .set_chat_archived_with_agent(&chat_id, archived)
+                    .map_err(failed)
+                    .map(drop)
+            }
             MutateParams::ChangeSidebarPin { change } => {
                 self.workspace.change_sidebar_pin(&change).map_err(failed)
             }
@@ -2487,6 +2463,12 @@ impl EngineRpc {
                 self.voice.retire_chat(&chat_id);
                 self.workspace
                     .set_chat_config(&chat_id, &config)
+                    .map_err(failed)?;
+                // The user's latest pick is this one: a provider or model
+                // parked for the next turn (picked mid-turn on another
+                // device) no longer applies.
+                self.workspace
+                    .set_chat_next_config(&chat_id, None)
                     .map_err(failed)
                     .map(drop)
             }
@@ -2763,6 +2745,11 @@ fn forward_deadline(method: &str) -> std::time::Duration {
         // The updater's own limit, plus headroom for queueing behind another
         // update, verification, and the relayed response itself.
         methods::APPLY_HARNESS_UPDATE => crate::harness_updates::APPLY_REPLY_DEADLINE,
+        // The worker device runs the check for CHECK_TIMEOUT, then replies.
+        // The leash has to outlast that so the timeout result comes back.
+        methods::AGENT_RUN_CHECK => {
+            crate::agents::CHECK_TIMEOUT + crate::agents::CHECK_REPLY_HEADROOM
+        }
         methods::CREATE_WORKTREE => Duration::from_secs(120),
         // The longest a command may run there, and the reply's way back.
         methods::RUN_COMMAND => crate::commands::MAX_TIMEOUT + Duration::from_secs(30),
@@ -2985,6 +2972,7 @@ fn forwardable(method: &str) -> bool {
             | methods::LIST_MCP_SERVERS
             | methods::WATCH_MCP_SERVERS
             | methods::REFRESH_MCP_SERVERS
+            | zeron_proto::slack_link::methods::UNFURL_SLACK_LINK
     )
 }
 
@@ -3007,7 +2995,7 @@ fn is_stream_method(method: &str) -> bool {
             | methods::WATCH_HARNESS_UPDATES
             | methods::WATCH_PLUGINS
             | methods::WATCH_MCP_SERVERS
-    )
+    ) || crate::agent_rpc::is_stream(method)
 }
 
 /// A watch receiver as a stream: current value first, then every change.
@@ -3373,6 +3361,43 @@ async fn opening_doc_messages_stream(
     chat_id: String,
     options: zeron_doc::DiffOptions,
 ) -> Result<BoxStream<'static, serde_json::Value>, RpcError> {
+    let host_for_tail = host.clone();
+    let tail_id = chat_id.clone();
+    let cached = tokio::task::spawn_blocking(move || host_for_tail.load_opening_preview(&tail_id))
+        .await
+        .ok()
+        .flatten();
+    if let Some(preview) = cached {
+        let full = futures::stream::once(async move {
+            match tokio::task::spawn_blocking(move || host.open(&chat_id)).await {
+                Ok(Ok(handle)) => {
+                    match tokio::task::spawn_blocking(move || {
+                        (handle.watch_messages(), handle.doc_arc())
+                    })
+                    .await
+                    {
+                        Ok((rx, doc)) => doc_messages_stream(rx, doc, options),
+                        Err(error) => {
+                            tracing::warn!(%error, "transcript opening failed");
+                            futures::stream::empty().boxed()
+                        }
+                    }
+                }
+                Ok(Err(error)) => {
+                    tracing::warn!(%error, "transcript opening failed");
+                    futures::stream::empty().boxed()
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "transcript opening failed");
+                    futures::stream::empty().boxed()
+                }
+            }
+        })
+        .flatten();
+        return Ok(futures::stream::once(async move { preview })
+            .chain(full)
+            .boxed());
+    }
     let (handle, preview) = tokio::task::spawn_blocking(move || {
         let handle = host.open(&chat_id)?;
         let entries = handle.doc().read_opening_tail(128)?;
@@ -3435,6 +3460,7 @@ impl AuthRpc {
                 | methods::LIST_ORGS
                 | methods::CREATE_ORG
                 | methods::SELECT_ORG
+                | methods::SELFHOST_PAIRING_INFO
         )
     }
 }
@@ -3555,6 +3581,9 @@ impl RpcService for AuthRpc {
                     .await
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "ok": true }))
+            }
+            methods::SELFHOST_PAIRING_INFO => {
+                RpcReply::value(&crate::auth::pairing::info(&self.auth).await?)
             }
             _ => Err(RpcError::UnknownMethod(method.to_string())),
         }
@@ -3686,6 +3715,12 @@ impl RpcService for EngineRpc {
         // An agent's chats: capped at its own access, runs as the chat is
         // set, attributed by Zeron (rpc/agent_gate.rs). Before forwarding.
         let params = self.agent_gate(method, params)?;
+        // A Forge host has no Steer-now RPC; its Steer command does the job.
+        if method == methods::STEER_QUEUED_MESSAGE_NOW
+            && let Some(reply) = self.steer_forge_host(&params).await
+        {
+            return reply;
+        }
         // Machine stats: answered here, or asked of another of the
         // account's devices with its own deadline and error words.
         if method == methods::DEVICE_STATS {
@@ -3693,7 +3728,14 @@ impl RpcService for EngineRpc {
         }
         // Device-addressed routing: forward calls that target another device over its
         // relay. The target compares the id to its own, so forwards cannot loop.
-        if forwardable(method)
+        if (forwardable(method)
+            || crate::agent_rpc::forwardable(method)
+            || crate::screen::forwardable(method)
+            || crate::host_metrics::forwardable(method)
+            || crate::space_icons::forwardable(method)
+            || crate::registry::title_frequency::forwardable(method)
+            || crate::registry::cursor_source::forwardable(method)
+            || crate::cursor_cli_login::forwardable(method))
             && let Some(target) = params.get("targetDeviceId").and_then(|v| v.as_str())
             && target != self.doc_host.device_id()
         {
@@ -3855,6 +3897,9 @@ impl RpcService for EngineRpc {
                 params,
             ))
             .await;
+        }
+        if crate::agent_rpc::handles(method) {
+            return crate::agent_rpc::handle(&self.agent_hubs, method, params).await;
         }
         match method {
             methods::ENGINE_INFO => RpcReply::value(&self.engine_info),
@@ -4346,9 +4391,13 @@ impl RpcService for EngineRpc {
                 } else if opening_tail {
                     opening_doc_messages_stream(self.doc_host.clone(), p.chat_id, options).await?
                 } else {
-                    let handle = self
-                        .doc_host
-                        .open(&p.chat_id)
+                    // Off the async workers: a slow open (or one queued behind
+                    // the same chat's) must not park a runtime thread per
+                    // retrying viewer.
+                    let host = self.doc_host.clone();
+                    let handle = tokio::task::spawn_blocking(move || host.open(&p.chat_id))
+                        .await
+                        .map_err(|e| RpcError::Failed(e.to_string()))?
                         .map_err(|e| RpcError::Failed(e.to_string()))?;
                     doc_messages_stream(handle.watch_messages(), handle.doc_arc(), options)
                 };
@@ -4363,9 +4412,10 @@ impl RpcService for EngineRpc {
             }
             methods::WATCH_QUEUE => {
                 let p: ChatParams = parse_params(params)?;
-                let handle = self
-                    .doc_host
-                    .open(&p.chat_id)
+                let host = self.doc_host.clone();
+                let handle = tokio::task::spawn_blocking(move || host.open(&p.chat_id))
+                    .await
+                    .map_err(|e| RpcError::Failed(e.to_string()))?
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 let rx = handle.watch_queue();
                 Ok(RpcReply::Stream(
@@ -5061,7 +5111,7 @@ impl RpcService for EngineRpc {
                 let cwd = self.change_request_root(&p.cwd).await?;
                 let stream = self
                     .change_requests
-                    .watch_for_branch(&cwd, p.branch.as_deref())
+                    .watch_known_pull_request(&cwd, p.branch.as_deref(), p.pr_url.as_deref())
                     .await
                     .map_err(|error| RpcError::Failed(error.to_string()))?
                     .filter_map(|status| async move { serde_json::to_value(status).ok() });
@@ -5288,7 +5338,7 @@ impl RpcService for EngineRpc {
                             crate::diff_sync::capture_turn_diff(&self.repos, root, &snapshot.tree)
                                 .await
                         }
-                        _ => crate::diff_sync::capture_diff(&self.repos, root).await,
+                        _ => self.diff_sync.working_diff(&identity).await,
                     }
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                     RpcReply::value(&zeron_proto::CheckoutDiff {
@@ -5462,10 +5512,9 @@ impl RpcService for EngineRpc {
                             let base = Box::pin(crate::diff_sync::working_diff_base(root))
                                 .await
                                 .map_err(|error| RpcError::Failed(error.to_string()))?;
-                            let snapshot =
-                                Box::pin(crate::diff_sync::capture_diff(&self.repos, root))
-                                    .await
-                                    .map_err(|error| RpcError::Failed(error.to_string()))?;
+                            let snapshot = Box::pin(self.diff_sync.working_diff(&identity))
+                                .await
+                                .map_err(|error| RpcError::Failed(error.to_string()))?;
                             (snapshot, base, None)
                         }
                     };
@@ -5530,7 +5579,7 @@ impl RpcService for EngineRpc {
                             ))
                             .await
                         }
-                        _ => Box::pin(crate::diff_sync::capture_diff(&self.repos, root)).await,
+                        _ => Box::pin(self.diff_sync.working_diff(&identity)).await,
                     }
                     .map_err(|error| RpcError::Failed(error.to_string()))?;
                     if current.checksum != p.diff_checksum {
@@ -6596,6 +6645,47 @@ impl RpcService for EngineRpc {
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
                 RpcReply::value(&serde_json::json!({ "text": text }))
             }
+            method if crate::screen::handles(method) => {
+                crate::screen::handle_rpc(self.screen()?, method, params).await
+            }
+            method if crate::transcript_import::handles(method) => {
+                let (workspace, docs) = (&self.workspace, &self.doc_host);
+                crate::transcript_import::handle_rpc(workspace, docs, &self.uploads, method, params)
+                    .await
+            }
+            method if crate::forge_import::handles(method) => {
+                let (workspace, docs) = (&self.workspace, &self.doc_host);
+                crate::forge_import::handle_rpc(workspace, docs, &self.uploads, method, params)
+                    .await
+            }
+            method if crate::source_control::pr_state::handles(method) => {
+                crate::source_control::pr_state::handle_rpc(method, params).await
+            }
+            method if crate::registry::title_frequency::handles(method) => {
+                crate::registry::title_frequency::handle_rpc(&self.registry, method, params)
+            }
+            method if crate::registry::cursor_source::handles(method) => {
+                crate::registry::cursor_source::handle_rpc(&self.registry, method, params)
+            }
+            method if crate::host_metrics::handles(method) => {
+                crate::host_metrics::handle_rpc(method, params).await
+            }
+            method if crate::cursor_cli_login::handles(method) => {
+                crate::cursor_cli_login::handle_rpc(method).await
+            }
+            method if crate::space_icons::handles(method) => {
+                let device_id = self.doc_host.device_id();
+                crate::space_icons::handle_rpc(&self.workspace, device_id, method, params).await
+            }
+            method if crate::workspace_host::density::handles(method) => {
+                crate::workspace_host::density::handle_rpc(&self.workspace, method, params)
+            }
+            method if crate::workspace_host::forge_prs::handles(method) => {
+                crate::workspace_host::forge_prs::handle_rpc(&self.workspace, method, params)
+            }
+            method if crate::workspace_host::session_list::handles(method) => {
+                crate::workspace_host::session_list::handle_rpc(&self.workspace, method, params)
+            }
             other => Err(RpcError::UnknownMethod(other.to_string())),
         }
     }
@@ -7026,26 +7116,26 @@ mod tests {
         let url = Box::leak(
             format!("http://{}/archive.zip", listener.local_addr().unwrap()).into_boxed_str(),
         );
+        // Serves every connection: a running engine's preview discovery
+        // probes new local ports, and must not take the installer's request.
         let server = tokio::spawn(async move {
-            let (mut socket, _) = listener.accept().await.unwrap();
-            let mut headers = Vec::new();
-            let mut buf = [0; 4096];
-            while !headers.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
-                let count = socket.read(&mut buf).await.unwrap();
-                assert!(count > 0, "archive request closed before its headers");
-                headers.extend_from_slice(&buf[..count]);
+            loop {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut headers = Vec::new();
+                let mut buf = [0; 4096];
+                while !headers.windows(4).any(|bytes| bytes == b"\r\n\r\n") {
+                    match socket.read(&mut buf).await {
+                        Ok(count) if count > 0 => headers.extend_from_slice(&buf[..count]),
+                        _ => break,
+                    }
+                }
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                let _ = socket.write_all(&bytes).await;
             }
-            socket
-                .write_all(
-                    format!(
-                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                        bytes.len()
-                    )
-                    .as_bytes(),
-                )
-                .await
-                .unwrap();
-            socket.write_all(&bytes).await.unwrap();
         });
         let pin = ArchivePin {
             name: "explicit-install-test",
@@ -7075,7 +7165,8 @@ mod tests {
         assert_eq!(result[0].enabled, Some(true));
         assert!(result[0].can_install);
         assert!(installed_entry(&pin).unwrap().is_file());
-        server.await.unwrap();
+        server.abort();
+        assert!(server.await.unwrap_err().is_cancelled());
         // The verified marker makes another explicit install idempotent, even
         // after the archive server has stopped.
         install_harness_with(&registry, HarnessId::Antigravity, || async {
@@ -7388,6 +7479,10 @@ mod tests {
                 > crate::harness_updates::UPDATE_TIMEOUT
         );
         assert_eq!(
+            forward_deadline(methods::AGENT_RUN_CHECK),
+            crate::agents::CHECK_TIMEOUT + crate::agents::CHECK_REPLY_HEADROOM
+        );
+        assert_eq!(
             forward_deadline(methods::CHECK_HARNESS_UPDATES),
             Duration::from_secs(4 * 60)
         );
@@ -7612,7 +7707,7 @@ mod context_usage_tests {
         );
         let handle = host.open("replay-chat").unwrap();
         let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "replay-chat")
-            .with_handle(Arc::downgrade(&handle));
+        .with_handle(Arc::downgrade(&handle));
         let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         let first: zeron_doc::TranscriptUpdate =
             serde_json::from_value(stream.next().await.unwrap()).unwrap();
@@ -7736,7 +7831,7 @@ mod context_usage_tests {
         );
         let handle = host.open("interleaved").unwrap();
         let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "interleaved")
-            .with_handle(Arc::downgrade(&handle));
+        .with_handle(Arc::downgrade(&handle));
         let mut stream = doc_messages_stream(handle.watch_messages(), handle.doc_arc(), Default::default());
         stream.next().await.unwrap();
         let source = zeron_doc::SessionDoc::init("interleaved").unwrap();
@@ -7813,9 +7908,8 @@ mod context_usage_tests {
             },
         );
         let handle = host.open("cached-replay").unwrap();
-        let sink =
-            crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "cached-replay")
-                .with_handle(Arc::downgrade(&handle));
+        let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "cached-replay")
+        .with_handle(Arc::downgrade(&handle));
         let source = zeron_doc::SessionDoc::init("cached-replay").unwrap();
         let mut writer = zeron_doc::SegmentWriter::begin(&source, "reply", "host", 0).unwrap();
         let text = |id: &str, value: &str| zeron_doc::MessagePart::Text {
@@ -7906,7 +8000,7 @@ mod context_usage_tests {
         );
         let handle = host.open("reopen").unwrap();
         let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store, "reopen")
-            .with_handle(Arc::downgrade(&handle));
+        .with_handle(Arc::downgrade(&handle));
         let source = zeron_doc::SessionDoc::init("reopen").unwrap();
         let mut writer = zeron_doc::SegmentWriter::begin(&source, "reply", "host", 0).unwrap();
         let part = |text: &str| zeron_doc::MessagePart::Text {

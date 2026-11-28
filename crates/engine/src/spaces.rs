@@ -22,6 +22,16 @@
 //! Remote devices read `space.git_detected` straight from the doc — branch
 //! pickers and the diff sidebar gate on it with zero RPCs.
 //!
+//! The same check retires stale projects: when a space folder has been gone
+//! for [`STALE_SPACE_GRACE`], the owner removes the space and keeps its chats,
+//! detached and archived ([`WorkspaceHost::retire_stale_space`]). A folder
+//! counts as gone only when this process has seen it, it is now missing, and
+//! the folder that held it is still there on the same filesystem
+//! ([`folder_presence`]), so an unplugged drive, an unmounted share, a
+//! symlink into either, or a data directory copied to another machine never
+//! retires its projects. Like the orphan sweep, this waits for a synced
+//! registry.
+//!
 //! The repair tick also runs the orphan sweep: a chat created concurrently
 //! with a `deleteSpace` on another device can sync in after the cascade ran,
 //! leaving a dangling `spaceId`. The HOST device deletes its own such chats
@@ -33,7 +43,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{mpsc, watch};
 use tokio_util::sync::CancellationToken;
@@ -42,12 +52,15 @@ use zeron_proto::Space;
 
 use crate::fs_watch::{FsWatch, FsWatchHub};
 use crate::repos::Repos;
-use crate::workspace_host::WorkspaceHost;
+use crate::workspace_host::{SpaceRetirement, WorkspaceHost};
 
 /// Trailing debounce after a filesystem event burst.
 const WATCH_DEBOUNCE: Duration = Duration::from_millis(500);
 /// Slow repair pass: recheck every owned space + orphan sweep.
 const REPAIR_INTERVAL: Duration = Duration::from_secs(120);
+/// How long a space folder must stay gone before its project is retired:
+/// long enough to ride out a rename or a move and back.
+pub const STALE_SPACE_GRACE: Duration = Duration::from_secs(60 * 60);
 
 struct SpaceEntry {
     path: PathBuf,
@@ -56,12 +69,19 @@ struct SpaceEntry {
     /// entry close. Filled asynchronously — FSEvents registration blocks, so
     /// [`reconcile`] builds it off the runtime and attaches it here once ready.
     folder_watch: Mutex<Option<FsWatch>>,
+    /// When this process first saw the folder gone; cleared when it is seen
+    /// again or can't be checked.
+    missing_since: Mutex<Option<Instant>>,
+    /// The folder as this process last saw it. Without one, a missing
+    /// folder is never called gone.
+    seen: Mutex<Option<FolderSighting>>,
 }
 
 struct SpacesSyncInner {
     repos: Repos,
     workspace: WorkspaceHost,
     device_id: String,
+    stale_grace: Mutex<Duration>,
     entries: Mutex<HashMap<String, Arc<SpaceEntry>>>,
     /// Git probes run (tests count them).
     #[cfg(test)]
@@ -90,6 +110,7 @@ impl SpacesSync {
                 repos,
                 workspace: workspace.clone(),
                 device_id: device_id.to_string(),
+                stale_grace: Mutex::new(STALE_SPACE_GRACE),
                 entries: Mutex::new(HashMap::new()),
                 #[cfg(test)]
                 git_probes: std::sync::atomic::AtomicUsize::new(0),
@@ -124,6 +145,11 @@ impl SpacesSync {
             let _ = entry.kick_tx.send(());
         }
     }
+
+    /// Override [`STALE_SPACE_GRACE`] (tests).
+    pub fn set_stale_grace(&self, grace: Duration) {
+        *lock(&self.inner.stale_grace) = grace;
+    }
 }
 
 /// (Re)build the entry set for the spaces THIS device owns.
@@ -145,6 +171,8 @@ fn reconcile(inner: &Arc<SpacesSyncInner>, spaces: &[Space]) {
             path: PathBuf::from(&space.path),
             kick_tx: kick_tx.clone(),
             folder_watch: Mutex::new(None),
+            missing_since: Mutex::new(None),
+            seen: Mutex::new(None),
         });
         entries.insert(id.to_string(), entry.clone());
         tokio::spawn(entry_task(
@@ -215,6 +243,10 @@ async fn entry_task(
         let (Some(inner), Some(entry)) = (inner.upgrade(), entry.upgrade()) else {
             return;
         };
+        // A folder that is gone or can't be checked has no git to probe.
+        if !folder_in_place(&inner, &space_id, &entry).await {
+            continue;
+        }
         let folder = entry.path.clone();
         let inputs = tokio::task::spawn_blocking(move || GitInputs::read(&folder))
             .await
@@ -232,6 +264,125 @@ async fn entry_task(
             }
         };
         apply_probe(&inner, &space_id, probe);
+    }
+}
+
+/// A space folder seen in place: the filesystem it was on (`st_dev`; `None`
+/// where the platform does not say).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct FolderSighting {
+    device: Option<u64>,
+}
+
+impl FolderSighting {
+    fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        let device = Some(std::os::unix::fs::MetadataExt::dev(meta));
+        #[cfg(not(unix))]
+        let device = {
+            let _ = meta;
+            None
+        };
+        Self { device }
+    }
+}
+
+/// Whether a space folder is still there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FolderPresence {
+    Present(FolderSighting),
+    /// Missing from a place that is still there: see [`folder_presence`].
+    Gone,
+    /// Can't tell: a stat failed for another reason than "not found", the
+    /// folder was never seen, or the place it was in is not there either
+    /// (an unplugged drive, an unmounted share or cloud provider).
+    Unreachable,
+}
+
+/// Stat the space folder. A missing folder is `Gone` only when all of this
+/// holds, and `Unreachable` otherwise (path names alone cannot tell a
+/// deleted folder from an unmounted one):
+///
+/// - this process has `seen` it;
+/// - no symlink on the way to it dangles (a link into an unplugged volume);
+/// - its nearest existing ancestor is a folder on the filesystem it was
+///   seen on (a mountpoint left behind by an unmount is on its parent's),
+///   and not a filesystem root or a mount container.
+///
+/// Blocking — call from the blocking pool.
+fn folder_presence(path: &Path, seen: Option<FolderSighting>) -> FolderPresence {
+    if !path.is_absolute() {
+        return FolderPresence::Unreachable;
+    }
+    match std::fs::metadata(path) {
+        Ok(meta) if meta.is_dir() => return FolderPresence::Present(FolderSighting::of(&meta)),
+        Ok(_) => return FolderPresence::Gone, // a file took the folder's place
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => return FolderPresence::Unreachable,
+    }
+    let Some(seen) = seen else {
+        return FolderPresence::Unreachable;
+    };
+    for ancestor in path.ancestors() {
+        let meta = match std::fs::symlink_metadata(ancestor) {
+            // A link resolves or it dangles; either way stop here.
+            Ok(meta) if meta.file_type().is_symlink() => match std::fs::metadata(ancestor) {
+                Ok(meta) => meta,
+                Err(_) => return FolderPresence::Unreachable,
+            },
+            Ok(meta) => meta,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return FolderPresence::Unreachable,
+        };
+        let held_it =
+            meta.is_dir() && !is_mount_container(ancestor) && FolderSighting::of(&meta) == seen;
+        return if held_it {
+            FolderPresence::Gone
+        } else {
+            FolderPresence::Unreachable
+        };
+    }
+    FolderPresence::Unreachable
+}
+
+/// Folders whose children come and go with mounts, so a child missing there
+/// says nothing about whether the project was deleted.
+fn is_mount_container(path: &Path) -> bool {
+    const CONTAINERS: &[&str] = &["/Volumes", "/mnt", "/media", "/run/media"];
+    path.parent().is_none() // a filesystem or drive root
+        || CONTAINERS.iter().any(|c| path == Path::new(c))
+        // per-user mount folders: /media/<user>, /run/media/<user>
+        || path
+            .parent()
+            .is_some_and(|p| p == Path::new("/media") || p == Path::new("/run/media"))
+        // macOS cloud providers mount under ~/Library/CloudStorage/<provider>
+        || path.ends_with("Library/CloudStorage")
+}
+
+/// Whether an owned space's folder is there to check for git. A folder that
+/// has stayed gone past the grace period retires its project here.
+async fn folder_in_place(inner: &Arc<SpacesSyncInner>, space_id: &str, entry: &SpaceEntry) -> bool {
+    let presence = {
+        let path = entry.path.clone();
+        let seen = *lock(&entry.seen);
+        tokio::task::spawn_blocking(move || folder_presence(&path, seen))
+            .await
+            .unwrap_or(FolderPresence::Unreachable)
+    };
+    match presence {
+        FolderPresence::Present(sighting) => {
+            *lock(&entry.missing_since) = None;
+            *lock(&entry.seen) = Some(sighting);
+            true
+        }
+        FolderPresence::Unreachable => {
+            *lock(&entry.missing_since) = None;
+            false
+        }
+        FolderPresence::Gone => {
+            retire_if_stale(inner, space_id, entry);
+            false
+        }
     }
 }
 
@@ -467,6 +618,40 @@ fn apply_probe(inner: &Arc<SpacesSyncInner>, space_id: &str, probe: GitProbe) {
     }
 }
 
+/// The space folder is gone: start its clock, and once it has run past the
+/// grace period retire the project (its chats are kept, archived).
+fn retire_if_stale(inner: &Arc<SpacesSyncInner>, space_id: &str, entry: &SpaceEntry) {
+    let now = Instant::now();
+    let since = *lock(&entry.missing_since).get_or_insert_with(|| {
+        tracing::info!(space = %space_id, path = %entry.path.display(), "project folder is gone");
+        now
+    });
+    if now.duration_since(since) < *lock(&inner.stale_grace) {
+        return;
+    }
+    // Same rule as the orphan sweep: an un-synced replica may be missing
+    // chat rows, and retiring decides what happens to every chat in it.
+    if !inner.workspace.registry_synced() {
+        tracing::debug!(space = %space_id, "spaces: stale project kept (registry not yet synced this boot)");
+        return;
+    }
+    match inner.workspace.retire_stale_space(space_id) {
+        Ok(SpaceRetirement::Retired(chat_ids)) => tracing::info!(
+            space = %space_id,
+            path = %entry.path.display(),
+            archived_chats = chat_ids.len(),
+            "removed project whose folder is gone; its chats are archived"
+        ),
+        Ok(SpaceRetirement::Missing) => {}
+        Ok(SpaceRetirement::Kept(reason)) => {
+            tracing::debug!(space = %space_id, ?reason, "spaces: stale project kept");
+        }
+        Err(err) => {
+            tracing::warn!(space = %space_id, error = %err, "spaces: stale project removal failed");
+        }
+    }
+}
+
 /// Host-side repair: delete OUR chats whose `spaceId` dangles (create-vs-delete
 /// race). Chats hosted by other devices are left alone.
 fn sweep_orphans(inner: &Arc<SpacesSyncInner>) {
@@ -695,6 +880,8 @@ mod tests {
             path: root.clone(),
             kick_tx,
             folder_watch: Mutex::new(None),
+            missing_since: Mutex::new(None),
+            seen: Mutex::new(None),
         });
         let hub = FsWatchHub::new();
         let watch = {
@@ -727,6 +914,8 @@ mod tests {
             path: root.join("gone"),
             kick_tx: missing_tx,
             folder_watch: Mutex::new(None),
+            missing_since: Mutex::new(None),
+            seen: Mutex::new(None),
         });
         let failed = {
             let hub = hub.clone();
@@ -740,5 +929,139 @@ mod tests {
         };
         assert!(!failed.is_live(), "a vanished folder has no live watch");
         assert!(missing_rx.try_recv().is_err(), "and never signals");
+    }
+
+    #[test]
+    fn folder_presence_tells_deleted_from_unreachable() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let project = root.join("project");
+        std::fs::create_dir(&project).unwrap();
+        let FolderPresence::Present(seen) = folder_presence(&project, None) else {
+            panic!("the folder is there");
+        };
+        let seen = Some(seen);
+
+        // Deleted, with its parent (or any ancestor short of a root) still there.
+        assert_eq!(
+            folder_presence(&root.join("deleted"), seen),
+            FolderPresence::Gone
+        );
+        assert_eq!(
+            folder_presence(&root.join("deleted/deeper/still"), seen),
+            FolderPresence::Gone
+        );
+        std::fs::write(root.join("file"), "").unwrap();
+        assert_eq!(
+            folder_presence(&root.join("file"), seen),
+            FolderPresence::Gone
+        );
+
+        // Never seen by this process (a data directory from another
+        // machine, a project that was missing at boot): nothing to say.
+        assert_eq!(
+            folder_presence(&root.join("deleted"), None),
+            FolderPresence::Unreachable
+        );
+
+        // Nothing to compare against: relative paths, a missing child of a
+        // file, and folders under mount containers or a missing drive.
+        assert_eq!(
+            folder_presence(Path::new("relative/project"), seen),
+            FolderPresence::Unreachable
+        );
+        assert_eq!(
+            folder_presence(&root.join("file/child"), seen),
+            FolderPresence::Unreachable
+        );
+        #[cfg(unix)]
+        {
+            assert_eq!(
+                folder_presence(Path::new("/zeron-no-such-root/project"), seen),
+                FolderPresence::Unreachable
+            );
+            assert_eq!(
+                folder_presence(Path::new("/Volumes/zeron-unplugged/project"), seen),
+                FolderPresence::Unreachable
+            );
+        }
+    }
+
+    /// A project behind a symlink into a volume that is not mounted, or
+    /// under a mountpoint the unmount left behind, is unreachable, not
+    /// deleted: its nearest existing ancestor is an ordinary folder, but
+    /// not the place the project was in.
+    #[cfg(unix)]
+    #[test]
+    fn an_unmounted_folder_is_unreachable_whatever_its_path() {
+        let tmp = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(tmp.path()).unwrap();
+        let FolderPresence::Present(here) = folder_presence(&root, None) else {
+            panic!("the folder is there");
+        };
+
+        // ~/Code -> /Volumes/Drive/Code, with the drive unplugged; and the
+        // project folder itself as such a link.
+        std::os::unix::fs::symlink(root.join("unplugged/Code"), root.join("Code")).unwrap();
+        assert_eq!(
+            folder_presence(&root.join("Code/project"), Some(here)),
+            FolderPresence::Unreachable
+        );
+        assert_eq!(
+            folder_presence(&root.join("Code"), Some(here)),
+            FolderPresence::Unreachable
+        );
+        // The same link with its target back resolves as usual.
+        std::fs::create_dir_all(root.join("unplugged/Code/project")).unwrap();
+        assert_eq!(
+            folder_presence(&root.join("Code/project"), Some(here)),
+            FolderPresence::Present(here)
+        );
+        assert_eq!(
+            folder_presence(&root.join("Code/deleted"), Some(here)),
+            FolderPresence::Gone
+        );
+
+        // ~/mnt/share/project, seen while the share was mounted: the empty
+        // mountpoint is on another filesystem than the project was.
+        std::fs::create_dir_all(root.join("mnt/share")).unwrap();
+        let mounted = FolderSighting {
+            device: here.device.map(|device| device.wrapping_add(1)),
+        };
+        assert_eq!(
+            folder_presence(&root.join("mnt/share/project"), Some(mounted)),
+            FolderPresence::Unreachable
+        );
+        assert_eq!(
+            folder_presence(&root.join("mnt/share/project"), Some(here)),
+            FolderPresence::Gone,
+            "deleted from a folder on the filesystem it was seen on"
+        );
+    }
+
+    #[test]
+    fn mount_containers() {
+        for path in [
+            "/",
+            "/Volumes",
+            "/mnt",
+            "/media",
+            "/media/dan",
+            "/run/media",
+            "/run/media/dan",
+            "/Users/dan/Library/CloudStorage",
+        ] {
+            assert!(is_mount_container(Path::new(path)), "{path}");
+        }
+        for path in [
+            "/Users/dan",
+            "/Users/dan/Documents/Coding",
+            "/Volumes/Drive/Projects",
+            "/media/dan/drive",
+            "/home/dan/mnt",
+            "/opt",
+        ] {
+            assert!(!is_mount_container(Path::new(path)), "{path}");
+        }
     }
 }

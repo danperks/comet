@@ -32,6 +32,16 @@ local control = require("@ds/control")
 local locale = require("@ds/locale")
 local ds_session_row = require("@ds/session_row")
 local activity = require("@app/screens/shell/activity")
+-- Forge: Zeron Agents, a section over the sessions (screens/shell/forge_agents).
+local forge_view = require("@ds/forge_view")
+local forge_agents = require("@app/screens/shell/forge_agents")
+local forge_agent_calls = require("@account/forge_agents")
+local archive_undo = require("@app/screens/shell/archive_undo")
+-- Forge: new chats typed and left, rows among the sessions
+-- (screens/shell/forge_draft_chats).
+local forge_draft_chats = require("@app/screens/shell/forge_draft_chats")
+-- Forge: the Projects row and its panel of machines.
+local forge_projects_rail = require("@app/screens/shell/forge_projects_rail")
 
 export type Props = {
 	collapsed: State<boolean>,
@@ -80,6 +90,17 @@ local shared = {
 		-- A collapsed group still lists its sessions working, asking or done
 		-- unseen: on, so folding a group away never hides what needs you.
 		keep_active = ui.persist("shell_sidebar_keep_active", true),
+		-- Forge (sidebar-location): Location as two switches. A row's
+		-- location line names its project (Workspace), its device (Machine),
+		-- both (until changed) or neither; `location` follows them (below).
+		forge_workspace = ui.persist("forge_sidebar_show_workspace", true),
+		forge_machine = ui.persist("forge_sidebar_show_machine", true),
+		-- Forge (sidebar-activity): how long ago a session moved, in its
+		-- row's corner (the menu's "Last active"): shown until turned off.
+		forge_activity = ui.persist("forge_sidebar_show_activity", true),
+		-- Forge (sidebar-status-dot): a row's state as a small mark beside
+		-- its time, not its glyph in the time's place: off until chosen.
+		forge_status_dot = ui.persist("forge_sidebar_status_dot", false),
 	},
 	-- The groups showing all their sessions ("Show N more"): until the app
 	-- quits (a reload keeps them).
@@ -214,6 +235,11 @@ ui.effect(function()
 	end
 	if id and id ~= route.chat:peek().session then
 		route.open_session(id)
+		-- (Forge: a new chat's draft parked there opened its page, and is
+		-- no row now: none chosen, as on any new chat.)
+		if forge_draft_chats.is(id) then
+			shared.selected:set(nil)
+		end
 	end
 end)
 ui.effect(function()
@@ -505,12 +531,14 @@ local shelf = ui.computed(function(): { any }
 	return out
 end)
 
-local projects = ui.computed(function(): { ds.SidebarProject }
+-- (Forge: `rail`: the rail's, which has no Agents section and so keeps an
+-- Agent's coordinator chat among its sessions.)
+local function grouped(rail: boolean): { ds.SidebarProject }
 	local now = sessions.now:get()
 	local asked = asks:get()
 	local only = narrow:get()
 	local just = only_project()
-	local names = devices()
+	local names, this_device = devices()
 	local out: { ds.SidebarProject } = {}
 	local by: { [string]: ds.SidebarProject } = {}
 	local made: { [string]: ds.SidebarProject } = {}
@@ -553,7 +581,13 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 			group.unused = true
 		end
 	end
+	-- Forge: an Agent's coordinator chat is its row in Agents, not a session
+	-- here (the rail, the palette and the other chat lists keep it).
+	local coordinators = if rail then {} else forge_agent_calls.by_chat:get()
 	for _, c in now.chats do
+		if coordinators[c.id] then
+			continue
+		end
 		if just and not (just_group and c.project and by[c.project] == just_group) then
 			continue
 		end
@@ -589,6 +623,36 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 			subagents = (c.running_subagents or 0) + (c.working_side_chats or 0),
 		}) :: any)
 	end
+	-- Forge: the new chats typed and left, each where a chat sent as it was
+	-- left would stand (its project's group, by when; idle, as the list is
+	-- narrowed by state).
+	for _, d in forge_draft_chats.rows() do
+		local group = (d.project and by[d.project]) or loose
+		if (just and group ~= just_group) or (only and not only.statuses.idle) then
+			continue
+		end
+		-- (Where it would run: the device picked for it, else its
+		-- project's, else this one.)
+		local on = d.device and names[d.device]
+		if not on then
+			for _, p in now.projects do
+				if p.id == d.project then
+					on = names[p.device]
+					break
+				end
+			end
+		end
+		group.empty, group.unused = nil, nil
+		table.insert(group.sessions, kept({
+			id = d.id,
+			title = d.title,
+			draft = true,
+			time = d.at,
+			created = d.at,
+			rank = if activity.on:get() then d.at else nil,
+			device = on or this_device,
+		}) :: any)
+	end
 	if #loose.sessions > 0 then
 		table.insert(out, loose)
 	end
@@ -603,6 +667,12 @@ local projects = ui.computed(function(): { ds.SidebarProject }
 		return kept
 	end
 	return out
+end
+local projects = ui.computed(function(): { ds.SidebarProject }
+	return grouped(false)
+end)
+local rail_projects = ui.computed(function(): { ds.SidebarProject }
+	return grouped(true)
 end)
 
 -- The project filter (Zeron's, its view options' "Project filter"): all
@@ -623,17 +693,16 @@ local function project_filter(): Node
 			shared.project:set(if v == ALL then nil else v)
 		end,
 	}
-	return ui.show(
-		function(): boolean
-			return shared.details.project_filter:get()
-		end,
-		ui.div {
+	-- Forge (`sidebar-rail`): the filter is the Projects row
+	-- (forge_projects_rail), this menu hung from its search button.
+	local function menu(trigger: any): Node
+		return ui.div {
 			id = "sidebar-project-filter",
-			w_full = true,
 			shrink = 0,
 			ds.Dropdown {
 				value = value :: any,
-				icon = "folder",
+				trigger = trigger,
+				placement = { side = "bottom", align = "end", offset = 6 },
 				search = function(): string
 					return locale.s("shell.sidebar.project_filter.search")
 				end,
@@ -666,6 +735,18 @@ local function project_filter(): Node
 					return out
 				end,
 			},
+		}
+	end
+	return ui.show(
+		function(): boolean
+			return shared.details.project_filter:get()
+		end,
+		forge_projects_rail.Drawer {
+			filter = only_project,
+			pick = function(id: string?)
+				shared.project:set(id)
+			end,
+			menu = menu,
 		}
 	)
 end
@@ -1005,6 +1086,36 @@ M.options = shared
 -- as ds/sidebar reads them). Made from the options themselves, so one the
 -- sidebar gains reaches them with no change here.
 local sidebar_view = ui.shared("sidebar.view", {} :: { [string]: any })
+-- Forge (sidebar-location): the rows read Workspace and Machine through
+-- ds/forge_view. `location` stays what the rest reads (the panel home, the
+-- published view): on while either half shows. Location off from before
+-- the switches were two (or set off from elsewhere) is both off.
+do
+	local d = shared.details
+	forge_view.bind({ workspace = d.forge_workspace, machine = d.forge_machine })
+	-- (sidebar-activity.)
+	forge_view.bind({ activity = d.forge_activity })
+	-- (sidebar-status-dot.)
+	forge_view.bind({ status_dot = d.forge_status_dot })
+	local was = d.location:peek()
+	if not was and (d.forge_workspace:peek() or d.forge_machine:peek()) then
+		d.forge_workspace:set(false)
+		d.forge_machine:set(false)
+	end
+	ui.effect(function()
+		local location, either = d.location:get(), d.forge_workspace:get() or d.forge_machine:get()
+		if location ~= was then
+			was = location
+			if either ~= location then
+				d.forge_workspace:set(location)
+				d.forge_machine:set(location)
+			end
+		elseif either ~= location then
+			was = either
+			d.location:set(either)
+		end
+	end)
+end
 -- (Organize kept as one choice before, "project": its levels from now.)
 ui.effect(function()
 	local v = shared.organize:get()
@@ -1012,6 +1123,9 @@ ui.effect(function()
 		shared.organize:set(ds_session_row.levels(v))
 	end
 end)
+-- Forge (session-list-sync): the view options follow the account, and a
+-- change here is written to it (screens/shell/forge_session_list).
+require("@app/screens/shell/forge_session_list").follow(shared)
 -- (`same`: the places' field-by-field comparison, above.)
 ui.effect(function()
 	local details: { [string]: any } = {}
@@ -1085,10 +1199,24 @@ fit.sidebar_width(function(): number
 	return shared.width:get()
 end)
 
-function M.archive(id: string)
-	if route.current:peek().session == id then
-		route.new_chat()
+-- A session archived by you (its row's corner, its menu, a middle click on
+-- it, the shortcut, the palette): said in a toast that can undo it
+-- (screens/shell/archive_undo). The one open leaves a new chat in its
+-- place, or `land` (the shortcut's: the row beside it,
+-- screens/shell/archive_shortcut).
+function M.archive(id: string, land: string?)
+	-- (Forge: a new chat's draft parked there is discarded, not archived.)
+	if forge_draft_chats.discard(id) then
+		return
 	end
+	if route.current:peek().session == id then
+		if land then
+			route.open_session(land)
+		else
+			route.new_chat()
+		end
+	end
+	archive_undo.archived(id)
 	sessions.archive(id)
 end
 
@@ -1417,6 +1545,9 @@ local function menu_of(wanted: { string }): { any }?
 	return entries
 end
 local function menu(id: string): { any }?
+	if forge_draft_chats.is(id) then
+		return forge_draft_chats.menu(id)
+	end
 	return menu_of({ id })
 end
 
@@ -1755,7 +1886,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 		end,
 		island = props.island,
 		selected = shared.selected,
-		projects = projects,
+		projects = if props.island then rail_projects else projects,
 		here = function(): string?
 			local _, here = devices()
 			return here
@@ -1768,6 +1899,17 @@ M.Sidebar = ui.component(function(props: Props): Node
 			route.new_chat(if device then project else checkout_here(project), if device then device_named(device, project) else nil)
 		end,
 		on_archive = M.archive,
+		-- A middle click on a session's row archives it, as one closes a tab
+		-- (Forge's), never opening it; the mouse's back and forward buttons
+		-- go on to the route, as anywhere else in the window (the row took
+		-- them from the shell's root).
+		on_session_aux_click = function(id: string, e: any)
+			if e.button == "middle" then
+				M.archive(id)
+			else
+				route.aux_click(e)
+			end
+		end,
 		archived = shelf,
 		known = function(): { ds.SidebarProject }
 			return groups:get().list
@@ -1790,6 +1932,8 @@ M.Sidebar = ui.component(function(props: Props): Node
 		user_open = M.account.user_open,
 		on_settings = M.account.on_settings,
 		settings_open = M.account.settings_open,
+		-- Forge (machines): the Machines page's button beside settings'.
+		forge_foot = if props.island then nil else require("@app/screens/machines/button").Button,
 		menu = menu,
 		marked = if props.island then nil else shared.marked,
 		menu_many = menu_of,
@@ -1799,7 +1943,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 		end,
 		notice = if props.island
 			then nil
-			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice() },
+			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice(), forge_agents.Section(only_project) },
 		tip = if props.island then nil else foot_notes(),
 		-- (The rail has no list to scroll, and its own folds.)
 		offset = if props.island then nil else shared.offset,

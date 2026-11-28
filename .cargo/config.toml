@@ -7,3 +7,40 @@
 # a model loads (`zeron_voice::cpu_supported`). Apple silicon and arm64 Linux
 # ignore these.
 TRANSCRIBE_CMAKE_ARGS = "-DGGML_NATIVE=OFF -DGGML_AVX=ON -DGGML_AVX2=ON -DGGML_FMA=ON -DGGML_F16C=ON -DGGML_BMI2=ON"
+
+# ScreenCaptureKit's Swift bridge (zeron-capture, linked by the engine for
+# computer use) loads @rpath/libswift_Concurrency.dylib, so every binary that
+# links the engine (the app, and every test and example) needs the rpath.
+# macOS resolves it from /usr/lib/swift; the Xcode 5.5 macosx dir is a
+# fallback when the standalone dylib is not on disk (dyld cache only).
+[target.aarch64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-rpath,/usr/lib/swift",
+    "-C", "link-arg=-Wl,-rpath,/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.5/macosx",
+]
+
+[target.x86_64-apple-darwin]
+rustflags = [
+    "-C", "link-arg=-Wl,-rpath,/usr/lib/swift",
+    "-C", "link-arg=-Wl,-rpath,/Applications/Xcode.app/Contents/Developer/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.5/macosx",
+]
+
+# Release builds are fast by default: this fork ships only to its own fleet,
+# where thin LTO with no incremental cache turned every one-line change into a
+# ~45 min rebuild. Config profiles override Cargo.toml's, so every
+# `cargo build --release` here (deploys, fleet publishes, packaging scripts,
+# agent workers) rebuilds only what changed. Function names stay so a hung
+# process can be sampled. A distribution build opts back in through the
+# environment, which wins over config: FORGE_DEPLOY_DIST=1 / FLEET_DIST=1, or
+#   CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_INCREMENTAL=false \
+#   CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_STRIP=symbols
+[profile.release]
+lto = "off"
+incremental = true
+codegen-units = 256
+strip = "debuginfo"
+
+# The machine-wide sccache wrapper queued every rustc behind one server for a
+# near-zero hit rate on incremental crates; this repo's builds skip it.
+[build]
+rustc-wrapper = ""

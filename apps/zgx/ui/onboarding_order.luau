@@ -195,6 +195,38 @@ test("without an account: the look, the agents, done, and back to Sign in", func
 	expect(backward("done")).to_equal({ "done", "providers", "appearance", "signin" })
 end)
 
+test("a self-hosted server with no sign-in: the look, the agents, done, and never Sign in", function()
+	local auth = require("@account/auth")
+	local before = auth.account:peek()
+	auth.account:set({
+		state = "signed_in",
+		env = "self-hosted",
+		user = { id = "local", email = "local@local" },
+		organization_id = "local",
+		open_edge = true,
+		edge = "https://zeron.example.dev",
+	} :: any)
+	-- Signed in as a launch finds it: its own way through, nothing asked
+	-- of the server first (so it's there at once).
+	state.device_done:set({})
+	state.step:set("signin")
+	actions.signed_in()
+	expect(state.path:peek()).to_be("self_hosted")
+	expect(state.step:peek()).to_be("appearance")
+	expect(forward("appearance")).to_equal({ "appearance", "providers", "done" })
+	-- (No account to sign out of, and no Sign in to go back to.)
+	expect(backward("done")).to_equal({ "done", "providers", "appearance" })
+	local _, count = state.position("providers")
+	expect(count).to_be(3)
+	-- This Mac's pages finished before: straight to the end.
+	state.device_done:set({ appearance = true, providers = true })
+	state.step:set("signin")
+	actions.signed_in()
+	expect(state.step:peek()).to_be("done")
+	state.device_done:set({})
+	auth.account:set(before)
+end)
+
 test("an account that finished every page opens on done, and Back still works", function()
 	local first = run {
 		path = "signed_in",

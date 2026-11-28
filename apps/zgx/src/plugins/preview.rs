@@ -76,6 +76,8 @@ pub const BLOCKED: &[&str] = &[
     "chat.queue_finish",
     "chat.retry",
     "chat.remove_held",
+    // (Forge: the Plan tab's Build sends a prompt.)
+    "forge.plan.build",
     // (Only one that says what an agent may do unasked: `chat.configure`.)
     "chat.configure",
     "agents.install",
@@ -116,6 +118,56 @@ pub const BLOCKED: &[&str] = &[
     "mcp.cancel_auth",
     "mcp.disconnect_auth",
     "mcp.resolve_request",
+    // (A Zeron Agent, src/forge_agents: made, changed, archived, renamed or
+    // refreshed, its question answered or a task of its cancelled.)
+    "forge.agents.create",
+    "forge.agents.update",
+    "forge.agents.cancel_task",
+    "forge.agents.answer",
+    "forge.agents.refresh",
+    "forge.agents.rename",
+    // (Forge: the account's sidebar choices, on every device of theirs.)
+    "forge.session_list.set",
+    // (Forge: the account's transcript density, the same.)
+    "forge.density.set",
+    // (What an agent's tools ask of the person, src/agent_tools: a secret
+    // answered or declined for them, a sleeping agent woken, computer use
+    // denied or revoked. Approving it isn't the main window's at all.)
+    "fork.secure_input.answer",
+    "fork.sleep.wake",
+    "fork.computer_use.answer",
+    // (Forge, src/forge_cursor.rs: which source a device's Cursor chats
+    // start on, and signing its CLI in, are the person's.)
+    "forge.cursor_source_set",
+    "forge.cursor_cli_sign_in",
+    // (Forge, src/forge_sign_in.rs: signing a chat's agent in, and its
+    // page in the browser.)
+    "forge.sign_in_start",
+    "forge.sign_in_reopen",
+    // (Forge. Who may see and control this computer's screen; and another
+    // device's screen grabbed, streamed or driven from here.)
+    "fork.screen.set_sharing",
+    "fork.screen.open",
+    "fork.screen.live",
+    "fork.screen.input",
+    // (Forge. A device's desktop opened in a window to control it; the
+    // display remembered for it forgotten.)
+    "fork.remote.open",
+    "fork.remote.forget",
+    // (Forge, src/chat/forge_slack_threads.rs: a linked Slack thread read
+    // through the Slack server you connected, as you.)
+    "forge.slack.unfurl",
+    // (Forge, src/forge_transcript_import.rs: an import writes chats into
+    // the person's workspace and a clear deletes them. A scan only counts.)
+    "forge.transcript_import.import",
+    "forge.transcript_import.clear",
+    // (Forge, src/forge_pr_links.rs: a linked pull request's state, asked
+    // with your `gh` or `origin`, as you.)
+    "forge.pr.want",
+    // (Forge, src/forge_link_previews.rs: a page fetched from whatever
+    // address it's given, and the setting that lets it.)
+    "forge.link.want",
+    "forge.link.enable",
 ];
 
 pub fn blocked(action: &str) -> bool {
@@ -2154,6 +2206,8 @@ return ui.column {{
         let installed = |host: &ScriptHost| {
             crate::projects::install(host);
             crate::agents::install(host);
+            crate::mcp::install(host);
+            crate::forge_transcript_import::install(host);
             crate::sessions::delete_action_for_tests(host);
             super::super::set_off_action_for_tests(host);
         };
@@ -2163,6 +2217,12 @@ return ui.column {{
             ("agents.remove", r#"{ id = "claude", account = "a1" }"#),
             ("agents.sign_out", r#""acp.tool""#),
             ("plugins.set_off", r#"{ id = "focus", off = true }"#),
+            ("mcp.delete", r#""m1""#),
+            ("mcp.disconnect_auth", r#""m1""#),
+            // (A source there isn't: unrefused, it's turned away before any
+            // engine is asked, so this never imports or clears anything.)
+            ("forge.transcript_import.import", r#"{ source = "nowhere", range = "days7" }"#),
+            ("forge.transcript_import.clear", r#"{ source = "nowhere" }"#),
         ] {
             let body = format!(r#"ui.call("{action}", {arg}):after(function() say("ok") end, function(e) say(`rejected {{e}}`) end)"#);
             set(Some(sleek()));

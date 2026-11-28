@@ -43,6 +43,11 @@ zeron.place {
 			pr = pr,
 			on_open = function()
 				local now = pr()
+				-- (Not GitHub's: its page, where your links open.)
+				if now and now.url and not watch.on_github(now.url) then
+					zeron.open_url(now.url)
+					return
+				end
 				if now and panel then
 					-- Its session, then the pull request in its panel.
 					zeron.open({ session = id })
@@ -89,6 +94,13 @@ require("./git_history")(zeron, pulls)
 zeron.place {
 	at = "slot:zeron.panel.details",
 	after = require("./panel_row")(zeron, watch),
+}
+
+-- Forge: over the chat's composer (core's `zeron.composer.pills` slot): its
+-- pull request, "PR #42 · Merged" (composer_pill.luau).
+zeron.place {
+	at = "slot:zeron.composer.pills",
+	after = require("./composer_pill")(zeron, watch),
 }
 
 zeron.tab("github-pr", function(tab: any): Node

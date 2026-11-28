@@ -805,6 +805,8 @@ pub fn fold_event_into_parts(out: &mut Vec<MessagePart>, event: &AgentEvent) {
         | AgentEvent::PlanUsage { .. }
         | AgentEvent::ContextUsage { .. }
         | AgentEvent::AvailableCommands { .. }
+        | AgentEvent::ModeChanged { .. }
+        | AgentEvent::TitleChanged { .. }
         | AgentEvent::UserMessage { .. } => {}
     }
 }
@@ -875,6 +877,9 @@ pub fn sidecar_payload(event: &AgentEvent) -> Option<SidecarPayload> {
 /// Drops: WriteFile content, EditFile old/new strings, WebFetch prompt, Mcp/Unknown input.
 /// Full inputs remain only in the host's local run journal. Idempotent.
 pub fn sanitize_tool_call(call: &ToolCall) -> ToolCall {
+    if let Some(kept) = zeron_proto::plan::keep_plan_write(call) {
+        return kept;
+    }
     match call {
         ToolCall::WriteFile { path, .. } => ToolCall::WriteFile {
             path: path.clone(),

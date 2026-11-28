@@ -60,7 +60,8 @@ Validation:
 
 ```sh
 cargo test -p zeron-harness --features native-fixture
-cargo test -p zeron-engine --lib --test misc --test acp_lifecycle --test message_queue --test e2e
+cargo test -p zeron-engine --lib --test misc
+cargo test -p zeron-engine --test it -- acp_lifecycle:: message_queue:: e2e::
 cargo test -p zeron-harness --test pi_live -- --ignored --nocapture
 cargo check -p zeron-ui --tests
 cargo build -p zeron-mobile --features bindgen

@@ -88,17 +88,8 @@ pub async fn run_unless_resting(
     wake: Arc<Notify>,
     resting: watch::Receiver<bool>,
 ) {
-    run_signing_in_unless_resting(
-        config,
-        catalog,
-        peers,
-        outgoing,
-        stop,
-        wake,
-        Arc::new(|| false),
-        resting,
-    )
-    .await
+    let (_always, wanted) = watch::channel(true);
+    run_gated(config, catalog, peers, outgoing, stop, wake, wanted, resting).await
 }
 
 /// Whether this device is in the middle of a provider sign-in whose
@@ -118,8 +109,39 @@ pub async fn run_signing_in(
     wake: Arc<Notify>,
     signing_in: SigningIn,
 ) {
+    // Always wanted and never resting: the senders live as long as the loop.
+    let (_always, wanted) = watch::channel(true);
     let (_awake, resting) = watch::channel(false);
-    run_signing_in_unless_resting(config, catalog, peers, outgoing, stop, wake, signing_in, resting).await
+    run_loop(config, catalog, peers, outgoing, stop, wake, wanted, signing_in, resting).await
+}
+
+/// [`run_unless_resting`] behind a demand gate as well: the coordinator
+/// socket is open only while `wanted` reads `true` (a viewer with nothing to
+/// pair for keeps no socket — see `viewer::ViewerPeers`). Dropping to `false`
+/// disconnects and clears the peers; back to `true` dials at once.
+#[allow(clippy::too_many_arguments)]
+pub async fn run_gated(
+    config: Config,
+    catalog: Catalog,
+    peers: Peers,
+    outgoing: mpsc::Receiver<OutgoingSignal>,
+    stop: CancellationToken,
+    wake: Arc<Notify>,
+    wanted: watch::Receiver<bool>,
+    resting: watch::Receiver<bool>,
+) {
+    run_loop(
+        config,
+        catalog,
+        peers,
+        outgoing,
+        stop,
+        wake,
+        wanted,
+        Arc::new(|| false),
+        resting,
+    )
+    .await
 }
 
 /// Resolves once `resting` reads `state`. False: its sender is gone.
@@ -128,17 +150,30 @@ async fn resting_is(resting: &mut watch::Receiver<bool>, state: bool) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_signing_in_unless_resting(
+async fn run_loop(
     config: Config,
     catalog: Catalog,
     peers: Peers,
     mut outgoing: mpsc::Receiver<OutgoingSignal>,
     stop: CancellationToken,
     wake: Arc<Notify>,
+    mut wanted: watch::Receiver<bool>,
     signing_in: SigningIn,
     mut resting: watch::Receiver<bool>,
 ) {
     loop {
+        if !*wanted.borrow_and_update() {
+            while outgoing.try_recv().is_ok() {} // nothing to signal to while idle
+            tokio::select! {
+                _ = stop.cancelled() => break,
+                changed = wanted.changed() => {
+                    if changed.is_err() {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
         if *resting.borrow() {
             tokio::select! {
                 _ = stop.cancelled() => break,
@@ -152,6 +187,7 @@ async fn run_signing_in_unless_resting(
             &peers,
             &mut outgoing,
             &wake,
+            &mut wanted,
             signing_in(),
         );
         let mut rest = resting.clone();
@@ -173,6 +209,9 @@ async fn run_signing_in_unless_resting(
             peers.clear_unopened().await;
         }
         while outgoing.try_recv().is_ok() {} // signaling from the old lease is stale
+        if !*wanted.borrow() {
+            continue; // released: wait for demand, not the retry pacing
+        }
         tokio::select! {
             _ = stop.cancelled() => break,
             _ = tokio::time::sleep(Duration::from_secs(3)) => {}
@@ -220,6 +259,7 @@ async fn connect(
     peers: &Peers,
     outgoing: &mut mpsc::Receiver<OutgoingSignal>,
     wake: &Notify,
+    wanted: &mut watch::Receiver<bool>,
     signing_in: bool,
 ) -> anyhow::Result<()> {
     let token = config.tokens.token().await?;
@@ -259,6 +299,13 @@ async fn connect(
             _ = wake.notified() => {
                 write.send(Message::Text("ping".into())).await?;
                 probe = Some(tokio::time::Instant::now() + WAKE_PROBE);
+            }
+            changed = wanted.changed() => {
+                if changed.is_err() || !*wanted.borrow_and_update() {
+                    tracing::debug!("preview coordinator released; closing");
+                    let _ = write.send(Message::Close(None)).await;
+                    return Ok(());
+                }
             }
             _ = async { tokio::time::sleep_until(probe.unwrap_or_else(tokio::time::Instant::now)).await }, if probe.is_some() => {
                 anyhow::bail!("preview coordinator didn't answer after a wake");

@@ -77,6 +77,16 @@ async fn silent_agent_errors_via_the_prompt_stall_watchdog() {
     .await
     .expect("watchdog closed the run in time");
 
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            AgentEvent::Done {
+                status: DoneStatus::Errored,
+                ..
+            }
+        )),
+        "stall must error the turn: {events:?}"
+    );
     let error = events
         .iter()
         .find_map(|e| match e {
@@ -459,6 +469,72 @@ for raw in sys.stdin:
         ccpa_events.last(),
         Some(AgentEvent::Done {
             status: DoneStatus::Completed,
+            ..
+        })
+    ));
+}
+
+#[tokio::test]
+async fn open_tool_with_no_child_process_stalls() {
+    unsafe {
+        std::env::set_var("ZERON_ACP_TOOL_STALL_MS", "700");
+    }
+    let (_steer_tx, steer_rx) = mpsc::channel(8);
+    let token = CancellationToken::new();
+    let controls = RunControls {
+        realtime: None,
+        execution_lease: None,
+        request_input: Box::new(move |_| {
+            let (tx, rx) = oneshot::channel();
+            let _ = tx.send(Vec::new());
+            rx
+        }),
+        steering: steer_rx,
+        interrupt: token.clone(),
+        turn: Default::default(),
+    };
+    let request = RunRequest {
+        mcp: None,
+        prompt: "scenario:tool-stall".into(),
+        harness: None,
+        model: None,
+        reasoning: None,
+        model_options: serde_json::Map::new(),
+        cwd: String::new(),
+        sandbox: SandboxLevel::DangerFullAccess,
+        auto_approve: true,
+        attachments: Vec::new(),
+        worktree: None,
+        resume: None,
+        env: Default::default(),
+        access: Default::default(),
+        extra_mcp: Vec::new(),
+        plan: false,
+        code_mode: false,
+    };
+    let harness = AcpHarness::grok().with_executable(fixture_path());
+    let stream = harness.run(request, controls).await.expect("run starts");
+    let events = tokio::time::timeout(
+        Duration::from_secs(10),
+        stream.map(|r| r.expect("stream event")).collect::<Vec<_>>(),
+    )
+    .await
+    .expect("tool stall closed the run");
+    let error = events
+        .iter()
+        .find_map(|e| match e {
+            AgentEvent::Error { message } => Some(message.as_str()),
+            _ => None,
+        })
+        .unwrap_or("");
+    assert!(
+        error.contains("stalled") || error.contains("no tool process"),
+        "visible stall: {error} events={events:?}"
+    );
+    assert!(matches!(
+        events.last(),
+        Some(AgentEvent::Done {
+            status: DoneStatus::Errored,
             ..
         })
     ));

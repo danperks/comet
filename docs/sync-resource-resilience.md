@@ -167,8 +167,9 @@ queued sync or persistence trouble without exposing internal limits.
 Relevant checks:
 
 ```
-cargo test --locked -p zeron-engine --test sync_resources -- --nocapture
-cargo test --locked -p zeron-engine --lib --test session_publication --test restart_resume --test misc --test born_chat2_race --test message_queue --test transcript_salvage
+cargo test --locked -p zeron-engine --test it sync_resources:: -- --nocapture
+cargo test --locked -p zeron-engine --lib --test misc
+cargo test --locked -p zeron-engine --test it -- session_publication:: restart_resume:: born_chat2_race:: message_queue:: transcript_salvage::
 cargo test --locked -p zeron-sync --lib
 cargo test --locked -p zeron-rpc --test device_room
 cargo check --locked -p zeron-ui

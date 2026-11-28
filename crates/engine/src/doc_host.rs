@@ -46,6 +46,14 @@ use crate::sessions::{SessionsEngine, SteerOutcome};
 use crate::workspace_host::WorkspaceHost;
 use crate::{EngineError, Terminals, new_id, now_ms};
 
+mod agent_hooks;
+pub(crate) use agent_hooks::{UserDelivery, UserSend};
+mod archive_stop;
+mod entries_snapshot;
+mod next_turn_config;
+mod resume_queue;
+mod worktree_targets;
+
 /// Debounce window for local snapshot saves after a doc change.
 const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
 /// The largest checkpoint a chat room takes, in parts past one request's most
@@ -156,6 +164,12 @@ enum TransferError {
 /// (the command stays durably queued in the doc regardless).
 const ROWS_GRACE: std::time::Duration = std::time::Duration::from_secs(10);
 const ROWS_POLL: std::time::Duration = std::time::Duration::from_secs(1);
+/// A hosted room's applied head reaches its chat row (`headSeq`) once the
+/// room has been quiet this long: one registry row write per settled burst,
+/// never while a run is streaming (liveness beats cover "still working").
+/// Viewers with no room open compare it with their local cursor to decide
+/// what is stale.
+const CHAT_HEAD_PUBLISH_DEBOUNCE: std::time::Duration = std::time::Duration::from_secs(3);
 const RELAY_BACKOFF_BASE: std::time::Duration = std::time::Duration::from_secs(5);
 const RELAY_BACKOFF_CAP: std::time::Duration = std::time::Duration::from_secs(30);
 const RELAY_CALL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(20);
@@ -284,6 +298,21 @@ pub struct DocHostConfig {
     pub edge: Option<EdgeConfig>,
 }
 
+/// Removes a handle published by a cold open that never started its worker.
+struct ColdOpenPublish<'a> {
+    host: &'a DocHost,
+    chat_id: &'a str,
+    committed: bool,
+}
+
+impl Drop for ColdOpenPublish<'_> {
+    fn drop(&mut self) {
+        if !self.committed {
+            lock(&self.host.inner.handles).remove(self.chat_id);
+        }
+    }
+}
+
 struct DocHostInner {
     /// Opens direct links to other devices. Set only with the relay layer on.
     store: Arc<DocsStore>,
@@ -331,11 +360,20 @@ struct DocHostInner {
     remote_wake_scans: AtomicUsize,
     /// Tracks every spawned worker so `shutdown_workers` can await them.
     tasks: TaskTracker,
+    /// Captured wherever a Tokio context is visible (`new`, `spawn_worker`,
+    /// prewarm). Sync callers — `std::thread` prewarm, sleep/wake — spawn
+    /// workers on this handle instead of `tasks.spawn`, which panics with
+    /// "there is no reactor running" off the runtime.
+    runtime: std::sync::OnceLock<tokio::runtime::Handle>,
     handles: Mutex<HashMap<String, Arc<ChatDocHandle>>>,
     document_loads: AtomicU64,
     focus_clock: AtomicU64,
     /// Serialize cold opens without blocking access to already-live handles.
-    opening: Mutex<()>,
+    /// One open gate per chat: a cold open and an eviction's final flush of
+    /// the same chat never interleave. Per chat, so one slow open (a large
+    /// transcript's import takes seconds) no longer holds every other chat's
+    /// cold open — and each synchronous waiter its thread — behind it.
+    opening: Mutex<HashMap<String, Arc<Mutex<()>>>>,
     /// chat2 seeds in flight (one per chat — reopen storms must not race
     /// duplicate rebuild+checkpoint POSTs; benign server-side, wasteful).
     seeding: Mutex<HashSet<String>>,
@@ -373,6 +411,13 @@ struct DocHostInner {
     /// Peer links (engine assembly, edge runtimes only) — the transport that
     /// pushes queued attachment bytes to a remote host.
     links: OnceLock<Arc<zeron_rpc::LinkCache>>,
+    user_send: Mutex<Vec<agent_hooks::UserSendHook>>,
+    /// Retired coordinator chat id → the Agent's current coordinator. A
+    /// message or wake still addressed to the old id is queued on the new
+    /// one and does not unarchive the old chat.
+    coordinator_redirect: Mutex<Option<Arc<dyn Fn(&str) -> Option<String> + Send + Sync>>>,
+    user_delivery: Mutex<Vec<agent_hooks::UserDeliveryHook>>,
+    archive: OnceLock<archive_stop::ArchiveHook>,
     /// Shared client for sidecar blob PUT/GET (30s timeout, uploads.rs
     /// discipline — diff_sync's untimed client hung on dead links).
     http: reqwest::Client,
@@ -719,6 +764,9 @@ pub struct ChatDocHandle {
     /// by the user), with the run configuration each was sent with: the row
     /// carries only its text and images.
     held_sends: Mutex<HashMap<String, zeron_proto::RunRequest>>,
+    /// Queue rows holding a prompt of the engine's own (a steer without a
+    /// message id) for the turn's end: not the user's when they go out.
+    held_engine_prompts: Mutex<HashSet<String>>,
     /// The latest Stop command that has acted. A prompt sent before it that
     /// only executes now (a loaded host, a slow agent) was cancelled by it:
     /// running it would start the stopped work again in a fresh runtime.
@@ -961,6 +1009,19 @@ impl ChatDocHandle {
         head.delivery_gate.is_none()
             && (lock(&self.held_sends).contains_key(&head.id)
                 || lock(&self.steered_rows).contains(&head.id))
+    }
+
+    /// The visible queue has a row the turn-end drain would send next: a
+    /// user message already waiting to continue the work.
+    pub(crate) fn has_deliverable_queue(&self) -> bool {
+        if self.queue_paused.load(Ordering::Acquire) {
+            return false;
+        }
+        self.doc
+            .read_queue()
+            .ok()
+            .and_then(|queue| queue.into_iter().next())
+            .is_some_and(|head| head.delivery_gate.is_none())
     }
 
     /// Live views and agents retain their documents and resist idle retirement.
@@ -1387,10 +1448,11 @@ impl DocHost {
                 #[cfg(test)]
                 remote_wake_scans: AtomicUsize::new(0),
                 tasks: TaskTracker::new(),
+                runtime: std::sync::OnceLock::new(),
                 handles: Mutex::new(HashMap::new()),
                 document_loads: AtomicU64::new(0),
                 focus_clock: AtomicU64::new(0),
-                opening: Mutex::new(()),
+                opening: Mutex::new(HashMap::new()),
                 seeding: Mutex::new(HashSet::new()),
                 seed_waiting: Mutex::new(HashSet::new()),
                 drain_waiting: Mutex::new(HashSet::new()),
@@ -1407,6 +1469,10 @@ impl DocHost {
                 connectivity_grace: Mutex::new(DegradeGrace::default()),
                 executing: Mutex::new(HashSet::new()),
                 links: OnceLock::new(),
+                user_send: Mutex::new(Vec::new()),
+                coordinator_redirect: Mutex::new(None),
+                user_delivery: Mutex::new(Vec::new()),
+                archive: OnceLock::new(),
                 http: reqwest::Client::builder()
                     .pool_max_idle_per_host(2)
                     .pool_idle_timeout(std::time::Duration::from_secs(10))
@@ -1417,24 +1483,41 @@ impl DocHost {
                     .unwrap_or_else(|_| reqwest::Client::new()),
             }),
         };
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = host.inner.runtime.set(handle);
             host.spawn_sync_scheduler();
             host.spawn_remote_wake_delivery();
         }
         host
     }
 
+    /// Ambient runtime, else the handle captured at construction or the
+    /// first on-runtime call. `None` only when this host has never been
+    /// touched from a runtime (callers must fail the open, not panic).
+    fn runtime_handle(&self) -> Option<tokio::runtime::Handle> {
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = self.inner.runtime.set(handle.clone());
+            return Some(handle);
+        }
+        self.inner.runtime.get().cloned()
+    }
+
     /// Every background task rides the tracker, raced against the shutdown
     /// token: the loops' own exits stay authoritative in normal operation;
     /// the token is the retirement override.
-    pub(crate) fn spawn_worker(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) {
-        let cancel = self.inner.shutdown.clone();
-        self.inner.tasks.spawn(async move {
-            tokio::select! {
-                _ = cancel.cancelled() => {}
-                _ = fut => {}
+    ///
+    /// Returns false when no runtime handle exists. Never panics off-runtime.
+    pub(crate) fn spawn_worker(&self, fut: impl std::future::Future<Output = ()> + Send + 'static) -> bool {
+        match self.runtime_handle() {
+            Some(runtime) => {
+                self.spawn_worker_on(&runtime, fut);
+                true
             }
-        });
+            None => {
+                tracing::error!("doc worker not started: no tokio runtime handle");
+                false
+            }
+        }
     }
 
     /// `spawn_worker` for sites that pre-resolve a runtime handle (callers
@@ -1758,6 +1841,12 @@ impl DocHost {
         let _ = self.inner.links.set(links);
     }
 
+    /// Peer links, once engine assembly has wired them. Absent offline and in
+    /// bare tests.
+    pub fn links(&self) -> Option<Arc<zeron_rpc::LinkCache>> {
+        self.inner.links.get().cloned()
+    }
+
     /// Boot recovery has been through every chat it cut off, and each it means
     /// to pick back up is marked: queues it restored can go now, or after those
     /// turns.
@@ -1804,9 +1893,11 @@ impl DocHost {
     pub fn set_workspace(&self, workspace: WorkspaceHost) {
         let chats = workspace.watch_chats();
         if self.inner.workspace.set(workspace).is_ok() {
+            self.spawn_archive_watcher(chats.clone());
             self.inner.workspace_wired.notify_one();
             self.spawn_cutover_watcher(chats);
             self.spawn_migration_sweep();
+            self.spawn_worktree_target_sweep();
             self.kick_sync();
             self.inner.remote_wake_kick.notify_one();
         }
@@ -2072,9 +2163,16 @@ impl DocHost {
     /// Materialize one authoritative local document without acquiring a network
     /// connection. Durable publication is installed before exposing any writer.
     pub fn open_local(&self, chat_id: &str) -> Result<Arc<ChatDocHandle>, EngineError> {
-        // A chat with no id has no room to sync with: it dialed one forever.
-        if chat_id.is_empty() {
-            return Err(EngineError::Other("a chat needs an id".into()));
+        // Only edge-room-shaped ids are chats. Everything this function does
+        // past here assumes one: the chat2 adopt saves `{id}.pre-chat2` and
+        // the join dials `/chat2/{id}/ws`. Opening a rollback copy
+        // (`registry1.pre-chat2`, via the boot prewarm) minted one more
+        // `.pre-chat2` level per boot and a client the edge 404'd forever.
+        if !zeron_sync::is_chat_doc_id(chat_id) {
+            return Err(EngineError::Other(format!(
+                "not a chat id: {chat_id:?} (chat ids are [A-Za-z0-9_-]{{1,128}}; \
+                 rollback copies, canvas pages and the registry are not chats)"
+            )));
         }
         // The registry names the sync room generation (docs/chat2-sync.md
         // M2): absent row / absent field = legacy s2. Read it BEFORE the
@@ -2120,11 +2218,21 @@ impl DocHost {
                 }
             }
         }
-        let opening = lock(&self.inner.opening);
+        let gate = self.opening_gate(chat_id);
+        let opening = lock(&gate);
         if let Some(handle) = lock(&self.inner.handles).get(chat_id) {
             handle.touch();
             return Ok(handle.clone());
         }
+        // Resolve the runtime before building anything that rides it (the
+        // persister, the chat worker). Opens also come from bare threads
+        // (the boot prewarm): `Handle::try_current` fails there, and a
+        // persister built from it without a runtime flushed inside Loro's
+        // import callback — a self-deadlock on the doc lock that wedged
+        // every command to the chat (2026-11-06).
+        let runtime = self
+            .runtime_handle()
+            .ok_or_else(|| EngineError::Other("doc worker not started: no tokio runtime".into()))?;
         // B2/M5 guard: the LOCAL epoch is the second cutover signal. A crash
         // between the thin save and the registry flip (or a not-yet-synced
         // registry) must NOT route an epoch-2 doc back onto s2 — the s2
@@ -2218,7 +2326,11 @@ impl DocHost {
                     // doc" and the M3 adopt DISCARDS everything written
                     // since (caught by the restart_resume suite: first-turn
                     // transcripts vanished on reopen).
-                    let doc = SessionDoc::init(chat_id)?;
+                    let doc = crate::forge_compat::first_open_doc(
+                        chat_id,
+                        chat_row.as_ref(),
+                        &self.inner.config.device_id,
+                    )?;
                     if let Ok(snapshot) = doc.export_snapshot() {
                         let _ = self.inner.store.save_snapshot_with_cursor(
                             chat_id,
@@ -2280,11 +2392,12 @@ impl DocHost {
         }
         let doc = Arc::new(doc);
         let persistence = (room_gen >= 2 && !deferred_adoption).then(|| {
-            crate::chat_persistence::ChatPersistence::new(
+            crate::chat_persistence::ChatPersistence::new_on(
                 &doc,
                 self.inner.store.clone(),
                 chat_id.to_string(),
                 chat2_cursor,
+                Some(&runtime),
             )
         });
         if let Some((parked_key, newest)) = parked_retirement {
@@ -2360,6 +2473,7 @@ impl DocHost {
             command_drain_lock: tokio::sync::Mutex::new(()),
             steered_rows: Mutex::new(Vec::new()),
             held_sends: Mutex::new(HashMap::new()),
+            held_engine_prompts: Mutex::new(HashSet::new()),
             stopped_by: Mutex::new(None),
             queue_paused: AtomicBool::new(recovered_queue_pending),
             queue_frozen_by_recovery: AtomicBool::new(recovered_queue_pending),
@@ -2470,12 +2584,93 @@ impl DocHost {
             }
         }
         // Publish only after the durable subscription and bootstrap are installed.
+        // If the worker never starts (a panic in spawn), drop the
+        // registration. A half-open handle is served forever by the cache
+        // hit above, and catch-up / admit wait on a task that does not exist.
         lock(&self.inner.handles).insert(chat_id.to_string(), handle.clone());
+        let mut published = ColdOpenPublish {
+            host: self,
+            chat_id,
+            committed: false,
+        };
         drop(opening);
         self.kick_sync();
-        self.spawn_worker(chat_task(self.clone(), Arc::downgrade(&handle), changed_rx));
+        self.persist_opening_tail(&handle);
+        self.spawn_worker_on(
+            &runtime,
+            chat_task(self.clone(), Arc::downgrade(&handle), changed_rx),
+        );
+        published.committed = true;
         self.evict_over_budget();
         Ok(handle)
+    }
+
+    /// JSON of the last 128 messages, stamped to the snapshot bytes. The next
+    /// cold open paints this while `open` imports the full doc.
+    fn persist_opening_tail(&self, handle: &ChatDocHandle) {
+        let Ok(Some(bytes)) = self.inner.store.load_snapshot(&handle.chat_id) else {
+            return;
+        };
+        let stamp = DocsStore::snapshot_stamp(&bytes);
+        let Ok(entries) = handle.doc().read_opening_tail(128) else {
+            return;
+        };
+        let Ok(payload) = serde_json::to_vec(&entries) else {
+            return;
+        };
+        if let Err(err) = self
+            .inner
+            .store
+            .save_opening_tail(&handle.chat_id, &stamp, &payload)
+        {
+            tracing::debug!(chat = %handle.chat_id, error = %err, "opening tail not stored");
+        }
+    }
+
+    /// Stale or missing tails return `None`. Never paints a tail whose stamp
+    /// disagrees with the snapshot on disk, nor one for a chat that is open:
+    /// its doc can be ahead of that snapshot, and reading its tail is cheap.
+    pub fn load_opening_preview(&self, chat_id: &str) -> Option<serde_json::Value> {
+        if lock(&self.inner.handles).contains_key(chat_id) {
+            return None;
+        }
+        let payload = self.inner.store.load_opening_tail(chat_id).ok().flatten()?;
+        let entries: Vec<zeron_doc::SessionMessageEntry> = serde_json::from_slice(&payload).ok()?;
+        let mut preview = serde_json::to_value(zeron_doc::TranscriptUpdate {
+            frame: zeron_doc::TranscriptFrame::reset(&entries),
+            context_usage: None,
+            replay_baseline: Some(zeron_doc::TranscriptBaseline::capture(&entries)),
+        })
+        .ok()?;
+        preview["historyPending"] = serde_json::Value::Bool(true);
+        Some(preview)
+    }
+
+    /// Import a few recently saved docs off the click path, one at a time,
+    /// so a later open hits the warm LRU. Also writes their opening tails.
+    pub fn spawn_open_prewarm(&self) {
+        // Remember the runtime before leaving it. Prewarm runs on a plain
+        // std thread ~8s after boot; `open` from there used to panic in
+        // `tasks.spawn` ("no reactor running") and leave the chat wedged.
+        if let Ok(handle) = tokio::runtime::Handle::try_current() {
+            let _ = self.inner.runtime.set(handle);
+        }
+        let host = self.clone();
+        std::thread::Builder::new()
+            .name("doc-prewarm".into())
+            .spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(8));
+                let Ok(ids) = host.inner.store.recent_snapshot_ids(4) else {
+                    return;
+                };
+                for id in ids {
+                    if lock(&host.inner.handles).contains_key(&id) {
+                        continue;
+                    }
+                    let _ = host.open(&id);
+                }
+            })
+            .ok();
     }
 
     /// Connection lifetime is independent of the document and its outbox.
@@ -2556,6 +2751,17 @@ impl DocHost {
         chat_id: &str,
         wake_version: Option<i64>,
     ) -> Result<Option<SyncAdmission>, EngineError> {
+        // Durable work left under a non-chat id (an older build's outbox for
+        // `registry1.pre-chat2`) can never join: `open_local` refuses it.
+        // Retire the wake instead of warning on every scheduler pass.
+        if !zeron_sync::is_chat_doc_id(chat_id) {
+            if let Some(version) = wake_version {
+                self.inner
+                    .store
+                    .complete_sync_job(chat_id, "wake", version)?;
+            }
+            return Ok(None);
+        }
         if self.inner.store.snapshot_epoch(chat_id)? >= crate::chat2_host::CHAT2_DOC_EPOCH {
             return Ok(Some(SyncAdmission::Join));
         }
@@ -3331,15 +3537,33 @@ impl DocHost {
                         // Host recovery duties (C3): a wiped room needs a
                         // seed checkpoint or fresh readers see only
                         // post-reset rows; rejected pushes reach peers only
-                        // through a checkpoint. Watcher dies with the handle.
+                        // through a checkpoint. The same watcher publishes
+                        // the room's head on the chat row (debounced) so
+                        // viewers with no room open can tell a stale copy
+                        // and fetch just its tail. Watcher dies with the
+                        // handle.
                         if host.is_host(&chat) {
                             let host = host.clone();
                             let weak = weak.clone();
                             let chat = chat.clone();
                             host.clone().spawn_sync_worker(cancel.clone(), async move {
                                 use zeron_sync::chat_client::ChatEvent;
+                                let mut publish_at: Option<tokio::time::Instant> = None;
                                 loop {
-                                    match events.recv().await {
+                                    let event = match publish_at {
+                                        Some(at) => tokio::select! {
+                                            event = events.recv() => Some(event),
+                                            _ = tokio::time::sleep_until(at) => None,
+                                        },
+                                        None => Some(events.recv().await),
+                                    };
+                                    let Some(event) = event else {
+                                        publish_at = None;
+                                        let Some(handle) = weak.upgrade() else { return };
+                                        host.publish_chat_head(&handle);
+                                        continue;
+                                    };
+                                    match event {
                                         Ok(ChatEvent::ServerReset) => {
                                             let Some(handle) = weak.upgrade() else { return };
                                             tracing::warn!(chat = %chat, "chat2 room reset; posting seed checkpoint");
@@ -3350,8 +3574,18 @@ impl DocHost {
                                             tracing::warn!(chat = %chat, "chat2 push rejected; compensating via checkpoint");
                                             host.spawn_chat2_checkpoint(&handle, "push-rejected");
                                         }
+                                        Ok(ChatEvent::Applied | ChatEvent::CaughtUp { .. })
+                                        | Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
+                                            // Trailing edge: a streaming run
+                                            // keeps pushing this out, so its
+                                            // row is rewritten once when the
+                                            // burst settles, not every few
+                                            // seconds while it runs.
+                                            publish_at = Some(
+                                                tokio::time::Instant::now() + CHAT_HEAD_PUBLISH_DEBOUNCE,
+                                            );
+                                        }
                                         Ok(_) => {}
-                                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
                                         Err(tokio::sync::broadcast::error::RecvError::Closed) => return,
                                     }
                                 }
@@ -3814,8 +4048,8 @@ impl DocHost {
     /// - threshold checkpoint: when the room's row log passes 512KB or 200
     ///   rows, post a full checkpoint so cold readers load one compact blob
     ///   instead of replaying the log (the alert-shaped growth bound);
-    /// - tail sidecar: publish the last-64 transcript JSON for thin/instant
-    ///   readers (the iOS fallback path).
+    /// - tail sidecar: publish the bounded transcript preview mobile paints
+    ///   before the full doc hydrates (`zeron_doc::materialize_preview`).
     async fn chat2_maintenance(&self, handle: &Arc<ChatDocHandle>) {
         if handle.retired.load(Ordering::Relaxed) {
             return;
@@ -3837,8 +4071,7 @@ impl DocHost {
         // history. Materialization/encoding must not occupy a network worker.
         let doc = handle.doc.clone();
         let body = tokio::task::spawn_blocking(move || {
-            let tail =
-                zeron_doc::materialize_tail(&doc, now_ms(), zeron_doc::TAIL_MESSAGE_COUNT).ok()?;
+            let tail = zeron_doc::materialize_preview(&doc, now_ms()).ok()?;
             serde_json::to_vec(&tail).ok()
         })
         .await
@@ -3881,6 +4114,27 @@ impl DocHost {
             return;
         }
         self.spawn_chat2_checkpoint(handle, "threshold");
+    }
+
+    /// Publish the room's head on the chat row (`headSeq`): the highest seq
+    /// this host has applied, or the server's head when it is ahead (the
+    /// host mid-catch-up). Nothing while the server's view is unknown.
+    fn publish_chat_head(&self, handle: &Arc<ChatDocHandle>) {
+        let Some(workspace) = self.workspace() else {
+            return;
+        };
+        let stats = match &*lock(&handle.chat2) {
+            Some(client) => client.stats(),
+            None => return,
+        };
+        if !stats.server_known {
+            return;
+        }
+        let head = stats.cursor.max(stats.head_seq);
+        if head == 0 {
+            return;
+        }
+        workspace.record_chat_head(&handle.chat_id, head);
     }
 
     /// POST a full checkpoint for a chat2 room (one in flight per handle).
@@ -4051,12 +4305,18 @@ impl DocHost {
     ///
     /// Eviction flushes a final snapshot, so reopen loses nothing; missed
     /// remote updates re-arrive through the room join's VV backfill.
+    /// The open gate for `chat_id` (see `DocHostInner::opening`).
+    fn opening_gate(&self, chat_id: &str) -> Arc<Mutex<()>> {
+        lock(&self.inner.opening)
+            .entry(chat_id.to_owned())
+            .or_default()
+            .clone()
+    }
+
     ///
     /// True when the warm set is still over budget: every doc that could
     /// close was pinned, so the dispatcher retries while that lasts.
     fn evict_over_budget(&self) -> bool {
-        // Do not let a cold reopen race the retiring handle's final flush.
-        let _opening = lock(&self.inner.opening);
         let mut by_age: Vec<(i64, String)> = {
             let handles = lock(&self.inner.handles);
             handles
@@ -4079,6 +4339,9 @@ impl DocHost {
             if count <= WARM_DOC_CAP && estimate <= zeron_doc::DOC_LRU_BYTE_BUDGET {
                 return false;
             }
+            // Do not let a cold reopen race the retiring handle's final flush.
+            let gate = self.opening_gate(&chat_id);
+            let _opening = lock(&gate);
             let evicted = {
                 let mut handles = lock(&self.inner.handles);
                 match handles.get(&chat_id) {
@@ -4184,7 +4447,7 @@ impl DocHost {
         let Some(edge) = self.inner.config.edge.clone() else {
             return;
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) = self.runtime_handle() else {
             return;
         };
         let url = format!("{}/health", edge.url.trim_end_matches('/'));
@@ -4250,10 +4513,10 @@ impl DocHost {
             .get_or_init(|| watch::channel(self.compute_connectivity()).0);
         let rx = tx.subscribe();
         if !self.inner.connectivity_started.swap(true, Ordering::SeqCst)
-            && tokio::runtime::Handle::try_current().is_ok()
+            && let Some(runtime) = self.runtime_handle()
         {
             let host = self.clone();
-            self.spawn_worker(async move {
+            self.spawn_worker_on(&runtime, async move {
                 let mut held = 0u32;
                 loop {
                     // A local profile's posture is the default for good
@@ -4531,6 +4794,13 @@ impl DocHost {
         transfers: Vec<crate::uploads::AttachmentTransfer>,
     ) -> Result<String, EngineError> {
         tracing::debug!(target: "first_word", chat = %chat_id, "queue command");
+        let redirected;
+        let chat_id = if let Some(next) = self.redirect_coordinator(chat_id) {
+            redirected = next;
+            redirected.as_str()
+        } else {
+            chat_id
+        };
         let handle = self.open(chat_id)?;
         // A chat hosted on Cloud: the bytes go to the edge's store first, and
         // the message enters the chat only once they're there.
@@ -4548,10 +4818,11 @@ impl DocHost {
             turn_id: Some(m.id.clone()),
             frontier: None,
         });
-        let is_message = matches!(
-            payload,
-            SessionCommandPayload::Run { .. } | SessionCommandPayload::Steer { .. }
-        );
+        let is_message = match &payload {
+            SessionCommandPayload::Run { .. } => true,
+            SessionCommandPayload::Steer { message_id, .. } => message_id.is_some(),
+            _ => false,
+        };
         let entry = SessionCommandEntry {
             id: id.clone(),
             payload,
@@ -4565,7 +4836,8 @@ impl DocHost {
         handle.doc.queue_command(&entry)?;
         // Sending a message revives an archived chat: the user is acting in it
         // again, so the LWW row flips back to active on every device. Best-
-        // effort — the command itself is durable regardless.
+        // effort — the command itself is durable regardless. A sleep's wake
+        // carries no message id and is not a send.
         if is_message {
             self.unarchive_on_send(chat_id);
         }
@@ -4576,8 +4848,28 @@ impl DocHost {
         Ok(id)
     }
 
+    /// Where a command addressed to `chat_id` should run instead.
+    pub(crate) fn redirect_coordinator(&self, chat_id: &str) -> Option<String> {
+        let hook = lock(&self.inner.coordinator_redirect).clone()?;
+        let next = hook(chat_id)?;
+        if next == chat_id { None } else { Some(next) }
+    }
+
+    /// Installed by the agent host. A second call replaces the first.
+    pub(crate) fn set_coordinator_redirect(
+        &self,
+        hook: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    ) {
+        *lock(&self.inner.coordinator_redirect) = Some(hook);
+    }
+
     /// A send revives an archived chat on every device (best-effort).
+    /// A retired coordinator stays archived: its traffic was already
+    /// redirected onto the Agent's current chat.
     fn unarchive_on_send(&self, chat_id: &str) {
+        if self.redirect_coordinator(chat_id).is_some() {
+            return;
+        }
         let Some(workspace) = self.workspace() else {
             return;
         };
@@ -5274,12 +5566,19 @@ impl DocHost {
                 Some(QueueDeliveryGate::ReviewRequired { .. }) => return,
                 None => {}
             }
+            self.note_user_send(&handle.chat_id, &head.text, head.issued_at);
             // In flight, not just Working: an agent parked on a question owns
             // the turn too, and the composer queues on the same reading. Taking
             // `AwaitingInput` for idle would send the follow-up as a fresh turn
             // and abandon the question.
             if sessions.turn_in_flight(&handle.chat_id) {
                 return; // All queued messages wait, including rows from older clients.
+            }
+            // Shutdown already ended the live turn. Starting the next queued
+            // row now dies with the process and hides that turn from the
+            // next boot. Leave the row queued; revival thaws it.
+            if sessions.is_shutting_down() {
+                return;
             }
             // A row from another device names its images by `pending://` ref
             // while the bytes chase it over the peer link. Hold it (in order)
@@ -5491,6 +5790,9 @@ impl DocHost {
                 "this message's images are still uploading".into(),
             ));
         }
+        if !handle.holds_engine_prompt(&item.id) {
+            self.note_user_delivery(chat_id, &item.id, &item.text, &item.attachments);
+        }
         let mut attachments = item.attachments.clone();
         // A send held for the turn end goes out exactly as it was sent: its
         // text never carried the queue's image note.
@@ -5532,9 +5834,13 @@ impl DocHost {
         // still a turn, and it has to be stopped before this one starts.
         // The message replaces the turn, not the agent: its background work
         // keeps running (only the user's Stop tears that down).
-        if send == QueueSend::Interrupt && sessions.turn_in_flight(chat_id) {
-            sessions.stop_turn(chat_id).await?;
-        }
+        // Its end stays off the chat's row until this row's turn has started
+        // (or failed to): the chat never reads as idle between the two.
+        let _replaced = if send == QueueSend::Interrupt && sessions.turn_in_flight(chat_id) {
+            Some(sessions.replace_turn(chat_id).await?)
+        } else {
+            None
+        };
         let previous = sessions.last_request(chat_id);
         // ... and on its model, effort and options, not the chat's saved ones.
         let request = held.or_else(|| {
@@ -5562,7 +5868,9 @@ impl DocHost {
         request.prompt = prompt;
         request.resume = None; // dispatch re-derives the harness session
         request.attachments = attachments;
-        let harness = self.harness_for_request(chat_id, &request);
+        // A provider or model picked during the turn this row waited out
+        // starts with it.
+        let harness = self.next_turn_harness(&sessions, chat_id, &mut request);
         self.dispatch_with_source_context(&sessions, chat_id, harness, request, Some(message_id))
             .await?;
         if let Some(cfg) = &item.config
@@ -5622,7 +5930,7 @@ impl DocHost {
         entry: SessionCommandEntry,
         transfers: Vec<crate::uploads::AttachmentTransfer>,
     ) {
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) = self.runtime_handle() else {
             return; // bare sync callers (unit tests) skip rather than panic
         };
         let host = self.clone();
@@ -5972,10 +6280,10 @@ impl DocHost {
         }
         // Locally-hosted (or already-synced) commands: a drain pass is the
         // whole retry.
-        if tokio::runtime::Handle::try_current().is_ok() {
+        if let Some(runtime) = self.runtime_handle() {
             let host = self.clone();
             let handle = handle.clone();
-            self.spawn_worker(async move { host.drain_commands(&handle).await });
+            self.spawn_worker_on(&runtime, async move { host.drain_commands(&handle).await });
         }
         Ok(())
     }
@@ -6158,7 +6466,7 @@ impl DocHost {
         let Some(edge) = self.inner.config.edge.clone() else {
             return;
         };
-        let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        let Some(runtime) = self.runtime_handle() else {
             return; // bare sync callers (unit tests) skip rather than panic
         };
         let http = self.inner.http.clone();
@@ -6682,6 +6990,23 @@ impl DocHost {
         entry: &SessionCommandEntry,
     ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
         let chat_id = &handle.chat_id;
+        // A command that landed on a replaced coordinator (queued before the
+        // refresh, or written straight into the doc) must not start a turn
+        // there, archived or not. Hand it to the Agent's current chat.
+        // A Stop is not handed on: it was sent to end what this chat was
+        // doing (a refresh stops the chat it replaces), and passed along it
+        // would end the turn the new coordinator has just begun.
+        if !matches!(entry.payload, SessionCommandPayload::Interrupt { .. })
+            && let Some(next) = self.redirect_coordinator(chat_id)
+        {
+            if let Err(err) = self.queue_command(&next, entry.payload.clone()) {
+                tracing::warn!(chat = %chat_id, to = %next, error = %err, "coordinator forward failed");
+            }
+            return Ok((
+                SessionCommandStatus::Applied,
+                Some("forwarded to the current coordinator".into()),
+            ));
+        }
         if let Some(message_id) = self.cancelled_by_stop(handle, entry) {
             // Still the user's message: it waits at the head of the paused
             // queue, to send, edit or remove — never stranded unrun in the
@@ -6721,6 +7046,7 @@ impl DocHost {
                 request,
                 message_id,
             } => {
+                self.note_user_send(chat_id, &request.prompt, now_ms());
                 let mut request = request.clone();
                 // Queued-attachment refs (`pending://`) resolve to this
                 // host's absolute paths before anything persists or
@@ -6833,6 +7159,9 @@ impl DocHost {
                         Some("held until the turn ends".into()),
                     ));
                 }
+                // Not held: this message starts the next turn, so a provider
+                // or model picked during the last one applies to it now.
+                let harness = self.next_turn_harness(sessions, chat_id, &mut request);
                 // Timestamp canonicalization: the user message lands in
                 // history at the moment the user SENT it (the entry's
                 // issued_at, clamped against clock skew) — not whenever this
@@ -6847,6 +7176,7 @@ impl DocHost {
                 ) {
                     tracing::warn!(chat = %chat_id, error = %err, "canonical user-message write failed");
                 }
+                self.note_user_delivery(chat_id, message_id, &request.prompt, &request.attachments);
                 self.dispatch_with_source_context(
                     sessions,
                     chat_id,
@@ -6861,15 +7191,38 @@ impl DocHost {
                 handle.queue_paused.store(false, Ordering::Release);
                 Ok((SessionCommandStatus::Applied, None))
             }
-            SessionCommandPayload::Steer { prompt, message_id } => {
-                self.deliver_prompt(
-                    sessions,
-                    handle,
-                    prompt,
-                    message_id.clone(),
-                    entry.issued_at,
-                )
-                .await
+            SessionCommandPayload::Steer {
+                prompt,
+                message_id,
+                interrupt,
+            } => {
+                if message_id.is_some() {
+                    self.note_user_send(chat_id, prompt, now_ms());
+                } else if self.is_archived(chat_id) {
+                    return Ok((
+                        SessionCommandStatus::Rejected,
+                        Some("chat is archived".into()),
+                    ));
+                }
+                if *interrupt {
+                    self.deliver_interrupting_prompt(
+                        sessions,
+                        handle,
+                        prompt,
+                        message_id.clone(),
+                        entry.issued_at,
+                    )
+                    .await
+                } else {
+                    self.deliver_prompt(
+                        sessions,
+                        handle,
+                        prompt,
+                        message_id.clone(),
+                        entry.issued_at,
+                    )
+                    .await
+                }
             }
             SessionCommandPayload::Interrupt {} => {
                 self.await_earlier_prompts(sessions, handle, &entry.id)
@@ -7079,7 +7432,7 @@ impl DocHost {
         if !prompt.trim().is_empty()
             && (unsteerable_turn || sessions.defers_to_turn_end(chat_id, None))
         {
-            let id = message_id.unwrap_or_else(new_id);
+            let id = handle.held_steer_id(message_id);
             self.hold_until_turn_end(handle, &id, &prompt, issued_at, true, None)?;
             return Ok((
                 SessionCommandStatus::Applied,
@@ -7095,6 +7448,9 @@ impl DocHost {
                 handle.write_user_message(message_id, &prompt, issued_at.min(now_ms()))
         {
             tracing::warn!(chat = %chat_id, error = %err, "canonical user-message write failed");
+        }
+        if let Some(message_id) = message_id.as_deref() {
+            self.note_user_delivery(chat_id, message_id, &prompt, &[]);
         }
         // A steer is read at once: while a command runs, its turn stops in
         // place first (the runtime and its background work stay).
@@ -7124,7 +7480,7 @@ impl DocHost {
                 // A reused config must not re-inline the PREVIOUS turn's
                 // images; this prompt's own refs (if any) ride its text.
                 request.attachments = Vec::new();
-                let harness = self.harness_for_request(chat_id, &request);
+                let harness = self.next_turn_harness(sessions, chat_id, &mut request);
                 self.dispatch_with_source_context(sessions, chat_id, harness, request, message_id)
                     .await?;
                 handle.queue_paused.store(false, Ordering::Release);
@@ -7134,7 +7490,7 @@ impl DocHost {
                 ))
             }
             SteerOutcome::DeferredByUpdate => {
-                let id = message_id.unwrap_or_else(new_id);
+                let id = handle.held_steer_id(message_id);
                 self.hold_until_turn_end(handle, &id, &prompt, issued_at, true, None)?;
                 // The completed turn's status publication normally re-drains
                 // this queue. Also cover completion racing the enqueue itself.
@@ -7145,6 +7501,80 @@ impl DocHost {
                 ))
             }
         }
+    }
+
+    /// Put a prompt in front of the agent now (`Steer { interrupt: true }`, an
+    /// agent's message to a busy chat): the turn in flight stops and the
+    /// prompt starts the next one, rather than waiting for the agent to read
+    /// its mailbox. A turn-boundary agent reads that only once the turn has
+    /// ended, and a step-boundary one only once its open command returns.
+    ///
+    /// The turn is replaced as "send now" replaces it
+    /// ([`QueueSend::Interrupt`]): a runtime that stops a turn in place keeps
+    /// its background work, and the chat's row never shows the gap between
+    /// the two turns ([`SessionsEngine::replace_turn`]). The new turn runs on
+    /// the chat's last run config, as a steer that finds no live run does.
+    /// With no turn in flight the prompt is simply the next turn.
+    async fn deliver_interrupting_prompt(
+        &self,
+        sessions: &SessionsEngine,
+        handle: &Arc<ChatDocHandle>,
+        prompt: &str,
+        message_id: Option<String>,
+        issued_at: i64,
+    ) -> Result<(SessionCommandStatus, Option<String>), EngineError> {
+        let chat_id = &handle.chat_id;
+        let prompt = self.resolve_prompt_attachments(prompt);
+        // One at a time with the queue: the lock keeps its drain out of the
+        // idle window the stop opens, and out until the new turn has started.
+        let _drain = handle.drain_lock.lock().await;
+        // Nothing to start in the turn's place: leave the turn alone.
+        let request = sessions
+            .last_request(chat_id)
+            .or_else(|| self.request_from_chat_row(chat_id, &prompt));
+        let Some(mut request) = request else {
+            return Ok((
+                SessionCommandStatus::Rejected,
+                Some("no live run and no prior run config".into()),
+            ));
+        };
+        // Held until the dispatch returns: dropped with no turn started, it
+        // puts the stopped turn's end on the chat's row.
+        let replaced = if sessions.turn_in_flight(chat_id) {
+            Some(sessions.replace_turn(chat_id).await?)
+        } else {
+            None
+        };
+        request.prompt = prompt;
+        request.resume = None; // dispatch re-derives the harness session
+        // A reused config must not re-inline the PREVIOUS turn's images;
+        // this prompt's own refs (if any) ride its text.
+        request.attachments = Vec::new();
+        let harness = self.next_turn_harness(sessions, chat_id, &mut request);
+        // After the stopped reply, which the stop above has settled.
+        if let Some(message_id) = message_id.as_deref() {
+            sessions.note_provider_switch(chat_id, harness, handle, Some(message_id));
+            if let Err(err) =
+                handle.write_user_message(message_id, &request.prompt, issued_at.min(now_ms()))
+            {
+                tracing::warn!(chat = %chat_id, error = %err, "canonical user-message write failed");
+            }
+            self.note_user_delivery(chat_id, message_id, &request.prompt, &[]);
+        }
+        self.dispatch_with_source_context(sessions, chat_id, harness, request, message_id)
+            .await?;
+        handle.queue_paused.store(false, Ordering::Release);
+        Ok((
+            SessionCommandStatus::Applied,
+            Some(
+                if replaced.is_some() {
+                    "interrupted the turn"
+                } else {
+                    "queued as new turn"
+                }
+                .into(),
+            ),
+        ))
     }
 
     async fn capture_source_context(&self, cwd: &str) -> Option<ConversationSourceContext> {
@@ -7200,6 +7630,10 @@ impl DocHost {
                 }
                 tracing::debug!(target: "first_word", chat = %chat_id, "source context: stamped");
             });
+        }
+        // A session starting is when the project's icon is looked at again.
+        if let Some(workspace) = self.workspace() {
+            crate::space_icons::revisit_chat_space(workspace, chat_id);
         }
         sessions
             .dispatch(chat_id, harness, request, message_id)
@@ -7759,6 +8193,122 @@ mod transfer_progress_tests {
             1,
             "offline reopen rebuilds from local content"
         );
+    }
+
+    #[test]
+    fn open_from_a_std_thread_does_not_panic_and_serves_the_doc() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let (_dir, host) = rt.block_on(async { host() });
+        let opened = std::thread::spawn(move || {
+            let handle = host.open("off-runtime").expect("open off runtime");
+            handle
+                .write_user_message("row", "landed", 1)
+                .expect("write");
+            assert_eq!(handle.watch_messages().borrow().entries.len(), 1);
+            // A second open hits the cache and must not wedge.
+            let again = host.open("off-runtime").expect("reopen");
+            assert_eq!(again.watch_messages().borrow().entries.len(), 1);
+        });
+        opened.join().expect("open thread panicked");
+    }
+
+    #[test]
+    fn failed_open_without_a_runtime_is_retried_once_a_runtime_exists() {
+        let (_dir, host) = host();
+        let err = match host.open("retry-me") {
+            Ok(_) => panic!("open without a runtime must fail"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("no tokio runtime"), "{err}");
+        assert!(
+            !super::lock(&host.inner.handles).contains_key("retry-me"),
+            "failed open must not leave a handle"
+        );
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let handle = rt.block_on(async { host.open("retry-me").expect("retry") });
+        handle.write_user_message("row", "after retry", 1).unwrap();
+        assert_eq!(handle.watch_messages().borrow().entries.len(), 1);
+    }
+
+    /// The boot prewarm opened `registry1.pre-chat2` as a chat; the adopt
+    /// then saved `registry1.pre-chat2.pre-chat2` and dialled a room the
+    /// edge 404s. With an edge configured (the adopt path), a rollback id
+    /// must be refused outright: no handle, no new rollback row, no join.
+    #[tokio::test]
+    async fn rollback_copy_is_not_a_chat_and_cannot_grow_the_chain() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(zeron_sync::DocsStore::open(dir.path()).unwrap());
+        let host = DocHost::new(
+            store.clone(),
+            DocHostConfig {
+                device_id: "dev-test".into(),
+                default_harness: zeron_proto::HarnessId::Mock,
+                edge: Some(super::EdgeConfig::with_static_token(
+                    "http://127.0.0.1:1",
+                    "test",
+                )),
+            },
+        );
+        // As an older build left it: a plain save without the chat2 epoch,
+        // exactly what the adopt path treats as a pre-chat2 doc.
+        let bytes = zeron_doc::SessionDoc::init("registry1")
+            .unwrap()
+            .export_snapshot()
+            .unwrap();
+        store.save_snapshot("registry1.pre-chat2", &bytes).unwrap();
+
+        let err = match host.open("registry1.pre-chat2") {
+            Ok(_) => panic!("rollback id must not open as a chat"),
+            Err(err) => err,
+        };
+        assert!(err.to_string().contains("not a chat id"), "{err}");
+        assert!(!super::lock(&host.inner.handles).contains_key("registry1.pre-chat2"));
+        assert_eq!(
+            store
+                .load_snapshot("registry1.pre-chat2.pre-chat2")
+                .unwrap(),
+            None,
+            "the chain must not grow"
+        );
+        assert_eq!(
+            store
+                .load_snapshot("registry1.pre-chat2")
+                .unwrap()
+                .as_deref(),
+            Some(bytes.as_slice()),
+            "the existing row is left alone"
+        );
+        // The sync scheduler's cold (metadata-only) admission refuses it too,
+        // retiring a stale wake instead of warning every pass.
+        store
+            .schedule_sync_job("registry1.pre-chat2", "wake")
+            .unwrap();
+        let wake = store
+            .sync_job_version("registry1.pre-chat2", "wake")
+            .unwrap();
+        assert!(
+            host.prepare_stored_sync_admission("registry1.pre-chat2", wake)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .sync_job_version("registry1.pre-chat2", "wake")
+                .unwrap(),
+            None
+        );
+        // Same shape rule for the other local-only docs; a real chat opens.
+        for id in ["registry1", "canvas/cv_page", "chat-1.pre-chat2"] {
+            assert!(host.open(id).is_err(), "{id} must not open as a chat");
+        }
+        host.open("chat-1").expect("a chat id opens");
+        host.shutdown_workers().await;
     }
 
     #[test]
@@ -8389,7 +8939,7 @@ mod publication_eviction_tests {
         );
         assert!(host.open("").is_err());
         assert!(host.open_local("").is_err());
-        let steer = SessionCommandPayload::Steer { prompt: "hi".into(), message_id: None };
+        let steer = SessionCommandPayload::Steer { prompt: "hi".into(), message_id: None, interrupt: false };
         assert!(host.queue_command_with_transfers("", steer, Vec::new()).is_err());
         assert!(lock(&host.inner.handles).is_empty());
         host.shutdown_workers().await;
@@ -8563,6 +9113,136 @@ mod publication_eviction_tests {
         );
         assert_eq!(store.pending_chat_updates("evicted").unwrap(), before);
         drop(reopened);
+        host.shutdown_workers().await;
+    }
+}
+
+/// The 2026-11-06 engine hang: the boot prewarm opened a chat from its bare
+/// std thread. The handle's persister saw no ambient runtime and flushed
+/// synchronously from the root subscription — inside the chat2 replay
+/// import that fired it — so `export` waited forever on the doc lock the
+/// import held, and every command to the chat timed out behind it.
+#[cfg(test)]
+mod off_runtime_open_tests {
+    use super::*;
+    use zeron_sync::chat_client::{ChatDocSink, RowImportOutcome};
+
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+    fn host(store: Arc<DocsStore>) -> DocHost {
+        DocHost::new(
+            store,
+            DocHostConfig {
+                device_id: "host".into(),
+                default_harness: HarnessId::Mock,
+                edge: None,
+            },
+        )
+    }
+
+    /// `open` the way the prewarm does: on a std thread with no runtime.
+    fn open_off_runtime(host: &DocHost, chat_id: &str) -> Arc<ChatDocHandle> {
+        let opener = host.clone();
+        let chat = chat_id.to_string();
+        std::thread::Builder::new()
+            .name("doc-prewarm".into())
+            .spawn(move || opener.open(&chat))
+            .unwrap()
+            .join()
+            .unwrap()
+            .unwrap()
+    }
+
+    fn replay_row() -> Vec<u8> {
+        let source = SessionDoc::init("prewarmed").unwrap();
+        source.doc().get_text("body").insert(0, "replayed").unwrap();
+        source.doc().commit();
+        source
+            .doc()
+            .export(loro::ExportMode::all_updates())
+            .unwrap()
+    }
+
+    async fn wait_for_cursor(store: &DocsStore, chat_id: &str, cursor: u64) {
+        tokio::time::timeout(WAIT, async {
+            while store.snapshot_cursor(chat_id).unwrap() != cursor {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("snapshot with the applied cursor never saved");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_persistence_opened_off_runtime_survives_replay_import() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = host(store.clone());
+        let handle = open_off_runtime(&host, "prewarmed");
+        let persistence = handle
+            .persistence
+            .clone()
+            .expect("a born-chat2 handle persists through the coalescing persister");
+        let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store.clone(), "prewarmed")
+        .with_handle(Arc::downgrade(&handle));
+        let row = replay_row();
+        // The sink's import fires the handle's root subscription, which
+        // dirties the persister while Loro holds the doc lock.
+        let import = tokio::task::spawn_blocking(move || sink.apply_replay_row(&row, 1));
+        let outcome = tokio::time::timeout(WAIT, import)
+            .await
+            .expect("replay import deadlocked: snapshot exported inside the root subscription")
+            .unwrap();
+        assert_eq!(outcome, RowImportOutcome::Applied);
+        assert_eq!(handle.doc.doc().get_text("body").to_string(), "replayed");
+        wait_for_cursor(&store, "prewarmed", 1).await;
+        assert!(persistence.is_clean());
+        host.shutdown_workers().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn chat_persistence_opened_off_runtime_queues_commands_promptly() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Arc::new(DocsStore::open(dir.path()).unwrap());
+        let host = host(store.clone());
+        let handle = open_off_runtime(&host, "prewarmed");
+        // The incident shape: a chat2 replay row lands on the handle while a
+        // QueueCommand arrives on an RPC thread. Both commit to the same doc.
+        let sink = crate::chat2_host::EngineChatSink::new(&handle.doc_arc(), store.clone(), "prewarmed")
+        .with_handle(Arc::downgrade(&handle));
+        let row = replay_row();
+        let import = tokio::task::spawn_blocking(move || sink.apply_replay_row(&row, 1));
+        let queued = {
+            let host = host.clone();
+            tokio::task::spawn_blocking(move || {
+                host.queue_command("prewarmed", SessionCommandPayload::Interrupt {})
+            })
+        };
+        let id = tokio::time::timeout(WAIT, queued)
+            .await
+            .expect("queue_command hung on the chat's doc lock")
+            .unwrap()
+            .unwrap();
+        assert!(
+            handle
+                .doc
+                .read_commands()
+                .unwrap()
+                .iter()
+                .any(|c| c.id == id)
+        );
+        tokio::time::timeout(WAIT, import)
+            .await
+            .expect("replay import deadlocked")
+            .unwrap();
+        let persistence = handle.persistence.clone().unwrap();
+        tokio::time::timeout(WAIT, async {
+            while !persistence.is_clean() {
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+        })
+        .await
+        .expect("the queued command's snapshot never saved");
         host.shutdown_workers().await;
     }
 }

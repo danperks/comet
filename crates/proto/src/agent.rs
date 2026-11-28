@@ -725,6 +725,12 @@ impl std::fmt::Debug for RunRequest {
     }
 }
 
+/// Env var a driver sets on the injected Zeron MCP server when its client
+/// abandons a tool call after a fixed time: the server ends blocking waits
+/// (`wait_for_turn`, `wait: true`) within this many seconds and reports a
+/// timed-out turn the agent can wait on again, instead of a failed call.
+pub const MCP_CALL_LIMIT_ENV: &str = "ZERON_MCP_CALL_LIMIT_SECS";
+
 /// A stdio MCP server the harness should add to the agent's session, on top
 /// of whatever the user configured. Each driver spells it in its own dialect
 /// (Claude `--mcp-config`, ACP `session/new` `mcpServers`, Codex
@@ -836,6 +842,11 @@ impl McpServer {
     /// The chat Zeron's own server speaks for, set when the engine launched
     /// it for a chat's run (its in-chat tools are offered only then).
     pub const CHAT_ID_ENV: &'static str = "ZERON_CHAT_ID";
+
+    /// The agent session Zeron's own server was launched for: the run's id,
+    /// which the engine hears back once the agent has connected to the
+    /// server. That is how it knows the session has Zeron's tools.
+    pub const RUN_ENV: &'static str = "ZERON_MCP_RUN";
 
     /// Set to `1` on Zeron's own server for a chat's run when the runtime
     /// brings its agent back on its own as background work ends: only then
@@ -1344,6 +1355,17 @@ pub enum AgentEvent {
     #[serde(rename_all = "camelCase")]
     AvailableCommands {
         commands: Vec<SlashCommand>,
+    },
+    /// The agent switched its own mode mid-run (ACP `current_mode_update`).
+    /// The engine mirrors it onto the chat's `model_options["mode"]` so the
+    /// Mode chip follows; not transcript content.
+    ModeChanged {
+        mode: String,
+    },
+    /// The agent named its own session (ACP `session_info_update`). The
+    /// engine applies it as the chat's automatic title; not transcript content.
+    TitleChanged {
+        title: String,
     },
     Error {
         message: String,

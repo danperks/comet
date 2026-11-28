@@ -11,6 +11,11 @@ ui.after(0, function()
 		a1 = { number = 413, title = "Fix the build", url = "https://github.com/zeronsh/zeron/pull/412", state = "open" },
 		a2 = { number = 414, title = "Write the docs", url = "https://github.com/zeronsh/zeron/pull/412", state = "merged" },
 		b1 = { number = 416, title = "Ship the release", url = "https://github.com/zeronsh/zeron/pull/412", state = "closed" },
+		-- A chat on a Forge host, as the engine's resolved stamp reads
+		-- (src/forge_prs.rs: named by what it's called, a draft said).
+		b2 = { number = 440, title = "xai-org/backoffice#440", url = "https://github.com/xai-org/backoffice/pull/440", state = "draft", base = "", head = "" },
+		-- And one on Origin (cursor.com/codebase/…), stamped the same way.
+		a3 = { number = 7, title = "acme/zeron#7", url = "https://cursor.com/codebase/acme/zeron/pull/7", state = "merged", base = "", head = "" },
 	})
 end)
 

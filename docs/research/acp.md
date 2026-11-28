@@ -105,7 +105,9 @@
   `AgentEvent::AvailableCommands`. `usage_update` is a context gauge, not
   per-turn tokens — deliberately unmapped.
 - `session/request_permission` → auto-accept the preferred allow option
-  (`allow_always` > `allow_once` > first) — parity with claude
+  (`allow_once` > `allow_always` > first; once, because `cursor-agent`
+  writes every "always" into the allowlist of `~/.cursor/cli-config.json`
+  for good) — parity with claude
   bypassPermissions / codex approvalPolicy never. Question-shaped means
   *some option lacks an allow/reject kind* — kinds legitimately repeat
   (codex sends TWO `allow_always` options on every exec approval: "Allow
@@ -186,7 +188,7 @@ Regression checks:
 
 ```sh
 cargo test -p zeron-harness
-cargo test -p zeron-engine --test acp_lifecycle
+cargo test -p zeron-engine --test it acp_lifecycle::
 ```
 
 The stateful Python peer rejects overlapping prompts. Coverage includes quiet

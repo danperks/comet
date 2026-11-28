@@ -9,34 +9,48 @@ use zeron_proto::{HarnessId, invocation::Skill};
 
 const MAX_DISCOVERY_ENTRIES: usize = 4096;
 
+type Probed = Result<Vec<zeron_proto::SlashCommand>, HarnessError>;
+
 /// Commands and skill metadata both need the provider's advertised catalog.
-/// Share an overlapping probe, but refresh on a later open so provider account,
-/// plugin and workspace changes are not hidden behind a persistent host cache.
+/// Share an overlapping probe, including its failure (a second probe after a
+/// timeout would double the wait), but refresh on a later open so provider
+/// account, plugin and workspace changes are not hidden behind a persistent
+/// host cache.
 #[derive(Default)]
 pub(crate) struct CommandDiscovery {
-    latest:
-        tokio::sync::Mutex<Option<(PathBuf, std::time::Instant, Vec<zeron_proto::SlashCommand>)>>,
+    latest: tokio::sync::Mutex<Option<(PathBuf, std::time::Instant, Probed)>>,
 }
 
 impl CommandDiscovery {
     pub(crate) async fn get(
         &self,
         cwd: &Path,
-        discover: impl std::future::Future<
-            Output = Result<Vec<zeron_proto::SlashCommand>, HarnessError>,
-        >,
-    ) -> Result<Vec<zeron_proto::SlashCommand>, HarnessError> {
+        discover: impl std::future::Future<Output = Probed>,
+    ) -> Probed {
         let requested = std::time::Instant::now();
         let mut latest = self.latest.lock().await;
-        if let Some((root, completed, commands)) = latest.as_ref()
+        if let Some((root, completed, probed)) = latest.as_ref()
             && root == cwd
             && *completed >= requested
         {
-            return Ok(commands.clone());
+            return copy(probed);
         }
-        let commands = discover.await?;
-        *latest = Some((cwd.to_owned(), std::time::Instant::now(), commands.clone()));
-        Ok(commands)
+        let probed = discover.await;
+        *latest = Some((cwd.to_owned(), std::time::Instant::now(), copy(&probed)));
+        probed
+    }
+}
+
+fn copy(probed: &Probed) -> Probed {
+    match probed {
+        Ok(commands) => Ok(commands.clone()),
+        Err(HarnessError::NotInstalled(message)) => {
+            Err(HarnessError::NotInstalled(message.clone()))
+        }
+        Err(HarnessError::Protocol(message)) => Err(HarnessError::Protocol(message.clone())),
+        Err(HarnessError::Install(message)) => Err(HarnessError::Install(message.clone())),
+        Err(HarnessError::NotSignedIn(message)) => Err(HarnessError::NotSignedIn(message.clone())),
+        Err(error) => Err(HarnessError::Protocol(error.to_string())),
     }
 }
 
@@ -453,6 +467,20 @@ mod tests {
             discovery.get(root, probe()).await.unwrap()[0].name,
             "probe-5"
         );
+        let failing = || async {
+            probes.set(probes.get() + 1);
+            tokio::task::yield_now().await;
+            Err(HarnessError::Protocol("command discovery timed out".into()))
+        };
+        let (commands, skills) =
+            tokio::join!(discovery.get(root, failing()), discovery.get(root, probe()));
+        assert_eq!(probes.get(), 6, "a failed probe is shared, not retried");
+        for result in [commands, skills] {
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                "harness protocol error: command discovery timed out"
+            );
+        }
     }
 
     fn write(root: &Path, relative: &str, body: &str) -> PathBuf {

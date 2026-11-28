@@ -9,8 +9,9 @@
 //! frame's prepared rows (pure arithmetic, no measurement).
 
 pub mod display;
-mod markdown;
-mod file_icons;
+pub(crate) mod markdown;
+pub(crate) mod file_icons;
+pub(crate) mod pr_marks;
 mod rows;
 pub(crate) mod style;
 mod tools;
@@ -215,6 +216,15 @@ impl LayoutFrame {
             .copied()
     }
 
+    /// Index of the first row laid out for transcript entry `entry_id` (a
+    /// message's rows are contiguous, so this is where it starts).
+    pub fn index_of_entry(&self, entry_id: String) -> Option<u32> {
+        self.rows
+            .iter()
+            .position(|r| &*r.core.entry_id == entry_id.as_str())
+            .map(|i| i as u32)
+    }
+
     /// Index of the row containing `y` (clamped).
     pub fn index_at(&self, y: f32) -> Option<u32> {
         if self.rows.is_empty() {
@@ -357,11 +367,67 @@ enum Msg {
     ToggleDetail { row: u64, detail: u64, open: bool },
     /// A visual row's height changed (its key), or visuals got a source.
     Visual(Option<u64>),
+    /// A pull request's state changed what its link's mark shows.
+    PrStates,
+    /// The inbox of the Agent this chat coordinates, from its host.
+    Prompts(Arc<Vec<zeron_proto::agents::InboxItem>>),
     Shutdown,
 }
 
 struct Shared {
     frame: Mutex<Arc<LayoutFrame>>,
+}
+
+/// Follows one Agent's inbox on its host while its coordinator's transcript
+/// shows: a read, then the host's stream, again 3s after either fails or
+/// ends. Dropping it stops.
+struct PromptFollow {
+    agent_id: String,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl PromptFollow {
+    fn start(client: zeron_client::Client, agent_id: String, tx: Sender<Msg>) -> Self {
+        let id = agent_id.clone();
+        let task = zeron_client::runtime::shared().spawn(async move {
+            loop {
+                let ended = Arc::new(tokio::sync::Notify::new());
+                let read = client.agent_detail(&id).await;
+                let watch = match read {
+                    Ok(detail) => {
+                        if tx.send(Msg::Prompts(Arc::new(detail.inbox))).is_err() {
+                            return;
+                        }
+                        let frames = Mutex::new(tx.clone());
+                        let end = ended.clone();
+                        client
+                            .watch_agent_detail(
+                                &id,
+                                move |detail| {
+                                    let _ = frames.lock().unwrap().send(Msg::Prompts(Arc::new(detail.inbox)));
+                                },
+                                move || end.notify_one(),
+                            )
+                            .await
+                            .ok()
+                    }
+                    Err(_) => None,
+                };
+                if watch.is_some() {
+                    ended.notified().await;
+                }
+                drop(watch);
+                tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            }
+        });
+        Self { agent_id, task }
+    }
+}
+
+impl Drop for PromptFollow {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
 }
 
 /// One transcript's layout engine.
@@ -376,7 +442,11 @@ pub struct TranscriptView {
     /// The followed session and its client, to read again when the
     /// workspace changes (`workspace_changed`).
     followed: Mutex<Option<(Arc<crate::client_ffi::CoreClient>, zeron_client::SessionHandle)>>,
+    /// The inbox of the Agent this chat coordinates, followed for its ask
+    /// cards (shared with the snapshot watch, which starts it).
+    prompts: Arc<Mutex<Option<PromptFollow>>>,
     visuals: Arc<crate::visual::VisualHub>,
+    prs: Arc<pr_marks::PrWatcher>,
 }
 
 /// A session snapshot as layout input, with the workspace as it stands (for
@@ -434,14 +504,23 @@ impl TranscriptView {
                 let _ = remeasure.lock().unwrap().send(Msg::Visual(Some(key)));
             }),
         ));
+        let restyle = Mutex::new(tx.clone());
+        let prs = pr_marks::PrWatcher::new(move || {
+            let _ = restyle.lock().unwrap().send(Msg::PrStates);
+        });
         let worker_shared = shared.clone();
         let worker_visuals = visuals.clone();
+        let worker_prs = prs.clone();
         thread::Builder::new()
             .name("zeron-layout".into())
             // Math layout recurses per nesting level; a debug build needs
             // about 1.5 MB at zatex's depth limit (see `Options::max_depth`).
             .stack_size(8 << 20)
-            .spawn(move || Worker::new(&text, worker_shared, listener, Some(worker_visuals)).run(rx))
+            .spawn(move || {
+                let mut worker = Worker::new(&text, worker_shared, listener, Some(worker_visuals));
+                worker.prs = Some(worker_prs);
+                worker.run(rx)
+            })
             .expect("spawn layout thread");
         Arc::new(Self {
             tx: Mutex::new(tx),
@@ -449,17 +528,27 @@ impl TranscriptView {
             watch: Mutex::new(None),
             subagent: Mutex::new(None),
             followed: Mutex::new(None),
+            prompts: Arc::default(),
             visuals,
+            prs,
         })
     }
 
     /// Where this transcript's visuals load their scripts from (the chat's
-    /// host device), and the screen's pixel density for their frames.
-    pub fn set_visual_source(&self, client: Arc<crate::client_ffi::CoreClient>, device_id: String, pixel_scale: f32) {
+    /// host device), and the screen's pixel density for their frames. The
+    /// same host answers for the pull requests its links name.
+    pub fn set_visual_source(
+        &self,
+        client: Arc<crate::client_ffi::CoreClient>,
+        device_id: String,
+        pixel_scale: f32,
+    ) {
         if device_id.is_empty() {
             return;
         }
-        self.visuals.set_source(client.client().clone(), device_id, pixel_scale);
+        self.visuals
+            .set_source(client.client().clone(), device_id.clone(), pixel_scale);
+        self.prs.set_source(client.client().clone(), device_id);
         self.send(Msg::Visual(None));
     }
 
@@ -477,7 +566,18 @@ impl TranscriptView {
         let tx = Mutex::new(self.tx.lock().unwrap().clone());
         // Agent messages' senders, by their live titles (read per snapshot).
         let workspace = client.clone();
+        let prompts = self.prompts.clone();
+        prompts.lock().unwrap().take();
+        let prompts_tx = self.tx.lock().unwrap().clone();
+        let coordinator = chat_id.clone();
         let guard = handle.watch(move |snap| {
+            // A coordinator's chat: its ask cards read the Agent's inbox.
+            if let Some(agent) = workspace.client().agent_for_chat(&coordinator) {
+                let mut follow = prompts.lock().unwrap();
+                if follow.as_ref().is_none_or(|f| f.agent_id != agent.id) {
+                    *follow = Some(PromptFollow::start(workspace.client().clone(), agent.id, prompts_tx.clone()));
+                }
+            }
             let _ = tx.lock().unwrap().send(Msg::Input(session_input(&snap, &workspace)));
         });
         *self.watch.lock().unwrap() = Some(guard);
@@ -549,8 +649,10 @@ impl TranscriptView {
     pub fn close(&self) {
         self.watch.lock().unwrap().take();
         self.followed.lock().unwrap().take();
+        self.prompts.lock().unwrap().take();
         self.subagent.lock().unwrap().take();
         self.visuals.shutdown();
+        self.prs.shutdown();
         self.send(Msg::Shutdown);
     }
 }
@@ -569,6 +671,7 @@ impl TranscriptView {
 impl Drop for TranscriptView {
     fn drop(&mut self) {
         self.visuals.shutdown();
+        self.prs.shutdown();
         self.send(Msg::Shutdown);
     }
 }
@@ -622,6 +725,8 @@ pub(crate) struct Worker {
     shared: Arc<Shared>,
     listener: Option<Arc<dyn LayoutListener>>,
     visuals: Option<Arc<crate::visual::VisualHub>>,
+    /// Looks up the pull requests prepared links name.
+    prs: Option<Arc<pr_marks::PrWatcher>>,
 }
 
 impl Worker {
@@ -644,6 +749,7 @@ impl Worker {
             shared,
             listener: Some(listener),
             visuals,
+            prs: None,
         }
     }
 
@@ -672,6 +778,16 @@ impl Worker {
                     Msg::ToggleDetail { row, detail, open } => {
                         self.builder.detail_open.insert(detail, !open);
                         self.builder.invalidate(row);
+                        dirty = true;
+                    }
+                    Msg::PrStates => {
+                        // Marks are part of prepared text: prepare it again.
+                        self.rebuild();
+                        dirty = true;
+                    }
+                    Msg::Prompts(inbox) => {
+                        // Entries with an ask card notice through their sigs.
+                        self.builder.prompts = Some(inbox);
                         dirty = true;
                     }
                     Msg::Visual(key) => {
@@ -728,6 +844,7 @@ impl Worker {
         self.builder.collapsed = old.collapsed;
         self.builder.detail_open = old.detail_open;
         self.builder.visual_slots = old.visual_slots;
+        self.builder.prompts = old.prompts;
         self.heights.clear();
     }
 
@@ -745,6 +862,7 @@ impl Worker {
 
     pub(crate) fn pass(&mut self) -> Arc<LayoutFrame> {
         let started = Instant::now();
+        let mut prs = Vec::new();
         let placed: Vec<Placed> = {
             let mut ctx = Ctx {
                 typo: &mut self.typo,
@@ -753,9 +871,13 @@ impl Worker {
                 math_failures: &mut self.math_failures,
                 in_table: false,
                 math_area: 0.0,
+                prs: Some(&mut prs),
             };
             self.builder.build(&mut ctx, &self.input)
         };
+        if let Some(watcher) = &self.prs {
+            watcher.observe(prs);
+        }
         let px = Px(self.typo.scale);
         let mut rows = Vec::with_capacity(placed.len());
         let mut y = 0.0f32;

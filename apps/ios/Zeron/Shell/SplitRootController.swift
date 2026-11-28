@@ -27,6 +27,9 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
     private var modeBeforeInspector: UISplitViewController.DisplayMode?
     private lazy var tabs = MainTabController(app: app)
     private(set) var currentChatId: String?
+    private var edgePan: UIPanGestureRecognizer?
+    private var sidebarPan: UIPanGestureRecognizer?
+    private var edgeClaim: DuoPaneEdge?
 
     init(app: AppModel) {
         self.app = app
@@ -65,6 +68,18 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
         setViewController(inspector, for: .inspector)
         hide(.inspector)
         setViewController(tabs, for: .compact)
+        // The system column swipe only moves the sidebar, and it fights the
+        // chat's own edge pans. Those pans own both columns.
+        presentsWithGesture = false
+        let edgePan = UIPanGestureRecognizer(target: self, action: #selector(chatEdgePanned(_:)))
+        edgePan.delegate = self
+        edgePan.maximumNumberOfTouches = 1
+        detail.view.addGestureRecognizer(edgePan)
+        self.edgePan = edgePan
+        let sidebarPan = UIPanGestureRecognizer(target: self, action: #selector(sidebarPanned(_:)))
+        sidebarPan.delegate = self
+        sidebar.view.addGestureRecognizer(sidebarPan)
+        self.sidebarPan = sidebarPan
         // A phone in landscape is compact in height but can be regular in
         // width (the larger models); it keeps the tab shell. The split
         // collapses on its own horizontal class, so pin that to compact.
@@ -110,7 +125,95 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
     @objc private func newSessionCommand() { presentNewSession(prompt: nil) }
     @objc private func searchCommand() { showSearch() }
     @objc private func toggleSidebarCommand() {
-        setSidebarShown(displayMode == .secondaryOnly)
+        applyPane(currentPane() == .sessions ? .none : .sessions)
+    }
+
+    /// Sessions when the primary column is beside the chat, the chat pane
+    /// when the inspector is showing, otherwise neither.
+    func currentPane() -> DuoPane {
+        if isShowing(.inspector) { return .chatPane }
+        if displayMode == .secondaryOnly { return .none }
+        return .sessions
+    }
+
+    func applyPane(_ pane: DuoPane) {
+        guard !isCollapsed else { return }
+        switch pane {
+        case .sessions:
+            if inspectorShown { hideCompanions() }
+            UIView.animate(withDuration: 0.3) {
+                self.preferredDisplayMode = .oneBesideSecondary
+            }
+            show(.primary)
+        case .none:
+            // Restoring the sidebar is hideCompanions' job; here both stay shut.
+            modeBeforeInspector = inspectorShown ? .secondaryOnly : modeBeforeInspector
+            if inspectorShown { hideCompanions() }
+            UIView.animate(withDuration: 0.3) {
+                self.preferredDisplayMode = .secondaryOnly
+            }
+        case .chatPane:
+            guard let chatId = currentChatId else { return }
+            let root = companionsRoot(for: chatId)
+            if inspector.viewControllers.first !== root {
+                inspector.setViewControllers([root], animated: false)
+            }
+            // Same rule as the companions button: under 1100pt the sidebar
+            // steps aside, so the Duo never shows both columns.
+            revealInspector()
+        }
+    }
+
+    @objc private func sidebarPanned(_ pan: UIPanGestureRecognizer) {
+        guard pan.state == .ended, currentPane() == .sessions else { return }
+        let dx = pan.translation(in: pan.view).x
+        if dx <= -48 { applyPane(.none) }
+    }
+
+    @objc private func chatEdgePanned(_ pan: UIPanGestureRecognizer) {
+        switch pan.state {
+        case .began:
+            edgeClaim = claimedEdge(pan)
+        case .ended:
+            defer { edgeClaim = nil }
+            guard let edge = edgeClaim ?? claimedEdge(pan) else { return }
+            let dx = pan.translation(in: pan.view).x
+            let machine = DuoPaneMachine(pane: currentPane())
+            if let next = DuoPaneGesture.resolve(machine: machine, edge: edge, horizontal: dx) {
+                applyPane(next)
+            }
+        case .cancelled, .failed:
+            edgeClaim = nil
+        default:
+            break
+        }
+    }
+
+    /// The chat column as it is drawn. The secondary controller's view can be wider than the column, so clip it to what the sessions column and the inspector do not cover.
+    private func chatColumnFrameInWindow() -> CGRect {
+        guard let window = view.window else { return .zero }
+        var frame = detail.view.convert(detail.view.bounds, to: window)
+        if !isCollapsed, displayMode != .secondaryOnly, sidebar.view.window != nil {
+            let side = sidebar.view.convert(sidebar.view.bounds, to: window)
+            let start = max(frame.minX, side.maxX)
+            frame.size.width = max(0, frame.maxX - start)
+            frame.origin.x = start
+        }
+        if isShowing(.inspector), inspector.view.window != nil {
+            let inspectorFrame = inspector.view.convert(inspector.view.bounds, to: window)
+            frame.size.width = max(0, min(frame.maxX, inspectorFrame.minX) - frame.minX)
+        }
+        return frame
+    }
+
+    /// A pan that starts in the chat column's left or right third.
+    private func claimedEdge(_ pan: UIPanGestureRecognizer) -> DuoPaneEdge? {
+        guard let host = pan.view, let window = host.window else { return nil }
+        let column = chatColumnFrameInWindow()
+        let point = host.convert(pan.location(in: host), to: window)
+        guard DuoPaneGesture.accepts(point: point, chatColumn: column) else { return nil }
+        let localX = point.x - column.minX
+        return DuoPaneGesture.zone(x: localX, width: column.width)
     }
 
     /// The sidebar in or out, by the user's hand (its header button, the
@@ -197,16 +300,20 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
     }
 
     func presentNewSession(prompt: String?) {
-        guard !isCollapsed else { return tabs.presentNewSession(prompt: prompt) }
-        showDraft(prompt: prompt, focus: true)
+        presentSeededSession(prompt: prompt, seed: nil, isolated: false)
+    }
+
+    func presentSeededSession(prompt: String?, seed: NewSessionDraft?, isolated: Bool) {
+        guard !isCollapsed else { return tabs.presentSeededSession(prompt: prompt, seed: seed, isolated: isolated) }
+        showDraft(prompt: prompt, focus: true, seed: seed, isolated: isolated)
     }
 
     /// The new-session page in the main column. Launch shows it without the
     /// keyboard (it would cover half the column); asking for one focuses it.
-    func showDraft(prompt: String?, focus: Bool) {
+    func showDraft(prompt: String?, focus: Bool, seed: NewSessionDraft? = nil, isolated: Bool = false) {
         currentChatId = nil
         sidebar.currentChatId = nil
-        let draft = NewSessionViewController(app: app, prompt: prompt, embedded: true) { [weak self] chatId, handoff in
+        let draft = NewSessionViewController(app: app, prompt: prompt, embedded: true, seed: seed, isolated: isolated) { [weak self] chatId, handoff in
             guard let self, let handoff, let window = self.view.window, !self.isCollapsed else {
                 self?.openSession(chatId)
                 return
@@ -307,18 +414,33 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
     }
 
     private func companionsRoot(for chatId: String) -> CompanionsViewController {
-        if inspectorChatId == chatId, let root = inspector.viewControllers.first as? CompanionsViewController { return root }
-        inspectorChatId = chatId
-        let root = CompanionsViewController(app: app, chatId: chatId, inSheet: false)
-        root.close = { [weak self] in self?.hideCompanions() }
-        root.showsClose = isCollapsed
-        root.open = { [weak self] vc in self?.inspector.pushViewController(vc, animated: true) }
-        root.openSideChat = { [weak self] id in
-            guard let self, let vc = SessionViewController(app: self.app, chatId: id) else { return }
-            vc.isCompanion = true
-            self.inspector.pushViewController(vc, animated: true)
+        let root: CompanionsViewController
+        if inspectorChatId == chatId, let existing = inspector.viewControllers.first as? CompanionsViewController {
+            root = existing
+        } else {
+            inspectorChatId = chatId
+            root = CompanionsViewController(app: app, chatId: chatId, inSheet: false)
+            root.close = { [weak self] in self?.hideCompanions() }
+            root.showsClose = isCollapsed
+            root.open = { [weak self] vc in self?.inspector.pushViewController(vc, animated: true) }
+            root.openSideChat = { [weak self] id in
+                guard let self, let vc = SessionViewController(app: self.app, chatId: id) else { return }
+                vc.isCompanion = true
+                self.inspector.pushViewController(vc, animated: true)
+            }
+        }
+        if let session = sessionController(chatId) {
+            root.onOpenFiles = FileBrowserEntry.opener(for: session)
         }
         return root
+    }
+
+    /// The open session this overview belongs to, in the column or the tab shell.
+    private func sessionController(_ chatId: String) -> SessionViewController? {
+        if let session = detail.viewControllers.compactMap({ $0 as? SessionViewController }).first(where: { $0.chatId == chatId }) {
+            return session
+        }
+        return tabs.session(chatId: chatId)
     }
 
     /// Narrow windows (iPad portrait, the unfolded Duo) can't fit sidebar,
@@ -410,10 +532,79 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
     }
 }
 
-/// The iPad sidebar: the phone's Sessions page in its own navigation stack
-/// (sections, folders, Archived push inside it), search in the bar, and
-/// the actions in a toolbar at the bottom: Settings and options on the
-/// left, new session on the right, within thumb reach.
+extension SplitRootController: UIGestureRecognizerDelegate {
+    func gestureRecognizerShouldBegin(_ gestureRecognizer: UIGestureRecognizer) -> Bool {
+        guard !isCollapsed else { return false }
+        if gestureRecognizer === sidebarPan {
+            return currentPane() == .sessions
+        }
+        guard gestureRecognizer === edgePan else { return false }
+        // A full-screen cover (remote desktop, welcome) owns the screen.
+        if let presented = presentedViewController, presented.modalPresentationStyle == .fullScreen {
+            return false
+        }
+        guard let pan = gestureRecognizer as? UIPanGestureRecognizer, let edge = claimedEdge(pan) else { return false }
+        let velocity = pan.velocity(in: pan.view)
+        guard DuoPaneGesture.isClearlyHorizontal(dx: velocity.x, dy: velocity.y) else { return false }
+        // The system back swipe owns a pushed screen's screen-edge.
+        if edge == .leading,
+           detail.viewControllers.count > 1,
+           detail.interactivePopGestureRecognizer?.isEnabled != false,
+           pan.location(in: detail.view).x < 24 {
+            return false
+        }
+        let point = pan.location(in: detail.view)
+        if let hit = detail.view.hitTest(point, with: nil) {
+            if hit.isInsideComposer { return false }
+            if hit.isInsideHorizontalScroll { return false }
+        }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldReceive touch: UITouch) -> Bool {
+        guard gestureRecognizer === edgePan else { return true }
+        guard let window = view.window else { return false }
+        let point = touch.location(in: window)
+        guard DuoPaneGesture.accepts(point: point, chatColumn: chatColumnFrameInWindow()) else { return false }
+        let hit = touch.view
+        if hit?.isInsideComposer == true || hit?.isInsideHorizontalScroll == true { return false }
+        return true
+    }
+
+    func gestureRecognizer(_ gestureRecognizer: UIGestureRecognizer, shouldRecognizeSimultaneouslyWith other: UIGestureRecognizer) -> Bool {
+        false
+    }
+}
+
+private extension UIView {
+    var isInsideComposer: Bool {
+        var view: UIView? = self
+        while let current = view {
+            if current is ComposerBar { return true }
+            view = current.superview
+        }
+        return false
+    }
+
+    /// A code block or table that can move sideways keeps its own pan.
+    var isInsideHorizontalScroll: Bool {
+        var view: UIView? = self
+        while let current = view {
+            if let scroll = current as? UIScrollView,
+               scroll.contentSize.width > scroll.bounds.width + 1,
+               scroll.alwaysBounceHorizontal || scroll.contentSize.width > scroll.bounds.width + 1 {
+                return true
+            }
+            view = current.superview
+        }
+        return false
+    }
+}
+
+/// The iPad sidebar: the phone's session list in its own navigation stack
+/// (sections, folders, Archived push inside it), search in the bar, Settings
+/// and the list menu on the trailing edge of that bar, and new session in
+/// the toolbar.
 final class SidebarViewController: UIViewController, UISearchResultsUpdating {
     private let app: AppModel
     private let list: SessionsViewController
@@ -471,9 +662,6 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         })
         settings.accessibilityLabel = "Settings"
         settings.accessibilityIdentifier = "sidebar-settings"
-        let options = UIBarButtonItem(image: UIImage(systemName: "ellipsis"), menu: list.optionsMenu())
-        options.accessibilityIdentifier = "sessions-options"
-        options.accessibilityLabel = "Options"
         let compose = UIBarButtonItem(image: UIImage(systemName: "plus"), primaryAction: UIAction { [weak self] _ in
             self?.router?.presentNewSession(prompt: nil)
         })
@@ -481,7 +669,11 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         compose.tintColor = Palette.accent
         compose.accessibilityLabel = "New session"
         compose.accessibilityIdentifier = "new-session"
-        list.navigationItem.rightBarButtonItem = nil
+        // The list installs the menu. Settings joins it, trailingmost, so
+        // the title shares that row.
+        var trailing = [settings]
+        trailing += list.navigationItem.rightBarButtonItems ?? []
+        list.navigationItem.rightBarButtonItems = trailing
         let hide = UIBarButtonItem(image: UIImage(systemName: "sidebar.left"), primaryAction: UIAction { [weak self] _ in
             (self?.splitViewController as? SplitRootController)?.setSidebarShown(false)
         })
@@ -493,14 +685,14 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         probe.hidesSharedBackground = true
         probe.sharesBackground = false
         probe.isAccessibilityElement = false
-        list.toolbarItems = [settings, options, .flexibleSpace(), probe, compose]
+        list.toolbarItems = [.flexibleSpace(), probe, compose]
         nav.isToolbarHidden = false
         // Voice beside compose, once a host can run it.
         let voiceBar = VoiceBarItem(app: app, host: self)
         self.voiceBar = voiceBar
         let syncVoice = { [weak self, weak voiceBar] in
             guard let self, let voiceBar else { return }
-            let items = voiceBar.visible ? [settings, options, .flexibleSpace(), probe, voiceBar.item, compose] : [settings, options, .flexibleSpace(), probe, compose]
+            let items = voiceBar.visible ? [.flexibleSpace(), probe, voiceBar.item, compose] : [.flexibleSpace(), probe, compose]
             if self.list.toolbarItems?.count != items.count {
                 self.list.setToolbarItems(items, animated: self.view.window != nil)
             }

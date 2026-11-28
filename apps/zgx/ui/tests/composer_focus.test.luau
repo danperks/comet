@@ -209,7 +209,12 @@ test("a key typed straight after ⌘N goes to the new chat, never the one left",
 		app:click(`{SIDE} >> role:button "Fix the build"`)
 		settle(app)
 		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: Left as it was`)
+		-- (Forge, draft chats: the new chat left with words on it is a row
+		-- among the sessions, which opens it again; a new chat starts blank.)
 		app:command("shell.new_chat")
+		settle(app)
+		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: `)
+		app:click(`{SIDE} >> role:button "xy"`)
 		settle(app)
 		expect(`{had_keys}: {app:text(BOX)}`).to_be(`{had_keys}: xy`)
 		-- (A new chat's draft is kept across launches: emptied for the next.)

@@ -25,6 +25,7 @@ local templates = require("@app/screens/templates/state")
 local themes = require("@app/screens/themes/state")
 local keys = require("@app/screens/shell/keys")
 local host = require("@app/screens/settings/host")
+local remote_palette = require("@app/screens/shell/forge_remote_palette")
 
 -- What was used lately, by id, the latest first (kept across launches).
 local recent = ui.persist("shell_palette_recent", {} :: { string })
@@ -457,7 +458,13 @@ local function root(): { Item }
 			end,
 		},
 	}
-	-- The session open archived (as ⌘⇧A; not while its agent works).
+	-- (A command's key as it is bound now, none shown for one without.)
+	local function key_of(id: string): string?
+		local combo = keys.combo(id)
+		return if combo ~= "" then combo else nil
+	end
+	-- The session open archived (as its shortcut, ⌘W; not while its agent
+	-- works).
 	local open = route.current:get()
 	if open.name == "session" and open.session then
 		local id = open.session :: string
@@ -468,7 +475,7 @@ local function root(): { Item }
 					label = locale.s("shell.palette.archive_session"),
 					section = locale.s("shell.palette.actions"),
 					icon = "archive-minimalistic",
-					shortcut = "cmd+shift+a",
+					shortcut = key_of("shell.archive"),
 					keywords = "thread",
 					run = function()
 						local sidebar: any = boundary.load("@app/screens/shell/sidebar")
@@ -484,10 +491,6 @@ local function root(): { Item }
 	-- relaunched whole (the engine keeps running, the chat open comes back),
 	-- or its interface's scripts evaluated again in place. (Their keys, if
 	-- Settings → Shortcuts gave them any.)
-	local function key_of(id: string): string?
-		local combo = keys.combo(id)
-		return if combo ~= "" then combo else nil
-	end
 	table.insert(out, {
 		id = "a-reload",
 		label = locale.s("shell.palette.reload_zeron"),
@@ -544,6 +547,10 @@ local function root(): { Item }
 	end
 	for _, s in session_items() do
 		table.insert(out, s)
+	end
+	-- (Forge: "Remote control <device>", one a computer.)
+	for _, r in remote_palette.items() do
+		table.insert(out, r)
 	end
 	return out
 end

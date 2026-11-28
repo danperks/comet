@@ -23,7 +23,7 @@ final class SessionFlowTests: XCTestCase {
 
     func testFrontPageShowsFoldersAndRecents() {
         let app = launch()
-        XCTAssertTrue(app.staticTexts["Sessions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Zeron"].waitForExistence(timeout: 10))
         let pinned = app.cells["section-pinned"]
         XCTAssertTrue(pinned.exists)
         snapshot(app, "front-page")
@@ -126,6 +126,45 @@ final class SessionFlowTests: XCTestCase {
         snapshot(app, "queued-resting")
     }
 
+    /// A chat reopened with a reply since the last visit (chat-ios-scroll's
+    /// long reply landed inside its unseen minute) offers "↑ 1 unread" once:
+    /// tapping scrolls to where the reply starts and the button is gone. A
+    /// chat with nothing unread never shows it, and nor does the next visit.
+    func testReopenedChatOffersOneShotJumpToFirstUnread() {
+        let app = launch(["-route", "chat:chat-ios-scroll"])
+        let jump = app.buttons["jump-to-unread"]
+        XCTAssertTrue(jump.waitForExistence(timeout: 10))
+        XCTAssertTrue(jump.label.contains("1 unread"), jump.label)
+        // The reply's first row (its heading) opened under the bar, above
+        // the visible band.
+        let heading = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Root cause'")).firstMatch
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+        let barBottom = app.navigationBars.firstMatch.frame.maxY
+        XCTAssertLessThan(heading.frame.minY, barBottom)
+        snapshot(app, "unread-offered")
+        jump.tap()
+        XCTAssertTrue(jump.waitForNonExistence(timeout: 3), "one shot")
+        sleep(1)
+        XCTAssertGreaterThanOrEqual(heading.frame.minY, barBottom - 1, "the first unread message starts at the top")
+        XCTAssertLessThan(heading.frame.minY, barBottom + 80)
+        snapshot(app, "unread-jumped")
+        // Back out and in: this visit marked the chat seen, nothing is new.
+        app.navigationBars.buttons.element(boundBy: 0).tap()
+        let row = app.cells["session-chat-ios-scroll"]
+        XCTAssertTrue(row.waitForExistence(timeout: 5))
+        row.tap()
+        XCTAssertTrue(app.textViews["composer-input"].waitForExistence(timeout: 10))
+        sleep(1)
+        XCTAssertFalse(jump.exists, "nothing unread on the next visit")
+    }
+
+    func testNoUnreadJumpWhenNothingIsUnread() {
+        let app = launch(["-route", "chat:chat-deploy"])
+        XCTAssertTrue(app.textViews["composer-input"].waitForExistence(timeout: 10))
+        sleep(1)
+        XCTAssertFalse(app.buttons["jump-to-unread"].exists)
+    }
+
     func testJumpToLatestAfterScrollingUp() {
         let app = launch(["-route", "chat:chat-veil", "-big"])
         let transcript = app.scrollViews["transcript"]
@@ -142,7 +181,7 @@ final class SessionFlowTests: XCTestCase {
     /// brings the bar (and New session) back.
     func testBottomBarSearch() {
         let app = launch()
-        XCTAssertTrue(app.staticTexts["Sessions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Zeron"].waitForExistence(timeout: 10))
         let compose = app.buttons["new-session"]
         XCTAssertTrue(compose.waitForExistence(timeout: 5))
         let field = app.searchFields.firstMatch
@@ -215,7 +254,7 @@ final class SessionFlowTests: XCTestCase {
         let chatId = "missing-notification-chat-\(UUID().uuidString)"
         let app = launch(["-route", "chat:\(chatId)"])
         XCTAssertTrue(app.staticTexts["Couldn't open session. Try again."].waitForExistence(timeout: 10))
-        XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Zeron"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["new-session"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.scrollViews["transcript"].exists, "failed open must not present a conversation")
         XCTAssertFalse(app.staticTexts["Unavailable"].exists)
@@ -235,14 +274,14 @@ final class SessionFlowTests: XCTestCase {
 
     func testSettingsFromBottomBar() {
         let app = launch()
-        XCTAssertTrue(app.staticTexts["Sessions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Zeron"].waitForExistence(timeout: 10))
         snapshot(app, "bottom-bar")
         app.buttons["bottom-settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["new-session"].exists, "the bar stays on the front page")
         snapshot(app, "settings")
         app.navigationBars["Settings"].buttons.firstMatch.tap()
-        XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5))
+        XCTAssertTrue(app.navigationBars["Zeron"].waitForExistence(timeout: 5))
         XCTAssertTrue(app.buttons["new-session"].waitForExistence(timeout: 5))
         // Regression: popping a screen that hides the bottom bar brought a
         // (hidden) tab bar back over the bottom bar on device.
@@ -260,7 +299,7 @@ final class SessionFlowTests: XCTestCase {
     /// every face.
     func testMathSettings() {
         let app = launch()
-        XCTAssertTrue(app.staticTexts["Sessions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Zeron"].waitForExistence(timeout: 10))
         app.buttons["bottom-settings"].tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         let toggle = app.switches["toggle-math:render"]
@@ -374,7 +413,7 @@ final class SessionFlowTests: XCTestCase {
         app.buttons["Delete"].tap()
         XCTAssertTrue(app.alerts["Delete session?"].waitForExistence(timeout: 5))
         app.alerts.buttons["Delete"].tap()
-        XCTAssertTrue(app.navigationBars["Sessions"].waitForExistence(timeout: 5), "back on the list")
+        XCTAssertTrue(app.navigationBars["Zeron"].waitForExistence(timeout: 5), "back on the list")
         XCTAssertFalse(app.cells["session-chat-cjk"].waitForExistence(timeout: 2), "deleted")
     }
 

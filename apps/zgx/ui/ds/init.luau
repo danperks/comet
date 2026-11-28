@@ -26,6 +26,8 @@ export type SidebarProject = sidebar.Project
 export type StatusKind = status.Kind
 export type Harness = model_picker.Harness
 export type Model = model_picker.Model
+-- Forge: a chat locked to one model (ds.ModelPicker's `lock`).
+export type ModelLock = model_picker.Lock
 export type ComposerSizes = composer.Sizes
 export type ComposerDevice = composer.Device
 export type ComposerUsage = composer.Usage

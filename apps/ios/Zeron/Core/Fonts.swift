@@ -61,7 +61,14 @@ enum Fonts {
         return font
     }
 
+    /// `size` at the default text size, scaled with the device's text size
+    /// setting ([`TypeScale`]) so every screen grows and shrinks together.
     static func ui(_ face: FaceRole, _ size: CGFloat) -> UIFont {
+        exact(face, TypeScale.size(size))
+    }
+
+    /// Exactly `size`: already scaled, or drawn inside fixed artwork.
+    static func exact(_ face: FaceRole, _ size: CGFloat) -> UIFont {
         ctFont(face, size: Float(size)) as UIFont
     }
 

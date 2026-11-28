@@ -179,6 +179,16 @@ fn fetcher(bytes: &[u8]) -> (Arc<FixedFetcher>, Arc<std::sync::atomic::AtomicU64
 // ── plan_catch_up (pure) ────────────────────────────────────────────────────
 
 #[test]
+fn dial_error_label_names_the_room_and_drops_the_token() {
+    let url = "wss://e.sh/chat2/registry1.pre-chat2/ws?token=s3cret&device=mac";
+    assert_eq!(room_of(url), "wss://e.sh/chat2/registry1.pre-chat2/ws");
+    assert_eq!(
+        room_of("ws://127.0.0.1:1/chat2/c1/ws"),
+        "ws://127.0.0.1:1/chat2/c1/ws"
+    );
+}
+
+#[test]
 fn catch_up_plan_covers_the_decision_table() {
     let state = |head: u64, ckpt: u64| wire::StateHeader {
         head_seq: head,
@@ -2459,7 +2469,12 @@ async fn without_the_relay_layer_hello_is_byte_identical() {
     let (fetch, _) = fetcher(b"");
     let server = tokio::spawn(async move {
         let raw = end.rx.recv().await.expect("hello");
-        assert_eq!(raw, encode(frame_type::HELLO, &serde_json::json!({"cursor": 0, "device": "dev-a"}), &[]));
+        // (Forge's hello always names its frame capabilities and its attachment.)
+        let hello = decode(&raw).unwrap();
+        assert_eq!(
+            hello.header,
+            serde_json::json!({"cursor": 0, "device": "dev-a", "caps": ["rows2"], "attached": true})
+        );
     });
     let _join = tokio::time::timeout(
         Duration::from_secs(1),

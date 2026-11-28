@@ -30,7 +30,7 @@
 //!   chat.respond({ id, request, decision = "once" | "always" | "deny" |
 //!                  "answer", values?, text? })
 //!   chat.configure({ id, model?, effort?, fast?, access?, plan? })
-//!   chat.queue({ id, op = "remove" | "send" | "move", item, to? })
+//!   chat.queue({ id, op = "remove" | "send" | "now" | "move", item, to? })
 //!
 //! The wire (crates/rpc, crates/doc): `WatchDocMessages` (a reset, then
 //! deltas: upserts after an anchor, text appended to a part, removals, the
@@ -58,6 +58,29 @@ use crate::engine::{
     rpc::{Rpc, Watch},
 };
 
+// (Forge: the Plan tab's write-up and its Build, `plan-view`.)
+mod plan_view;
+// (Forge: the transcript's four levels of tool calls and thinking, and the
+// account that keeps the one chosen, `transcript-density`.)
+mod density;
+// Forge: the Slack threads a chat links to (src/chat/forge_slack_threads.rs).
+mod forge_slack_threads;
+// (Forge: a message Stop cancelled before it ran, `cancelled-send-marker`.)
+mod not_sent;
+// (Forge: a queued message sent now, stopping the turn, `queue-send-now`.)
+mod queue_now;
+// (Forge: a silent turn's prompt handed back, a stopped one continued,
+// `turn-recovery`.)
+mod turn_recovery;
+// (Forge: `ZERON_TRACE_OPEN_CHAT`, `open-chat-trace`.)
+mod open_trace;
+
+/// Forge (link-previews): a Slack thread as a draft's chip says it
+/// (`forge_slack_threads::chip_label`).
+pub(crate) async fn forge_slack_chip_label(url: String) -> Result<Option<String>, ()> {
+    forge_slack_threads::chip_label(url).await
+}
+
 type Outcome = &'static str;
 
 /// A working session the engine hasn't touched for this long has died
@@ -69,6 +92,16 @@ const CHUNK: usize = 680_000;
 
 thread_local! {
     static CHATS: Rc<Chats> = Rc::new(Chats::default());
+}
+
+/// A chat's title as the engine lists it, for what names a chat outside the
+/// scripts (the computer-use consent window, src/agent_tools).
+pub(crate) fn title_of(id: &str) -> Option<String> {
+    CHATS
+        .try_with(|chats| chats.chats.try_borrow().ok().and_then(|known| known.get(id).and_then(|chat| chat["title"].as_str().map(str::to_owned))))
+        .ok()
+        .flatten()
+        .filter(|title| !title.trim().is_empty())
 }
 
 /// What every window shares: the engine's chats and sessions, this device,
@@ -1219,6 +1252,11 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         snapshot: Cell::new(false),
     });
     chats.views.borrow_mut().push(Rc::downgrade(&view));
+    plan_view::install(host, &view);
+    density::install(host);
+    forge_slack_threads::install(host, &view);
+    turn_recovery::install(host, &view);
+    open_trace::install(host);
     if chats.views.borrow().len() == 1 {
         let weak = Rc::downgrade(&chats);
         engine::get().on_connect(move |rpc| {
@@ -1246,7 +1284,11 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
     let v = view.clone();
     host.action("chat.open", move |id| {
         let id = text(&id);
-        v.open_chat((!id.is_empty()).then_some(id));
+        let id = (!id.is_empty()).then_some(id);
+        if v.open_id() != id {
+            open_trace::select(id.as_deref());
+        }
+        v.open_chat(id);
     });
     // A window's lanes: more chats watched beside the open one, each in a
     // slot of its own (a panel tab's side chat, or a subagent's doc), its
@@ -1371,6 +1413,8 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
             allowed?;
             let first = req.field("fresh").is_some_and(Value::truthy);
             let id = req.field("session").map(text).unwrap_or_default();
+            // (Forge: its turn watched, to hand the prompt back if it shows nothing.)
+            turn_recovery::sent(&v, &req);
             let sent = v.send(req).await;
             // A new chat's first message gone: what was sent to it meanwhile
             // goes now, in order.
@@ -1571,6 +1615,8 @@ impl Chats {
                     view.publish_messages();
                 }
             }
+            // (Forge: a turn ended, what it left behind.)
+            turn_recovery::sessions_moved();
         }));
         let weak = Rc::downgrade(self);
         listening.push(engine::lists::listen(rpc, "WatchChats", move |frame| {
@@ -2334,6 +2380,12 @@ impl Chats {
     }
 }
 
+/// The chats open now, in this window and in every lane (their pull
+/// requests stay watched however long ago they were active).
+pub(crate) fn open_ids() -> Vec<String> {
+    CHATS.with(|chats| chats.views().iter().filter_map(|view| view.open.try_borrow().ok()?.as_ref().map(|open| open.id.clone())).filter(|id| !id.is_empty()).collect())
+}
+
 /// A chat just made here (`sessions.create`), as the engine's list will
 /// have it: `params` is its `createChat` (`chatId`, `deviceId`, `spaceId`,
 /// `config`, `cwd`, `branch`, `parentChatId`).
@@ -2582,8 +2634,13 @@ impl View {
         }
         self.draft.set(draft_value("", ""));
         self.subscribe();
+        // (Open, its pull request is watched however long it's been quiet.)
+        crate::pr_watch_load::moved();
         let held = chats.held.borrow().clone();
         self.follow_held(&held);
+        plan_view::opened(self);
+        forge_slack_threads::opened(self);
+        turn_recovery::opened(self);
         self.publish_messages();
         self.publish_session();
         // Its finished state seen, as the shipping app marks it: only while
@@ -2698,6 +2755,7 @@ impl View {
         if let Some(open) = self.open.borrow_mut().as_mut() {
             open.watches = vec![transcript, queue, waiting];
         }
+        open_trace::reached(open_trace::Phase::RpcSubscribe, || Some(id), None);
     }
 
     /// On a new connection: the rows this view has stay, as a chat opened
@@ -2725,6 +2783,22 @@ impl View {
     }
 
     fn heard_frame(self: &Rc<Self>, mut frame: Json) {
+        open_trace::reached(open_trace::Phase::FirstFrame, || self.open_id(), None);
+        // A pull request it names is the one its checkout's watch asks
+        // about (`pr_watch_load`): read before the frame is taken apart.
+        let named = self.open.borrow().as_ref().is_some_and(|open| {
+            let role_of = |id: &str| open.entries.iter().find(|e| &*e.id == id).and_then(|e| e["role"].as_str().map(str::to_owned));
+            crate::pr_watch_load::note_frame(&open.id, &frame, role_of)
+        });
+        if named {
+            crate::pr_watch_load::moved();
+        }
+        // Forge: the Slack threads its words link to, read here for the same
+        // reason (src/chat/forge_slack_threads.rs).
+        forge_slack_threads::heard(self, &frame);
+        // Forge: Cursor's Opus safety notice, read from what the frame brings
+        // (src/forge_opus_lock.rs), before applying takes it.
+        let forge_lock = self.open_id().map(|id| crate::forge_opus_lock::Probe::of(&id, &frame));
         let applied = 'applied: {
             let mut slot = self.open.borrow_mut();
             let Some(open) = slot.as_mut() else { return };
@@ -2832,6 +2906,22 @@ impl View {
             }
             result
         };
+        // Forge: a chat the frame just locked to the fallback shows it in its
+        // picker (`session_value`), whatever else the frame changed.
+        let forge_locked = applied.is_ok()
+            && forge_lock.is_some_and(|probe| {
+                let open = self.open.borrow();
+                open.as_ref().is_some_and(|open| {
+                    probe.settle(&open.id, |id| open.entries.iter().find(|e| *e.id == *id).and_then(|e| e.json.as_ref()))
+                })
+            });
+        if forge_locked && !matches!(applied, Ok(Change::Rows)) {
+            self.publish_session();
+        }
+        if applied.is_ok() {
+            plan_view::heard(self, &frame);
+            turn_recovery::heard(self);
+        }
         match applied {
             Ok(Change::Quiet) => {}
             Ok(Change::Words) => self.publish_draft(),
@@ -3070,8 +3160,10 @@ impl View {
             // then working, as the shipping app's working trailer says
             // (transcript.rs `sending_bridge`): sending while the send is
             // newer than the session's turn, working once the turn starts.
+            // (Forge: not one Stop cancelled before it ran: no reply is coming.)
             if let Some(last) = open.entries.last()
                 && last["role"].as_str() == Some("user")
+                && !last.json.as_ref().is_some_and(not_sent::is)
                 && let Some(Value::Map(_)) = list.last()
             {
                 let sent = last["createdAt"].as_f64().unwrap_or(0.) / 1000.;
@@ -3115,7 +3207,11 @@ impl View {
         // The list first: a reply that ended takes its words into its row
         // before the draft lets them go.
         self.subagents.set(Value::List(subagents.into()));
+        let rows = list.len();
         self.messages.set(Value::List(list.into()));
+        if rows > 0 {
+            open_trace::reached(open_trace::Phase::MessagesPublished, || self.open_id(), Some(rows));
+        }
         self.publish_draft();
         self.after_model_moved();
     }
@@ -3310,7 +3406,8 @@ impl View {
             .collect();
         let words = crate::appshots::with_appshots(&words, &shots);
         let prompt = with_attachments(&words, &paths, images);
-        let config = merged_config(&chat["config"], &req);
+        // (Forge: a chat locked to Opus 4.8 sends with it, whatever was picked.)
+        let config = crate::forge_opus_lock::pinned(&id, &chat["config"], merged_config(&chat["config"], &req));
         if !fresh && chats.running(&id) {
             // Queued: it shows in the queue, not the transcript.
             self.forget_pending(&id, &message_id);
@@ -3537,6 +3634,10 @@ impl View {
         if self.open_id().as_deref() != Some(&id) {
             return Err("missing");
         }
+        // (Forge: one Stop cancelled before it ran goes again as a new message.)
+        if let Some(words) = self.not_sent_words(&message_id) {
+            return self.send_again(&id, &words).await;
+        }
         let (run, transfers, held) = {
             let mut pending = self.pending.borrow_mut();
             let prompts = pending.get_mut(&id).ok_or("missing")?;
@@ -3657,7 +3758,9 @@ impl View {
         let chats = CHATS.with(Rc::clone);
         let id = args.field("id").map(text).unwrap_or_default();
         let chat = chats.chat(&id).ok_or("missing")?;
-        let config = merged_config(&chats.shown_config(&id, &chat), &args);
+        // (Forge: a chat locked to Opus 4.8 keeps it, whatever was picked.)
+        let shown = chats.shown_config(&id, &chat);
+        let config = crate::forge_opus_lock::pinned(&id, &shown, merged_config(&shown, &args));
         // Shown at once; the engine's word follows.
         if let Some(c) = chats.chats.borrow_mut().get_mut(&id) {
             c["config"] = config.clone();
@@ -3837,7 +3940,9 @@ impl View {
         };
         let (method, params) = match args.field("op").map(text).as_deref() {
             Some("remove") => ("RemoveQueuedMessage", routed(params)),
-            Some("send") => {
+            // (Forge: "now" stops the turn for it, whatever its agent takes
+            // mid-turn: src/chat/queue_now.rs.)
+            Some(op @ ("send" | "now")) => {
                 let row_reconfigures = self
                     .open
                     .borrow()
@@ -3846,11 +3951,12 @@ impl View {
                     .and_then(|o| o.queue.iter().find(|q| q["id"].as_str() == Some(item.as_str())))
                     .is_some_and(|q| !q["config"].is_null() && runs_otherwise(&chat["config"], &q["config"]));
                 let harness = chat["config"]["harness"].as_str().unwrap_or_default();
-                let method = if chats.running(&id) && chats.steers(harness) && !row_reconfigures {
-                    "SteerQueuedMessageNow"
-                } else {
-                    "SendQueuedMessageNow"
-                };
+                // (A row sent to another agent, model or effort is never steered.)
+                let method = queue_now::method(op, chats.running(&id), chats.steers(harness) && !row_reconfigures).ok_or("failed")?;
+                // (The turn it stops was interrupted, not silent: `turn_recovery`.)
+                if method == "SendQueuedMessageNow" {
+                    turn_recovery::interrupted(&id);
+                }
                 (method, routed(params))
             }
             Some("move") => {
@@ -4893,7 +4999,12 @@ const LIVE_ROWS_MOST: usize = 16;
 fn plain_part(p: &Json) -> bool {
     match p["kind"].as_str() {
         Some("tool") => {
-            !display_tool(p) && !is_agent(p) && delegating_part(p).is_none() && p["outputTruncated"].as_bool() != Some(true)
+            !display_tool(p)
+                && !is_agent(p)
+                && delegating_part(p).is_none()
+                && p["outputTruncated"].as_bool() != Some(true)
+                // (Forge: an Agent's ask or a started chat, a block of its own.)
+                && crate::forge_agents::block(p).is_none()
         }
         Some("reasoning") => !p["text"].as_str().unwrap_or_default().trim().is_empty(),
         _ => false,
@@ -4914,13 +5025,16 @@ fn live_group_block(
     let last = shown.last_mut()?;
     *last = tool_live(parts.last()?, true)?;
     let first = parts[tail]["id"].as_str().unwrap_or_default();
-    Some(Value::record([
+    let mut fields = vec![
         ("id", Value::from(format!("g:{first}").as_str())),
         ("kind", Value::from("tools")),
         ("summary", Value::from(group.text().as_str())),
         ("live", Value::Bool(true)),
         ("tools", Value::List(shown.into())),
-    ]))
+    ];
+    // Forge: as `blocks_of` names it (chat/density.rs `shown`).
+    fields.extend(density::shown(&parts[tail..], true));
+    Some(Value::record(fields))
 }
 
 /// A reply's row as `message` makes it while it's written, from its parts
@@ -5491,6 +5605,17 @@ pub(crate) fn host_of(doc: &str) -> Option<String> {
     chats.target(&chats.chat(source)?)
 }
 
+/// Forge (src/forge_sign_in.rs): a chat's agent (its id and name), the
+/// device it runs on and this one, as the engine lists them. A subagent's
+/// doc (`{chat}--sub--{id}`) is its root chat's.
+pub(crate) fn forge_agent_of(doc: &str) -> Option<(String, String, String, Option<String>)> {
+    let chats = CHATS.with(Rc::clone);
+    let row = chats.chat(doc.split_once("--sub--").map_or(doc, |(chat, _)| chat))?;
+    let harness = row["config"]["harness"].as_str().unwrap_or("claude-code").to_owned();
+    let name = chats.harnesses.borrow().iter().find(|h| h["id"].as_str() == Some(&harness)).and_then(|h| h["name"].as_str().map(str::to_owned));
+    Some((harness.clone(), name.unwrap_or(harness), row["deviceId"].as_str()?.to_owned(), chats.here.borrow().clone()))
+}
+
 /// An entry's words: its text parts, each a paragraph.
 fn entry_text(entry: &Json) -> String {
     let mut out = String::new();
@@ -5631,12 +5756,30 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
             if zeron_proto::delegation::wake_notice(&text).is_some() {
                 return Some(wake_row(id));
             }
+            // The wake a sleeping agent was promised (src/agent_tools/sleep.rs):
+            // a page written to the model, not something anyone typed. A chip
+            // says it woke; the prompt itself is there to copy.
+            if let Some(chip) = crate::agent_tools::sleep::wake_chip(&text) {
+                let created = entry["createdAt"].as_f64().unwrap_or(0.) / 1000.;
+                return Some(Value::record([
+                    ("id", Value::from(id)),
+                    ("role", Value::from("user")),
+                    ("text", Value::from("")),
+                    ("attachments", Value::List(vec![chip].into())),
+                    ("at", stamp(created as i64).map_or(Value::Nil, |at| Value::from(at.as_str()))),
+                    ("copy", copy_value(&text)),
+                    ("sender", Value::Nil),
+                ]));
+            }
             // A message from another chat: its routing header is the agent's to
             // read; the transcript shows who sent it, over its words.
             let sender = zeron_proto::agent_messages::agent_message_sender(&text);
             let body = sender.as_ref().map_or(text.as_str(), |(_, body)| *body);
             let sender = sender.as_ref().map_or(Value::Nil, |(from, _)| {
-                Value::record([("chat", Value::from(from.chat_id.as_str())), ("title", Value::from(from.title.as_str()))])
+                // Forge: `reply`, what Zeron delivered when that chat's turn
+                // ended, not a message it sent (src/forge_agent_lines.rs).
+                let reply = Value::Bool(crate::forge_agent_lines::is_reply(&text));
+                Value::record([("chat", Value::from(from.chat_id.as_str())), ("title", Value::from(from.title.as_str())), ("reply", reply)])
             });
             let (words, mut paths) = split_attachments(body);
             // (An Appshot's context isn't what the person said: its picture
@@ -5657,7 +5800,7 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
             // Always its time under it, as the shipping app's prompts carry
             // it (the strip shows on hover), and its words to copy.
             let created = entry["createdAt"].as_f64().unwrap_or(0.) / 1000.;
-            Some(Value::record([
+            let mut fields = vec![
                 ("id", Value::from(id)),
                 ("role", Value::from("user")),
                 ("text", Value::from(words.as_str())),
@@ -5665,7 +5808,12 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
                 ("at", stamp(created as i64).map_or(Value::Nil, |at| Value::from(at.as_str()))),
                 ("copy", copy_value(&words)),
                 ("sender", sender),
-            ]))
+            ];
+            // Forge (cancelled-send-marker): Stop cancelled it before it ran.
+            if not_sent::is(entry) {
+                fields.push(("not_sent", Value::Bool(true)));
+            }
+            Some(Value::record(fields))
         }
         "assistant" => {
             let streaming = entry["status"].as_str() == Some("streaming");
@@ -5675,6 +5823,8 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
                 .into_iter()
                 .flatten()
                 .filter(|p| !display_tool(p) && delegating_part(p).is_none())
+                // (Forge: nor an Agent's ask or a started chat, blocks of their own.)
+                .filter(|p| crate::forge_agents::block(p).is_none())
                 .filter_map(tool)
                 .collect();
             // A settled reply with nothing to show (only an empty thought,
@@ -5707,6 +5857,12 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
             }
             if let Some(ms) = entry["durationMs"].as_f64() {
                 fields.push(("worked", Value::Num((ms / 1000.).round().max(1.))));
+            }
+            // Forge: a turn that only waits on the subagents it spawned, and
+            // how many still run (src/forge_subagent_wait.rs): its foot says
+            // so, not its working word.
+            if streaming && let Some(running) = crate::forge_subagent_wait::waiting_on(entry) {
+                fields.push(("forge_waiting", Value::Num(f64::from(running))));
             }
             // The same reply laid out for Settings' compact transcript, only
             // while that shows (`Chats::compact_shown` builds rows again as it
@@ -5880,13 +6036,17 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
             .enumerate()
             .filter_map(|(i, p)| tool_live(p, live && i + 1 == group.len()))
             .collect();
-        out.push(Value::record([
+        let mut fields = vec![
             ("id", Value::from(format!("g:{first}").as_str())),
             ("kind", Value::from("tools")),
             ("summary", Value::from(group_summary(group).as_str())),
             ("live", Value::Bool(streaming && group_last == last_ix)),
             ("tools", Value::List(tools.into())),
-        ]));
+        ];
+        // Forge: the call In progress shows under it, closed, when that
+        // isn't its last (src/chat/density.rs).
+        fields.extend(density::shown(group, streaming && group_last == last_ix));
+        out.push(Value::record(fields));
         group.clear();
     };
     // The pictures an agent showed one after another (`show_image`, a
@@ -5917,6 +6077,14 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
             continue;
         }
         out.extend(images_block(&mut pictures));
+        // Forge: an Agent's `ask_human` is a card the user answers, and a
+        // chat started from here a line naming it: each a block of its own,
+        // out of the tool groups (src/forge_agents.rs).
+        if let Some(own) = crate::forge_agents::block(part) {
+            flush(&mut out, &mut group, group_last);
+            out.push(own);
+            continue;
+        }
         match kind {
             // A display tool (`show_visual`, `show_image`) is its output
             // alone: no row, in no group or count. Failed, a quiet line at
@@ -5953,6 +6121,12 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
                     out.push(visual_block(part));
                     continue;
                 }
+                // Forge: an agent that's signed out is a sign-in card, not
+                // its error (src/forge_sign_in.rs).
+                if let Some(card) = (kind == Some("error")).then(|| crate::forge_sign_in::block(part)).flatten() {
+                    out.push(card);
+                    continue;
+                }
                 let words = match kind {
                     Some("text") => part["text"].as_str().unwrap_or_default().to_owned(),
                     Some("error") => format!("> {}", part["message"].as_str().unwrap_or_default()),
@@ -5982,7 +6156,7 @@ fn blocks_of(parts: &[&Json], streaming: bool) -> Value {
 /// 42s" once done; then the reply, the run of text it ends on, shown. While
 /// it streams there is no reply yet: everything rides the group. Inside the
 /// group, opened, the reply's ordinary blocks. Nil when it did no work.
-fn compact_blocks(entry: &Json) -> Option<Value> {
+pub(crate) fn compact_blocks(entry: &Json) -> Option<Value> {
     let parts = entry["parts"].as_array()?;
     let streaming = entry["status"].as_str() == Some("streaming");
     let said = |p: &Json| {
@@ -6002,9 +6176,14 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
         })
     };
     // (A display tool is no work: its output shows in the reply. Nor is
-    // handing work over: whom to is a block of its own.)
-    let worked_tool =
-        |p: &Json| p["kind"].as_str() == Some("tool") && !display_tool(p) && delegating_part(p).is_none();
+    // handing work over: whom to is a block of its own. Nor is an Agent's
+    // ask, a card the user answers: it stays out of the fold.)
+    let worked_tool = |p: &Json| {
+        p["kind"].as_str() == Some("tool")
+            && !display_tool(p)
+            && delegating_part(p).is_none()
+            && crate::forge_agents::ask_block(p).is_none()
+    };
     let is_work = |ix: usize, p: &Json| {
         worked_tool(p) || thought(p) || (said(p) && reply_start.is_none_or(|start| ix < start))
     };
@@ -6050,6 +6229,11 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
             }
             continue;
         }
+        // Forge: as in `blocks_of`, a signed-out agent's sign-in card.
+        if let Some(card) = (part["kind"].as_str() == Some("error")).then(|| crate::forge_sign_in::block(part)).flatten() {
+            out.push(card);
+            continue;
+        }
         let words = match part["kind"].as_str() {
             Some("text") => part["text"].as_str().unwrap_or_default().to_owned(),
             Some("error") => format!("> {}", part["message"].as_str().unwrap_or_default()),
@@ -6063,6 +6247,7 @@ fn compact_blocks(entry: &Json) -> Option<Value> {
             }
             Some("tool") => {
                 out.extend(display_failed_block(part, &parts[ix + 1..]));
+                out.extend(crate::forge_agents::ask_block(part));
                 continue;
             }
             _ => continue,
@@ -6224,7 +6409,7 @@ fn subagent_title(call: &Json) -> String {
 }
 
 /// A subagent's call (its own group, as the shipping app's agent chips).
-fn is_agent(part: &Json) -> bool {
+pub(crate) fn is_agent(part: &Json) -> bool {
     let call = &part["call"];
     let name = match call["kind"].as_str() {
         Some("mcp") => call["tool"].as_str(),
@@ -6909,6 +7094,17 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
         Some(m) => Value::from(chats.label_of(harness, Some(m)).unwrap_or_else(|| m.to_owned()).as_str()),
         None => chats.label_of(harness, None).map_or(Value::Nil, |l| Value::from(l.as_str())),
     };
+    // Forge: a chat Cursor's safety filter moved to the fallback shows and
+    // keeps it, whatever its config still says (src/forge_opus_lock.rs).
+    let forge_opus_locked = crate::forge_opus_lock::locked(&open.id);
+    let (model, model_label) = if forge_opus_locked {
+        (
+            Value::from(format!("{harness}/{}", crate::forge_opus_lock::MODEL).as_str()),
+            Value::from(crate::forge_opus_lock::LABEL),
+        )
+    } else {
+        (model, model_label)
+    };
     let access = match config["access"].as_str() {
         Some("supervised") => "supervised",
         Some("auto-accept-edits") => "edits",
@@ -6922,11 +7118,16 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     let session = chats.sessions.borrow().get(&open.id).cloned().unwrap_or(Json::Null);
     let live = chats.running(&open.id);
     let tasks = background_tasks(&session);
+    // (Forge: whether its host sends a queued row on request, `queue_now`.)
+    let forge_runs_actions = queue_now::runs_actions(chats.here.borrow().as_deref(), &chat);
     let queue: Vec<Value> = open
         .queue
         .iter()
         .map(|q| {
             let mut fields = vec![("id", s(&q["id"])), ("text", s(&q["text"]))];
+            if queue_now::sendable(q, forge_runs_actions) {
+                fields.push(("now", Value::Bool(true)));
+            }
             // When it was queued (seconds): one that waited long is said so
             // before it goes.
             if let Some(ms) = q["issuedAt"].as_f64() {
@@ -6986,6 +7187,9 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     ];
     if let Some(branch) = chat["branch"].as_str() {
         fields.push(("branch", Value::from(branch)));
+    }
+    if forge_opus_locked {
+        fields.push(("forge_opus_locked", Value::Bool(true)));
     }
     Value::record(fields)
 }
@@ -7444,6 +7648,11 @@ mod pending_tests;
 #[cfg(test)]
 #[path = "chat_stream_tests.rs"]
 mod stream_tests;
+
+// Forge: the Opus lock through a view (src/forge_opus_lock.rs).
+#[cfg(test)]
+#[path = "forge_opus_lock_tests.rs"]
+mod forge_opus_lock_tests;
 
 #[cfg(test)]
 mod tests {
@@ -9153,6 +9362,36 @@ mod tests {
         let compact = compact_blocks(&mixed).unwrap();
         let kinds: Vec<String> = compact.list().iter().map(|b| crate::auth::text(b.field("kind").unwrap())).collect();
         assert_eq!(kinds, ["work", "display_failed", "text"]);
+    }
+
+    /// Forge: an Agent's `ask_human` and the chats a call started break out
+    /// of the tools round them (src/forge_agents.rs); compact, the ask stays
+    /// in the reply (it waits on the user) and the started lines fold away.
+    #[test]
+    fn an_agents_ask_and_what_it_started_sit_in_the_reply_in_place() {
+        let zeron = |id: &str, tool: &str, input: Json, output: &str| {
+            json!({ "kind": "tool", "id": id, "resolved": true, "isError": false, "output": output,
+                    "call": { "kind": "mcp", "server": "zeron", "tool": tool, "input": input } })
+        };
+        let exec = |id: &str| json!({ "kind": "tool", "id": id, "resolved": true, "isError": false, "call": { "kind": "exec", "command": "ls" } });
+        let kinds = |v: &Value| -> Vec<String> { v.list().iter().map(|b| crate::auth::text(b.field("kind").unwrap())).collect() };
+        let ask = zeron("q1", "ask_human", json!({ "question": "Merge it?", "options": ["Merge", "Wait"] }), &zeron_proto::agent_messages::asked_reply("p-1"));
+        let started = zeron("w1", "start_worker", json!({ "taskId": "t-7" }), r#"{"chatId":"c9"}"#);
+        let entry = json!({ "id": "a1", "role": "assistant", "status": "complete",
+            "parts": [exec("x1"), started, exec("x2"), ask, exec("x3"), { "kind": "text", "id": "t1", "text": "Over to you." }] });
+        let shown = blocks(&entry);
+        assert_eq!(kinds(&shown), ["tools", "forge_started", "tools", "forge_ask", "tools", "text"]);
+        assert_eq!(shown.list()[0].field("summary"), Some(&Value::from("Ran 1 command")));
+        assert_eq!(shown.list()[3].field("item"), Some(&Value::from("p-1")));
+        let message = message(&entry, None).unwrap();
+        assert_eq!(message.field("tools").unwrap().list().len(), 3, "the message's tools leave them out");
+        let compact = compact_blocks(&entry).unwrap();
+        assert_eq!(kinds(&compact), ["work", "forge_ask", "text"]);
+        // An ask alone is no work to fold.
+        let only = json!({ "id": "a2", "role": "assistant", "status": "complete", "parts": [entry["parts"][3]] });
+        assert!(compact_blocks(&only).is_none());
+        assert_eq!(kinds(&blocks(&only)), ["forge_ask"]);
+        assert!(crate::chat::message(&only, None).is_some(), "a reply of a card alone has a row");
     }
 
     #[test]

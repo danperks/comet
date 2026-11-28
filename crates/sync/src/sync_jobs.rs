@@ -144,13 +144,16 @@ impl DocsStore {
         })
     }
 
+    /// Chats with durable sync work. Canvas page bodies (`canvas/…`) share
+    /// the outbox but are pushed by the canvas host on their own route.
     pub fn pending_sync_docs(&self, after: &str, limit: usize) -> Result<Vec<String>, StoreError> {
         store_blocking(|| {
             let conn = self.conn();
             let mut q = conn.prepare(
                 "SELECT doc_id FROM (SELECT doc_id FROM chat_outbox
                   UNION SELECT doc_id FROM chat_sync_jobs WHERE kind='wake')
-                 WHERE doc_id>?1 ORDER BY doc_id LIMIT ?2",
+                 WHERE doc_id>?1 AND instr(doc_id, 'canvas/') <> 1
+                 ORDER BY doc_id LIMIT ?2",
             )?;
             Ok(
                 q.query_map(params![after, limit.min(64) as i64], |r| r.get(0))?
@@ -229,6 +232,20 @@ mod tests {
         paging.join().unwrap().expect("the page failed instead of waiting");
         assert_eq!(store.reconciliation_progress().unwrap(), Some((version, "a".into())));
         assert_eq!(store.pending_sync_docs("", 10).unwrap(), vec!["a"]);
+    }
+
+    #[test]
+    fn chat_sync_discovery_skips_canvas_page_outboxes() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        store
+            .enqueue_chat_update("canvas/cv_page", "page-batch", b"page edit")
+            .unwrap();
+        store
+            .enqueue_chat_update("chat-1", "chat-batch", b"chat edit")
+            .unwrap();
+        assert_eq!(store.pending_sync_docs("", 10).unwrap(), vec!["chat-1"]);
+        assert!(store.has_pending_chat_updates("canvas/cv_page").unwrap());
     }
 
     #[test]

@@ -224,6 +224,23 @@ for i = 1, SLOTS do
 		kept = ui.state(`slot{i}.kept`, no_kept()),
 	}
 end
+-- Whether any folder holds unsaved edits (tracked): each folder's are in
+-- its drafts from a moment after they're typed until they're saved or let
+-- go (ds/file_viewer's `drafts`).
+M.unsaved = ui.computed(function(): boolean
+	for n = 1, SLOTS do
+		if next(slots[n].drafts:get()) ~= nil then
+			return true
+		end
+	end
+	return false
+end)
+-- The host hears as that changes (`api.unsaved`): it holds an update it
+-- would install by itself, restarting the app, while edits would be lost.
+ui.effect(function()
+	api.unsaved(M.unsaved:get())
+end)
+
 -- Which folder has which slot, and when each was last asked for.
 local assigned = ui.state("slots", {} :: { [string]: number })
 local last_used: { [number]: number } = {}

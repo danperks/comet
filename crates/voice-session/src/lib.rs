@@ -1,4 +1,6 @@
-//! Shared call lifecycle. Platforms own media; the execution host owns Codex.
+//! Shared call lifecycle. Platforms own media; the execution host owns the
+//! provider. The steps are the same for every provider except connecting
+//! media, which follows the provider's [`VoiceTransport`].
 mod view;
 use async_trait::async_trait;
 use futures::{StreamExt, stream::BoxStream};
@@ -11,17 +13,39 @@ pub use view::{Caption, SpeakerActivity, VoiceView, orb_state};
 use zeron_proto::voice::{remote as wire, *};
 use zeron_rpc::{RpcClient, methods};
 
+/// A platform's call media, whatever its transport.
 #[async_trait]
 pub trait VoiceMediaEndpoint: Send + Sync {
     /// Platform permission and media runtime only; capture stays muted.
     async fn prepare(&self) -> Result<(), VoiceRejection>;
-    async fn offer(&self) -> Result<wire::Sdp, VoiceRejection>;
-    /// Return only when the local transport is ready. Devices remain muted.
-    async fn apply_answer(&self, answer: wire::Sdp) -> Result<(), VoiceRejection>;
     async fn set_muted(&self, muted: bool) -> Result<(), VoiceRejection>;
     async fn levels(&self) -> Result<(u16, u16), VoiceRejection>;
     /// Must stop local capture without awaiting any RPC or pending media call.
     fn close(&self);
+}
+/// Media that peers with the provider over WebRTC; the host relays SDP.
+#[async_trait]
+pub trait WebRtcMedia: VoiceMediaEndpoint {
+    async fn offer(&self) -> Result<wire::Sdp, VoiceRejection>;
+    /// Return only when the local transport is ready. Devices remain muted.
+    async fn apply_answer(&self, answer: wire::Sdp) -> Result<(), VoiceRejection>;
+}
+/// The media a platform built for a call, by transport.
+#[derive(Clone)]
+pub enum VoiceMedia {
+    WebRtc(Arc<dyn WebRtcMedia>),
+}
+impl VoiceMedia {
+    pub fn transport(&self) -> VoiceTransport {
+        match self {
+            Self::WebRtc(_) => VoiceTransport::WebRtc,
+        }
+    }
+    fn endpoint(&self) -> Arc<dyn VoiceMediaEndpoint> {
+        match self {
+            Self::WebRtc(media) => media.clone(),
+        }
+    }
 }
 #[async_trait]
 pub trait VoiceControlTransport: Send + Sync {
@@ -164,15 +188,18 @@ impl Drop for Scope {
 }
 
 /// Runs once. Reconnection requires a new explicit call and fresh attempt key.
+#[allow(clippy::too_many_arguments)]
 pub async fn run(
     control: Arc<dyn VoiceControlTransport>,
-    media: Arc<dyn VoiceMediaEndpoint>,
+    provider: VoiceProviderId,
+    transport_media: VoiceMedia,
     config: zeron_proto::ChatConfig,
     voice: Option<String>,
     cancel: CancellationToken,
     events: mpsc::Sender<VoiceEvent>,
     muted: watch::Receiver<bool>,
 ) -> Result<(), VoiceRejection> {
+    let media = transport_media.endpoint();
     let started = tokio::time::Instant::now();
     let local_cancel = cancel.child_token();
     let failure = Arc::new(Mutex::new(None));
@@ -197,7 +224,14 @@ pub async fn run(
             8,
         )
         .await?;
-        if !cap.client_webrtc || cap.protocol != wire::CAPABILITY {
+        let transport = provider.transport();
+        let host_carries = match transport {
+            VoiceTransport::WebRtc => cap.client_webrtc,
+        };
+        if cap.protocol != wire::CAPABILITY
+            || !host_carries
+            || transport_media.transport() != transport
+        {
             return Err(VoiceRejection::Unsupported);
         }
         tracing::info!(
@@ -214,11 +248,7 @@ pub async fn run(
         let prepared: wire::Prepared = call(
             control.as_ref(),
             methods::PREPARE_VOICE_V2,
-            wire::Prepare {
-                attempt_key: scope.key.clone(),
-                config,
-                voice,
-            },
+            wire::Prepare::new(scope.key.clone(), provider, config, voice),
             65,
         )
         .await?;
@@ -313,55 +343,18 @@ pub async fn run(
                 }
             }
         }));
-        tracing::info!(
-            stage = "local_offer",
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "remote voice stage"
-        );
-        let offer = media.offer().await?;
-        let negotiation_id = wire::AttemptKey::new();
-        tracing::info!(
-            stage = "negotiate",
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "remote voice stage"
-        );
-        let answer: wire::Negotiated = call(
-            control.as_ref(),
-            methods::NEGOTIATE_VOICE_V2,
-            wire::Negotiate {
-                lease: prepared.lease.clone(),
-                negotiation_id: negotiation_id.clone(),
-                offer,
-            },
-            95,
-        )
-        .await?;
-        if answer.negotiation_id != negotiation_id {
-            return Err(VoiceRejection::Protocol);
-        }
-        tracing::info!(
-            stage = "apply_answer",
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "remote voice stage"
-        );
-        media.apply_answer(answer.answer).await?;
-        let initial_muted = *muted.borrow();
-        tracing::info!(
-            stage = "confirm",
-            elapsed_ms = started.elapsed().as_millis() as u64,
-            "remote voice stage"
-        );
-        let snapshot: VoiceSnapshot = call(
-            control.as_ref(),
-            methods::CONFIRM_VOICE_MEDIA_V2,
-            wire::Confirm {
-                lease: prepared.lease.clone(),
-                negotiation_id,
-                muted: initial_muted,
-            },
-            8,
-        )
-        .await?;
+        let snapshot = match &transport_media {
+            VoiceMedia::WebRtc(rtc) => {
+                connect_webrtc(
+                    control.as_ref(),
+                    rtc.as_ref(),
+                    &prepared.lease,
+                    &muted,
+                    started,
+                )
+                .await?
+            }
+        };
         if snapshot.session_id != prepared.lease.voice.session_id
             || snapshot.generation != prepared.lease.voice.generation
         {
@@ -404,6 +397,66 @@ pub async fn run(
     result
 }
 
+/// Offer, have the host's provider answer, apply it, then confirm the media
+/// is up. Returns the host's snapshot of the now active call.
+async fn connect_webrtc(
+    control: &dyn VoiceControlTransport,
+    media: &dyn WebRtcMedia,
+    lease: &wire::Lease,
+    muted: &watch::Receiver<bool>,
+    started: tokio::time::Instant,
+) -> Result<VoiceSnapshot, VoiceRejection> {
+    tracing::info!(
+        stage = "local_offer",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "remote voice stage"
+    );
+    let offer = media.offer().await?;
+    let negotiation_id = wire::AttemptKey::new();
+    tracing::info!(
+        stage = "negotiate",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "remote voice stage"
+    );
+    let answer: wire::Negotiated = call(
+        control,
+        methods::NEGOTIATE_VOICE_V2,
+        wire::Negotiate {
+            lease: lease.clone(),
+            negotiation_id: negotiation_id.clone(),
+            offer,
+        },
+        95,
+    )
+    .await?;
+    if answer.negotiation_id != negotiation_id {
+        return Err(VoiceRejection::Protocol);
+    }
+    tracing::info!(
+        stage = "apply_answer",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "remote voice stage"
+    );
+    media.apply_answer(answer.answer).await?;
+    let initial_muted = *muted.borrow();
+    tracing::info!(
+        stage = "confirm",
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "remote voice stage"
+    );
+    call(
+        control,
+        methods::CONFIRM_VOICE_MEDIA_V2,
+        wire::Confirm {
+            lease: lease.clone(),
+            negotiation_id,
+            muted: initial_muted,
+        },
+        8,
+    )
+    .await
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -419,15 +472,6 @@ mod tests {
             self.prepared.store(true, Ordering::SeqCst);
             Ok(())
         }
-        async fn offer(&self) -> Result<wire::Sdp, VoiceRejection> {
-            if self.block {
-                futures::future::pending::<()>().await;
-            }
-            wire::Sdp::new("offer".into())
-        }
-        async fn apply_answer(&self, _: wire::Sdp) -> Result<(), VoiceRejection> {
-            Ok(())
-        }
         async fn set_muted(&self, _: bool) -> Result<(), VoiceRejection> {
             assert!(!self.closed.load(Ordering::SeqCst));
             Ok(())
@@ -438,6 +482,21 @@ mod tests {
         fn close(&self) {
             self.closed.store(true, Ordering::SeqCst);
         }
+    }
+    #[async_trait]
+    impl WebRtcMedia for Media {
+        async fn offer(&self) -> Result<wire::Sdp, VoiceRejection> {
+            if self.block {
+                futures::future::pending::<()>().await;
+            }
+            wire::Sdp::new("offer".into())
+        }
+        async fn apply_answer(&self, _: wire::Sdp) -> Result<(), VoiceRejection> {
+            Ok(())
+        }
+    }
+    fn webrtc(media: &Arc<Media>) -> VoiceMedia {
+        VoiceMedia::WebRtc(media.clone())
     }
     struct Control {
         supported: bool,
@@ -524,7 +583,8 @@ mod tests {
         assert_eq!(
             run(
                 control(false),
-                media.clone(),
+                VoiceProviderId::Codex,
+                webrtc(&media),
                 config(),
                 None,
                 CancellationToken::new(),
@@ -551,7 +611,8 @@ mod tests {
         let cancel = CancellationToken::new();
         let task = tokio::spawn(run(
             control.clone(),
-            media.clone(),
+            VoiceProviderId::Codex,
+            webrtc(&media),
             config(),
             None,
             cancel.clone(),
@@ -588,7 +649,8 @@ mod tests {
         let (_mute, muted) = watch::channel(false);
         let task = tokio::spawn(run(
             control(true),
-            media.clone(),
+            VoiceProviderId::Codex,
+            webrtc(&media),
             config(),
             None,
             CancellationToken::new(),
@@ -623,7 +685,8 @@ mod tests {
         let started = tokio::time::Instant::now();
         let result = run(
             control,
-            media.clone(),
+            VoiceProviderId::Codex,
+            webrtc(&media),
             config(),
             None,
             CancellationToken::new(),

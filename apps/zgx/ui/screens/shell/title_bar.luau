@@ -12,6 +12,7 @@ local route = require("@app/screens/shell/route")
 local fit = require("@app/screens/shell/fit")
 local boundary = require("@app/screens/shell/boundary")
 local locale = require("@ds/locale")
+local forge_agents = require("@app/screens/shell/forge_agents")
 
 -- The actions' last width, kept across a reload of the scripts.
 local actions_width = ui.state("shell_titlebar_actions_w", 0)
@@ -75,6 +76,9 @@ return function(props: Props): Node
 		id = "titlebar-actions",
 		items = "center",
 		gap = "$zeron.island.gap",
+		-- Forge: an Agent's coordinator remakes its session from here
+		-- (screens/shell/forge_agents).
+		forge_agents.RefreshButton(size),
 		-- The session's details (its lanes: side chats and subagents), as
 		-- Zeron's titlebar toggle: its count while any run, open or not.
 		ui.show(

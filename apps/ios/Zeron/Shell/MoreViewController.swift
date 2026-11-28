@@ -18,6 +18,8 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         var destructive = false
         /// Out of reach for now (dimmed, its switch off-limits).
         var disabled = false
+        /// Drawn in the symbol's place: the icon itself.
+        var appIcon: AppIcon?
 
         enum Accessory: Hashable {
             case disclosure
@@ -59,6 +61,14 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             c.secondaryTextProperties.color = Palette.secondary
             c.image = UIImage(systemName: row.symbol)
             c.imageProperties.tintColor = row.destructive ? Palette.danger : row.tint
+            if let preview = row.appIcon?.preview {
+                // Rounded as the Home Screen rounds it; the hairline keeps the
+                // light icon's edge on a light row.
+                c.image = preview
+                c.imageProperties.cornerRadius = 9
+                c.imageProperties.strokeColor = Palette.hairline
+                c.imageProperties.strokeWidth = 1
+            }
             cell.contentConfiguration = c
             var bg = UIBackgroundConfiguration.listGroupedCell()
             bg.backgroundColor = Palette.elevated
@@ -225,7 +235,14 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             Row(id: "appearance:0", title: "System", symbol: "circle.lefthalf.filled", accessory: .check(style == 0)),
             Row(id: "appearance:1", title: "Light", symbol: "sun.max", accessory: .check(style == 1)),
             Row(id: "appearance:2", title: "Dark", symbol: "moon", accessory: .check(style == 2)),
+            Row(id: "sessionList", title: "Session List", subtitle: "Organize, sort and what each row shows", symbol: "list.bullet.rectangle"),
         ])
+        // Only where iOS lets this app change its icon.
+        if UIApplication.shared.supportsAlternateIcons {
+            s.appendSections(["App Icon"])
+            let current = AppIcon.current
+            s.appendItems(AppIcon.allCases.map { Row(id: "appIcon:\($0.rawValue)", title: $0.title, symbol: "app", accessory: .check($0 == current), appIcon: $0) })
+        }
         s.appendSections(["Wallpaper"])
         var wall = [Row(id: "wallpaper:choose", title: WallpaperStore.isSet ? "Change Wallpaper…" : "Choose Wallpaper…", subtitle: WallpaperStore.isSet ? WallpaperStore.name : "Shown behind new chats and the sessions list", symbol: "photo")]
         if WallpaperStore.isSet {
@@ -242,11 +259,17 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             math.append(Row(id: "math:size", title: "Math Size", subtitle: "\(MathSettings.size)% of the text around it", symbol: "textformat.size"))
         }
         s.appendItems(math)
+        s.appendSections(["Remote Desktop"])
+        let remembered = ScreenDisplayPreferences.count()
+        let rememberedDetail = switch remembered {
+        case 0: "Each Mac asks whether to mirror its display or use a new one"
+        case 1: "Remembered for 1 device. Reset to be asked again."
+        default: "Remembered for \(remembered) devices. Reset to be asked again."
+        }
+        s.appendItems([Row(id: "screenShare:resetDisplays", title: "Reset Display Choices", subtitle: rememberedDetail, symbol: "display", accessory: .none, disabled: remembered == 0)])
         s.appendSections(["Sessions"])
         s.appendItems([
             Row(id: "activity", title: "Activity", subtitle: app.activityOn ? "On — the chats that need you, in one list" : "Off", symbol: "tray.full"),
-            // (Activity keeps one list of its own: grouping stands aside.)
-            Row(id: "groupByProject", title: "Group by Project", subtitle: app.activityOn ? "Not while Activity is on" : "Sessions outside your sections, under their project", symbol: "square.stack.3d.up", accessory: .toggle(app.groupByProject), disabled: app.activityOn),
             Row(id: "archived", title: "Archived Sessions", symbol: "archivebox"),
         ])
         s.appendSections([" "])
@@ -266,11 +289,25 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             navigationController?.pushViewController(CloudSettingsViewController(app: app), animated: true)
         case "billing":
             navigationController?.pushViewController(BillingViewController(app: app), animated: true)
+        case "sessionList": navigationController?.pushViewController(SessionListSettingsViewController(app: app), animated: true)
         case let id where id.hasPrefix("appearance:"):
             let style = Int(id.dropFirst(11)) ?? 0
             UserDefaults.standard.set(style, forKey: "appearance")
             view.window?.overrideUserInterfaceStyle = UIUserInterfaceStyle(rawValue: style) ?? .unspecified
             reload()
+        case let id where id.hasPrefix("appIcon:"):
+            guard let icon = AppIcon(rawValue: String(id.dropFirst(8))), icon != .current else { return }
+            // iOS confirms a change with an alert of its own; only a failure needs one here.
+            Task { @MainActor in
+                do {
+                    try await UIApplication.shared.setAlternateIconName(icon.alternateIconName)
+                } catch {
+                    let alert = UIAlertController(title: "Couldn't change the app icon", message: error.localizedDescription, preferredStyle: .alert)
+                    alert.addAction(UIAlertAction(title: "OK", style: .default))
+                    self.present(alert, animated: true)
+                }
+                self.reload()
+            }
         case "wallpaper:choose":
             WallpaperPicker.present(from: self)
         case "wallpaper:effect":
@@ -311,6 +348,9 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             present(sheet, animated: true)
         case "wallpaper:remove":
             WallpaperStore.remove()
+        case "screenShare:resetDisplays":
+            ScreenDisplayPreferences.reset()
+            reload()
         case "archived":
             navigationController?.pushViewController(FolderViewController(app: app, folder: FolderRowVM(id: "archived", name: "Archived", count: 0, symbol: "archivebox")), animated: true)
         case "signout":

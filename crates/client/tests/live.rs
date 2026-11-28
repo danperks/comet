@@ -88,7 +88,9 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
             access: Default::default(),
             plan: false,
         }),
+        next_config: None,
         last_message_preview: None,
+        last_message_author: None,
         last_message_at: Some(now),
         created_at: now,
         harness_session_id: None,
@@ -240,9 +242,14 @@ async fn registry_mirrors_writes_both_ways_and_persists() {
     )
     .unwrap();
     let ws = offline.workspace();
-    let row = ws.session(CHAT).expect("restored from disk");
-    assert!(row.archived && row.title == "Renamed on phone");
     assert!(ws.pins_ready, "sidebar prefs persisted");
+    // The archived chat stays cold on disk until something asks for it.
+    assert!(ws.session(CHAT).is_none() && offline.has_cold_archive());
+    assert!(offline.warm_chat(CHAT), "restored from disk");
+    let ws = offline.workspace();
+    let row = ws.session(CHAT).expect("warmed from disk");
+    assert!(row.archived && row.title == "Renamed on phone");
+    assert!(ws.archived.iter().any(|r| r.id == CHAT));
     offline.shutdown();
 }
 
@@ -1141,11 +1148,12 @@ async fn immediate_exit_after_first_send_recovers_new_chat_on_each_host_platform
         };
         // No background flush, debounce sleep, or incoming host acknowledgement.
         let store = zeron_sync::DocsStore::open(dir.path()).unwrap();
-        let bytes = store
-            .load_snapshot(zeron_doc::REGISTRY_DOC_ID)
+        let load = store
+            .load_registry()
             .unwrap()
-            .unwrap();
-        let saved = RegistryDoc::from_bytes(&bytes, "ios-live").unwrap();
+            .expect("the registry is persisted per row");
+        let saved =
+            RegistryDoc::from_stored(&load.meta, &load.warm, load.cold_ids, "ios-live").unwrap();
         assert!(
             saved.chat(&chat).unwrap().is_some(),
             "{platform}: first send returned before its registry row was saved"

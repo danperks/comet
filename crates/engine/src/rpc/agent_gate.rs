@@ -97,6 +97,10 @@ impl EngineRpc {
             params["chatId"] = json!(chat);
             return Ok(params);
         }
+        // Zeron's own agent tools: the calling chat's, and its own Agent's.
+        if crate::agent_rpc::handles(method) {
+            return crate::agent_rpc::agent_scope(&self.agent_hubs, chat.as_deref(), method, params);
+        }
         let command = matches!(
             method,
             methods::RUN_COMMAND | methods::READ_COMMAND_OUTPUT | methods::STOP_COMMAND | methods::LIST_BACKGROUND_COMMANDS

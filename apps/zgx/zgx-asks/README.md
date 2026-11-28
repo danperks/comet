@@ -24,6 +24,7 @@ which reports its SHA when it lands. Ranked by what users of Zeron would notice.
 | [nested-presence-placement](nested-presence-placement/ASK.md) | A plugin's `replace` misses a slot that is a `ui.presence` branch's root (nested or not), silently: Parallax scenes stopped drawing a new chat's background. Zeron keeps plugin places a child inside the branch meanwhile. |
 | [i18n-message-props](i18n-message-props/ASK.md) | After a language change the menu bar keeps the old language until relaunch, tooltips until rebuilt; plugins can't ship their own translations. |
 | [atomic-selection](atomic-selection/ASK.md) | A selection that starts inside a formula copies half its TeX. |
+| [atom-picture-over-text](atom-picture-over-text/ASK.md) | An atom's picture over text of several characters is drawn again after it, over what follows (zgx `b8f298b6`). Forge's link chips in the draft are two atoms each meanwhile, made one to the keys by the composer. |
 | [web-snapshot](web-snapshot/ASK.md) | The browser panel can't attach a picture of the page. |
 | [markdown-offsets](markdown-offsets/ASK.md) | Review comments on a Markdown preview can't anchor to the block that holds their line. |
 

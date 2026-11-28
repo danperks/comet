@@ -38,6 +38,7 @@ local Where = require("@app/screens/chat/where")
 local Warm = require("@app/screens/chat/warm")
 local DropOverlay = require("@ds/drop_overlay")
 local Asks = require("@app/screens/chat/asks")
+local TurnRecovery = require("@app/screens/chat/forge_turn_recovery")
 local Invocations = require("@app/screens/chat/invocations")
 local ZeronCommands = require("@app/screens/chat/zeron_commands")
 -- (Loaded with the chat page: captures land on its composer.)
@@ -45,6 +46,8 @@ local Appshots = require("@app/screens/chat/appshots")
 local Carried = require("@app/screens/chat/carried")
 local ComposerAtoms = require("@ds/composer_atoms")
 local Completions = require("@app/screens/chat/completions")
+local ForgeOpusLock = require("@app/screens/chat/forge_opus_lock")
+local ForgePills = require("@app/screens/chat/forge_pills")
 
 -- Zeron's dock spring (ω ≈ 27).
 local DOCK: SpringOptions = { stiffness = 730, damping = 54 }
@@ -571,6 +574,16 @@ local function Composer(): Node
 			end
 		end
 	end)
+	-- (Forge, draft chats: and its device, for a new chat typed and left
+	-- to open where it was written for: screens/shell/forge_draft_chats.)
+	ui.effect(function()
+		if new_chat() then
+			local id = device:get()
+			if route.forge_new_chat_device:peek() ~= id then
+				route.forge_new_chat_device:set(id)
+			end
+		end
+	end)
 
 	local running = ui.computed(function(): boolean
 		local s = open()
@@ -870,6 +883,7 @@ local function Composer(): Node
 		run = function(name: string)
 			ZeronCommands.run(name, session_id:peek())
 		end,
+		space = true,
 		-- (`@` lists what the draft carries, and the other chats.)
 		cargo = function(): { any }
 			return shared.cargo:get()
@@ -1313,6 +1327,27 @@ local function Composer(): Node
 		return asks.question:get() ~= nil or asks.approval:get() ~= nil or route.current:get().name == "settings" or route.current:get().name == "plugin"
 	end, "main")
 
+	-- Forge (turn-recovery): a prompt whose turn showed nothing is back in the
+	-- empty composer, and a turn stopped part-way offers Continue (each said
+	-- under the transcript's last row).
+	TurnRecovery.bind {
+		chat = function(): string?
+			return session_id:get()
+		end,
+		text = shared.text,
+		cargo = shared.cargo,
+		queued = function(): number
+			return #shown_queue:get()
+		end,
+		running = function(): boolean
+			return running:get()
+		end,
+		busy = function(): boolean
+			return editing:get() ~= nil or asks.question:get() ~= nil or asks.approval:get() ~= nil
+		end,
+		send = send,
+	}
+
 	local composer_sizes = ui.state("chat_composer_sizes", nil :: ds.ComposerSizes?)
 	local function composer(): Node
 		return ds.Composer {
@@ -1334,6 +1369,7 @@ local function Composer(): Node
 			keep = "chat",
 			toolbar_id = "composer-toolbar",
 			open_model = shared.open_model,
+			open_where = shared.open_where,
 			model_open = model_open,
 			tray = TRAY,
 			-- ("Jump to latest" of the transcript at its foot, while it
@@ -1388,6 +1424,10 @@ local function Composer(): Node
 				local m = default_of(store.catalog:get().models, s.harness)
 				return m and m.value
 			end,
+			-- Forge: a chat locked to Opus 4.8 shows and keeps it.
+			model_lock = ForgeOpusLock(open),
+			-- Forge: the chat's pull request and Slack threads, over its left end.
+			forge_pills = ForgePills(session_id),
 			models = function(): { ds.Model }
 				return store.catalog:get().models
 			end,
@@ -1497,6 +1537,9 @@ local function Composer(): Node
 					release(chat, held)
 				end
 			end,
+			-- Forge (queue-send-now): the turn stopped for one of the chat's
+			-- own. (A held row and the outbox's have no `now`.)
+			on_queue_now = asks.on_queue_now,
 			-- (A refused held row's Edit: its words back in the composer,
 			-- after what's there.)
 			on_queue_edit = function(row: string)

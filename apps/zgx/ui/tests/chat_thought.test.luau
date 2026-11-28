@@ -53,9 +53,8 @@ test("a thought shows its words as markdown, folded to four lines under Show all
 	app:resize(900, 700)
 	app:command("go_s6")
 	settle(app)
-	-- The group opens to its rows.
-	app:click('role:button ~"Thought process"')
-	settle(app)
+	-- The group stands open to its rows (Forge, transcript-density: Full
+	-- keeps the conversation's latest group open; it took a click).
 	-- The words, rendered: the markers are gone, and no row of its own
 	-- names it (the one button so named is the group's summary).
 	expect(app:has('~"Reading the frame"')).to_be(true)
@@ -87,8 +86,7 @@ test("opened stays opened: the chat left and come back to", function()
 	app:resize(900, 700)
 	app:command("go_s6")
 	settle(app)
-	app:click('role:button ~"Thought process"')
-	settle(app)
+	-- (Forge: its group stands open, the latest.)
 	app:click('role:button ~"Show all"')
 	settle(app)
 	app:command("go_s1")
@@ -122,11 +120,10 @@ test("a thought being written folds to its first lines, as a settled one does", 
 	expect(clip_height(app, "Weighing the parser first.")).to_be(FOLD)
 	local _, first_y = box(app, 'text "Weighing the parser first."')
 	expect(first_y).to_be(was_top)
-	-- Settled: its group folds shut (as the turn ends), and opened again,
-	-- the same fold.
+	-- Settled, the same fold. (Forge, transcript-density: at Full the
+	-- conversation's latest group stays open as the turn ends; it folded
+	-- shut, and was opened again here.)
 	app:command("thought_settles")
-	settle(app)
-	app:click('role:button ~"Thought process"')
 	settle(app)
 	expect(show_all(app) ~= nil).to_be(true)
 	expect(clip_height(app, "Weighing the parser first.")).to_be(FOLD)
@@ -149,9 +146,8 @@ test("a thought being written shows its words as they arrive", function()
 	settle(app)
 	expect(app:has('~"Weighing the parser first. Then the host."')).to_be(true)
 	-- Written: the row has them, the draft has let them go.
+	-- (Forge: its group stays open, the latest.)
 	app:command("thought_written")
-	settle(app)
-	app:click('role:button ~"Thought process"')
 	settle(app)
 	expect(app:has('~"Weighing the parser first. Then the host."')).to_be(true)
 	expect(app:error()).to_be(nil)
@@ -164,9 +160,8 @@ test("a thought that fits shows no button", function()
 	settle(app)
 	app:command("thinking_turn")
 	settle(app)
+	-- (Forge: its group stays open, the latest.)
 	app:command("thought_settles")
-	settle(app)
-	app:click('role:button ~"Thought process"')
 	settle(app)
 	expect(app:has('~"Weighing the parser first."')).to_be(true)
 	expect(show_all(app)).to_be(nil)

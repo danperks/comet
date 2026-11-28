@@ -20,10 +20,11 @@
 --
 -- The keys: ⌘N a new chat, ⌘K the palette, ⌘, settings, ⇧⌘P pin the
 -- session open, ⌘B the sidebar, ⌘R a session's panel, ⌘1–9 the sidebar's
--- sessions, ⌃Tab and ⌃⇧Tab the next and previous, ⌘⇧A archive the one open,
+-- sessions, ⌃Tab and ⌃⇧Tab the next and previous, ⌘W archive the one open
+-- (Forge's: screens/shell/archive_shortcut),
 -- ⌘E its files, ⌘J its terminal, ⌘/ the model picker, ⌘U a wallpaper at
--- random, ⌘W its active
--- tab (while the panel has the keyboard; else the window); ⌘[ and ⌘] back
+-- random, ⇧⌘W its active
+-- tab (while the panel shows one; else the window); ⌘[ and ⌘] back
 -- and forward
 -- (the router's own commands).
 
@@ -40,6 +41,7 @@ local MenuAt = require("@ds/menu_at")
 local prefs = require("@app/screens/settings/prefs")
 local fit = require("@app/screens/shell/fit")
 local keys = require("@app/screens/shell/keys")
+local archive_shortcut = require("@app/screens/shell/archive_shortcut")
 local host = require("@app/screens/settings/host")
 -- (The look chosen, applied as it loads.)
 local appearance = require("@app/screens/shell/appearance")
@@ -63,6 +65,8 @@ for _, module in {
 	"@app/screens/chat",
 	"@app/screens/panel",
 	"@app/screens/files",
+	-- (Forge's: the composer takes the keys as the window comes back.)
+	"@app/screens/shell/activation_focus",
 } do
 	boundary.load(module)
 end
@@ -156,7 +160,7 @@ return function(): Node
 			fit.toggle_panel()
 		end
 	end
-	-- ⌘W closes the visible right panel's active tab first, regardless of
+	-- ⇧⌘W closes the visible right panel's active tab first, regardless of
 	-- keyboard focus, through the same unsaved-file / busy-terminal gate as ×.
 	-- Without a tab to close, close the window.
 	runs["shell.close"] = function()
@@ -241,20 +245,14 @@ return function(): Node
 			(chat.open_model_picker :: any)()
 		end
 	end
-	-- ⌘⇧A: the session open archived (never unarchived; not while its
-	-- agent works, as its menu has it). (⌘A is a field's Select all.)
+	-- ⌘W: the session open archived (never unarchived), the row beside it
+	-- in the sidebar opening in its place (Forge's rules:
+	-- screens/shell/archive_shortcut).
 	runs["shell.archive"] = function()
-		local id = route.current:peek().session
-		if not id then
-			return
-		end
-		for _, c in sessions.now:peek().chats do
-			if c.id == id and c.status ~= "working" then
-				local sidebar: any = boundary.load("@app/screens/shell/sidebar")
-				if sidebar then
-					sidebar.archive(id)
-				end
-			end
+		local id = archive_shortcut.target()
+		local sidebar: any = if id then boundary.load("@app/screens/shell/sidebar") else nil
+		if id and sidebar then
+			sidebar.archive(id, archive_shortcut.successor(sidebar.order:peek(), id))
 		end
 	end
 	-- ⌘1–9: the sidebar's first nine sessions, as it shows them (Zeron's
@@ -375,7 +373,8 @@ return function(): Node
 	end
 	-- Whether settings shows, over the whole window.
 	local function in_settings(): boolean
-		return route.current:get().name == "settings"
+		-- (Forge: or the Machines page, which stands where they do.)
+		return route.over(route.current:get().name)
 	end
 	-- Leaving settings (Esc, Back to chats, a step back), its focus goes
 	-- with it: nothing of the chats lights up for having been next.
@@ -655,9 +654,21 @@ return function(): Node
 					end
 					return false
 				end,
-				boundary.screen(boundary.named("shell.boundary.screen.settings"), "@app/screens/shell/settings", function(settings): Node
-					return settings.View()
-				end),
+				-- Forge (machines): the Machines page stands here too, in settings'
+				-- place (screens/machines), built as it shows.
+				ui.show(
+					function(): boolean
+						return route.current:get().name == "machines"
+					end,
+					function(): Node
+						return boundary.screen(boundary.named("forge.machines.title"), "@app/screens/machines", function(machines): Node
+							return machines.View()
+						end)
+					end,
+					boundary.screen(boundary.named("shell.boundary.screen.settings"), "@app/screens/shell/settings", function(settings): Node
+						return settings.View()
+					end)
+				),
 			}
 		),
 		-- What's said for a moment (a plugin's toast, a notice): over

@@ -55,6 +55,8 @@ local locale = require("@self/locale")
 -- A session's row, its corner, its group's header and pager: shared with
 -- every other list of sessions (the panel home's).
 local SessionRow = require("@self/session_row")
+local ForgeBuckets = require("@self/forge_buckets")
+local ForgeView = require("@self/forge_view")
 local People = require("@self/people")
 local EditorMenu = require("@self/editor_menu")
 
@@ -92,6 +94,11 @@ export type Session = {
 	rank: number?,
 	-- An archived one's project, by its id (the rest are under theirs).
 	project: string?,
+	-- Forge (draft chats): no session yet but a new chat typed and left,
+	-- listed among them: its lead is a pen, its corner discards it
+	-- (`on_archive`, told its id), and it isn't renamed, dragged or given a
+	-- card.
+	draft: boolean?,
 }
 export type PullRequest = { number: number, state: ("open" | "merged" | "closed" | "draft")?, title: string? }
 -- (`src`: its own artwork, a picture chosen for it or its favicon, in place
@@ -136,6 +143,19 @@ export type Details = {
 	-- sessions in a state (working, asking, done unseen: those whose corner
 	-- shows a glyph), each leaving as it settles. On unless the caller says.
 	keep_active: State<boolean>?,
+	-- Forge (sidebar-location): Location as two switches, where the caller
+	-- has them: a row's location line names its project (Workspace), its
+	-- device (Machine), both or neither. They take `location`'s place in
+	-- the view menu; the rows read them through ds/forge_view.
+	forge_workspace: State<boolean>?,
+	forge_machine: State<boolean>?,
+	-- Forge (sidebar-activity): how long ago a session moved, in its row's
+	-- corner ("Last active"), where the caller has it. The rows read it
+	-- through ds/forge_view.
+	forge_activity: State<boolean>?,
+	-- Forge (sidebar-status-dot): a row's state as a small mark beside its
+	-- time ("Status dot"), where the caller has it; ds/forge_view again.
+	forge_status_dot: State<boolean>?,
 }
 -- How grouped sessions are ordered (Zeron's Sort): the most recently
 -- updated first, or the most recently made. (Pinned and sections keep the
@@ -214,6 +234,10 @@ export type Props = {
 	pages: State<{ any }>?,
 	on_page: ((page: any) -> ())?,
 	on_archive: ((id: string) -> ())?,
+	-- A session's row clicked with the middle button, or another beyond the
+	-- primary and secondary (never one on the Archived shelf, nor a
+	-- flyout's): the row takes it from whatever is under the sidebar.
+	on_session_aux_click: ((id: string, e: any) -> ())?,
 	-- The Activity view: on, one list of what needs you (each session by its
 	-- `rank`, those on a `shelf` left out), pinned above it, and at its foot
 	-- its shelves, folded until opened: Working, Asleep (as the sessions say)
@@ -230,6 +254,9 @@ export type Props = {
 	-- while they're open.
 	on_settings: (() -> ())?,
 	settings_open: (() -> boolean)?,
+	-- Forge (machines): a button of the caller's beside settings' (the
+	-- Machines page's), made at settings' size and showing as it does.
+	forge_foot: ((size: number, opacity: any) -> Node)?,
 	-- How its view stands, kept by the caller so a sidebar made again (the
 	-- scripts reloaded, its module replaced) comes back as it was: where its
 	-- list is scrolled, and what's folded (sections, groups, Pinned).
@@ -934,6 +961,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		ref: Ref?,
 		-- A press on it, with its count (a double click's second is 2).
 		on_press: ((e: PointerEvent) -> ())?,
+		-- A click of the middle button on it, or another extra one.
+		on_aux_click: ((e: any) -> ())?,
 	}
 	local function row(r: Row): Node
 		local hovered = r.hovered or ui.use_state(false)
@@ -1105,6 +1134,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			shrink = 0,
 			ref = r.ref,
 			on_press = r.on_press,
+			on_aux_click = r.on_aux_click,
 			body,
 			ui.show(narrow, if type(name) == "function" then ui.presence(name, tip) else tip(name)),
 		}
@@ -1293,7 +1323,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		if not in_flyout then
 			local was = false
 			ui.effect(function()
-				local on = hovered:get() and not railed()
+				local on = hovered:get() and not railed() and not s.draft
 				if on and not was then
 					card_rest(s.id, card_ref)
 				elseif was and not on then
@@ -1312,11 +1342,34 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		-- Regular's second line: where it runs, and on what (its branch's
 		-- glyph leading while the branch shows).
-		local second = SessionRow.second_line(function(): string
-			return detail(cur(), by_here:get())
-		end, function(): boolean
-			return details.branch:get() and cur().branch ~= nil
-		end, second_line, fades)
+		-- Forge (sidebar-project-icon): while that line names its project,
+		-- the project's icon stands by the name there, small, and not
+		-- before the title.
+		local forge_p = project_of(s.id)
+		local function forge_icon_by_name(): boolean
+			return forge_p ~= nil
+				and details.project_icon:get()
+				and ForgeView.icon_by_name(compact:get(), details.location:get(), not SessionRow.groups_by(by_here:get(), "project"))
+		end
+		local second = SessionRow.second_line(
+			function(): string
+				return detail(cur(), by_here:get())
+			end,
+			function(): boolean
+				return details.branch:get() and cur().branch ~= nil
+			end,
+			second_line,
+			fades,
+			if forge_p
+				then if forge_p.icon
+					then Tile { inside = Icon { name = forge_p.icon, size = 8 }, size = ForgeView.ICON_BY_NAME }
+					else (function(): Node
+						local hue, src, emoji = look(forge_p)
+						return Tile { label = forge_p.name, hue = hue, src = src, emoji = emoji, size = ForgeView.ICON_BY_NAME, project = forge_p.id }
+					end)()
+				else nil,
+			forge_icon_by_name
+		)
 		-- Whether it's open, and whether it can be picked out with others (in
 		-- the list itself, off the shelf) and is.
 		-- (Every chat of the split showing is open too.)
@@ -1324,7 +1377,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			return selected:get() == s.id or in_split(s.id)
 		end
 		local function markable(): boolean
-			return marked ~= nil and not in_flyout and not on_shelf:get()
+			return marked ~= nil and not in_flyout and not on_shelf:get() and not s.draft
 		end
 		local function picked(): boolean
 			return markable() and is_marked(s.id)
@@ -1404,8 +1457,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		)
 		-- Its project's tile beside its title, while its list isn't grouped by
 		-- project (made again only for another project).
+		-- (Forge: unless it stands by its name on the second line.)
 		local function tiled(): string?
-			if not details.project_icon:get() or SessionRow.groups_by(by_here:get(), "project") then
+			if not details.project_icon:get() or SessionRow.groups_by(by_here:get(), "project") or forge_icon_by_name() then
 				return nil
 			end
 			local p = project_of(s.id)
@@ -1454,10 +1508,17 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					-- (Once the click is over, as Zeron's starts on the second
 					-- click: nothing of the press left to take focus back.)
 					-- (⇧ held, it's picked out, however many clicks.)
-					if e.clicks == 2 and not e.shift and props.on_rename then
+					if e.clicks == 2 and not e.shift and props.on_rename and not s.draft then
 						ui.after(0, function()
 							session_renaming:set(s.id)
 						end)
+					end
+				end,
+			on_aux_click = if in_flyout or not props.on_session_aux_click
+				then nil
+				else function(e: any)
+					if not on_shelf:peek() then
+						(props.on_session_aux_click :: any)(s.id, e)
 					end
 				end,
 			name = function(): string
@@ -1481,7 +1542,15 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			end,
 			wide = in_flyout,
 			hovered = hovered,
-			lead = if in_flyout then agent(s, strong, cur) else session_glyph(s, strong, cur),
+			lead = if s.draft
+				then ui.div {
+					opacity = function(): number
+						return if strong() then 0.9 else 0.5
+					end,
+					Icon { name = "pen", size = 14 },
+				}
+				elseif in_flyout then agent(s, strong, cur)
+				else session_glyph(s, strong, cur),
 			words = ui.column {
 				w_full = true,
 				gap = "$zeron.space.hair",
@@ -1509,11 +1578,15 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 								end)
 							end,
 							function(): Node
-								return corner("ds.sidebar.archive", "archive-minimalistic", function()
-									if props.on_archive then
-										props.on_archive(s.id)
+								return corner(
+									if s.draft then "ds.sidebar.discard_draft" else "ds.sidebar.archive",
+									if s.draft then "trash-bin-minimalistic" else "archive-minimalistic",
+									function()
+										if props.on_archive then
+											props.on_archive(s.id)
+										end
 									end
-								end)
+								)
 							end
 						),
 					}
@@ -1608,8 +1681,8 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				grab_dy = e.local_y
 			end,
 			on_drag = function(): any
-				-- (Archived: it stays on its shelf.)
-				if on_shelf:peek() then
+				-- (Archived: it stays on its shelf. Forge: a draft stays put.)
+				if on_shelf:peek() or s.draft then
 					return nil
 				end
 				local from = if list_now then list_now() else list :: string
@@ -1857,6 +1930,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		-- A project's that has never had a session (its `unused`), at the top
 		-- level: listed with the rest, unless the empty projects are off.
 		unused: boolean?,
+		-- (Forge: a bucket's, ds/forge_buckets. All its sessions show: no
+		-- "Show N more".)
+		whole: boolean?,
 	}
 	-- How long ago a session moved, in seconds (its `time`: a time, or as
 	-- it reads: "now", "5m", "3h", "1d", "2w"), for the most recent first.
@@ -1936,6 +2012,43 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 			-- (A device the sessions don't name is nowhere a chat can start.)
 			local outer_device = if outer and outer.device and outer.device ~= UNKNOWN then outer.device else nil
 			local groups: { Group } = {}
+			-- Forge (sidebar-buckets): Last updated, Created and Status file
+			-- the sessions under buckets (ds/forge_buckets), in the buckets'
+			-- own order, the view's sort ordering each one's rows; an empty
+			-- bucket isn't there.
+			if ForgeBuckets.is(level) then
+				ForgeBuckets.today()
+				local now = os.time()
+				local filed: { [string]: { Session } } = {}
+				for _, s in ordered(everything, placed) do
+					if subset ~= nil and not subset[s.id] then
+						continue
+					end
+					local function at(made: boolean): number?
+						local a = age(s, made)
+						return if a == math.huge then nil else now - a
+					end
+					local bucket = ForgeBuckets.of(level, { status = s.status, updated = at(false), created = at(true) }, now)
+					filed[bucket] = filed[bucket] or {}
+					table.insert(filed[bucket], s)
+				end
+				for _, bucket in ForgeBuckets.ORDER[level] do
+					local mine = filed[bucket]
+					if mine then
+						local key = `{prefix}{ForgeBuckets.key(level, bucket)}`
+						table.insert(groups, {
+							key = key,
+							name = bucket,
+							sessions = mine,
+							whole = true,
+							tile = function(hidden: () -> boolean, live: Sessions?): Node
+								return group_tile(QUIET, Icon { name = ForgeBuckets.icon(bucket) :: Icon.Name, size = 12 }, live or mine, hidden)
+							end,
+						})
+					end
+				end
+				return groups
+			end
 			if level == "project" then
 				for _, p in ix.projects do
 					local mine: { Session } = {}
@@ -2030,6 +2143,9 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 					g.children = level_groups(levels[2], subset, `{g.key}/`, g)
 				end
 			end
+			if ForgeBuckets.is(levels[1]) then
+				return groups, "ds.sidebar.sessions"
+			end
 			return groups, if levels[1] == "project" then "ds.sidebar.projects" else "ds.sidebar.devices"
 		end
 		local groups: { Group } = {}
@@ -2074,6 +2190,11 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 	-- and by device, the sessions with none's) in the locale's words; the
 	-- rest their project's or device's own.
 	local function named(key: string, name: string): string
+		-- (Forge: a bucket's, in the locale's words too.)
+		local bucket = ForgeBuckets.label(key)
+		if bucket then
+			return locale.s(bucket)
+		end
 		if key == "all" then
 			return locale.s("ds.sidebar.sessions")
 		elseif key == `device:{UNKNOWN}` or string.sub(key, -#`/device:{UNKNOWN}`) == `/device:{UNKNOWN}` then
@@ -3019,6 +3140,13 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 		end
 		local gf = groups_fold()
 		local count = if by == "none" then #listed(gs[1].sessions) else #gs + #empties
+		-- (Forge: buckets are no things of their own to count; the sessions.)
+		if ForgeBuckets.is(by) then
+			count = 0
+			for _, g in gs do
+				count += #listed(g.sessions)
+			end
+		end
 		add({ kind = "title", key = "title:groups", place = "regular", chain = {}, title = title, n = count, fold = groups_fold, open = groups_open, base = title_h })
 		if gf.present then
 			-- A group's header, then what's under it: its sessions (its first
@@ -3124,7 +3252,7 @@ local places: State<Places> = props.places or ui.use_state({ pinned = pinned_ids
 				local within: { [string]: boolean } = {}
 				local past = 0
 				for i, sess in all do
-					if i <= GROUP_FIRST or sess.id == open_id or peeks(sess) then
+					if g.whole or i <= GROUP_FIRST or sess.id == open_id or peeks(sess) then
 						within[sess.id] = true
 					else
 						past += 1
@@ -4502,7 +4630,8 @@ fn layer(input:LayerInput)->vec4<f32> {
 			on_click = props.on_user,
 			selected = props.user_open,
 			-- (Room for settings' button beside it, and the list's gap.)
-			less = if props.on_settings then SLOT + ((ui.theme.get("zeron.list.gap") :: number?) or 2) else nil,
+			-- (Forge: and for the caller's button beside that.)
+			less = if props.on_settings then (SLOT + ((ui.theme.get("zeron.list.gap") :: number?) or 2)) * (if props.forge_foot then 2 else 1) else nil,
 			-- Your avatar: a gradient of your own, from your id (another
 			-- account, another avatar).
 			lead = ui.presence(function(): string
@@ -4537,6 +4666,7 @@ fn layer(input:LayerInput)->vec4<f32> {
 				gap = "$zeron.list.gap",
 				items = "center",
 				you,
+				if props.forge_foot then props.forge_foot(SLOT, shown_wide) else nil,
 				ToggleButton {
 					on = on,
 					-- (ToggleButton's label is its tooltip: a string.)
@@ -4779,6 +4909,11 @@ fn layer(input:LayerInput)->vec4<f32> {
 		{ value = "device", label = "ds.sidebar.view.by_device", icon = "laptop" },
 		{ value = "none", label = "ds.sidebar.view.none", icon = "list" },
 	}
+	local FORGE_BUCKETS: { { value: string, label: string, icon: Icon.Name } } = {
+		{ value = "updated", label = "ds.sidebar.view.last_updated", icon = "clock-circle" },
+		{ value = "created", label = "ds.sidebar.view.created", icon = "calendar" },
+		{ value = "status", label = "ds.sidebar.view.forge_status", icon = "checklist" },
+	}
 	local SORT: { { value: Sort, label: string, icon: Icon.Name } } = {
 		{ value = "updated", label = "ds.sidebar.view.last_updated", icon = "clock-circle" },
 		{ value = "created", label = "ds.sidebar.view.created", icon = "calendar" },
@@ -4790,6 +4925,22 @@ fn layer(input:LayerInput)->vec4<f32> {
 		{ key = "project_icon", label = "ds.sidebar.view.project_icon", icon = "project-default" },
 		{ key = "location", label = "ds.sidebar.view.location", icon = "remote-server" },
 	}
+	-- Forge (sidebar-location): Workspace and Machine, where Location was.
+	if details.forge_workspace and details.forge_machine then
+		for i, d in SHOW do
+			if d.key == "location" then
+				table.remove(SHOW, i)
+				table.insert(SHOW, i, { key = "forge_machine", label = "ds.sidebar.view.forge_machine", icon = "monitor" })
+				table.insert(SHOW, i, { key = "forge_workspace", label = "ds.sidebar.view.forge_workspace", icon = "folder-with-files" })
+				break
+			end
+		end
+	end
+	-- Forge (sidebar-activity): the corner's time. (Named apart from the
+	-- Activity view.)
+	if details.forge_activity then
+		table.insert(SHOW, { key = "forge_activity", label = "ds.sidebar.view.forge_activity", icon = "clock-circle" })
+	end
 	if (details :: any).keep_active then
 		table.insert(SHOW, { key = "keep_active", label = "ds.sidebar.view.keep_active", icon = "bell" })
 	end
@@ -5037,6 +5188,38 @@ fn layer(input:LayerInput)->vec4<f32> {
 					)
 				end
 			end
+			-- Forge (sidebar-buckets): Last updated, Created, Status. Each a
+			-- choice, in the levels' place. Chosen from another grouping, Last
+			-- updated opens on Today and Yesterday, the Archived shelf folded
+			-- (at once: the list is drawn again); chosen again, what's open
+			-- stays as it is.
+			for _, o in FORGE_BUCKETS do
+				table.insert(
+					organize_rows,
+					Menu.Row { id = `sidebar-forge-organize-{o.value}`, icon = o.icon, label = locale.s(o.label), disabled = act, checked = function(): boolean
+						return levels()[1] == o.value
+					end, on_click = function()
+						if SessionRow.levels(organize:peek())[1] == o.value then
+							return
+						end
+						ui.batch(function()
+							local shut: { Fold } = {}
+							for _, key in ForgeBuckets.folded_at_first(o.value) do
+								table.insert(shut, group_fold(key))
+							end
+							if ForgeBuckets.archived_folded(o.value) then
+								table.insert(shut, archived_fold())
+							end
+							for _, f in shut do
+								f.write(false)
+								f.h, f.o, f.present = still(0), still(0), false
+							end
+							organize:set({ o.value })
+							shape:set(shape:peek() + 1)
+						end)
+					end }
+				)
+			end
 			local sort_rows: { Node } = { heading = locale.s("ds.sidebar.view.sort") } :: any
 			for _, o in SORT do
 				table.insert(
@@ -5115,6 +5298,17 @@ fn layer(input:LayerInput)->vec4<f32> {
 						active = {},
 						trail = { Switch { value = compact, label = locale.s("ds.sidebar.view.compact") } },
 					},
+					-- Forge (sidebar-status-dot): its switch, as Compact's.
+					if details.forge_status_dot
+						then Menu.Row {
+							id = "sidebar-forge-status-dot",
+							label = locale.s("ds.sidebar.view.forge_status_dot"),
+							cursor = "default",
+							hover = {},
+							active = {},
+							trail = { Switch { value = details.forge_status_dot, label = locale.s("ds.sidebar.view.forge_status_dot") } },
+						}
+						else nil,
 					Menu.Row {
 						icon = "plus",
 						label = locale.s("ds.sidebar.view.create_section"),

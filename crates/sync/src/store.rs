@@ -29,6 +29,10 @@ pub enum StoreError {
     Sqlite(rusqlite::Error),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// An incremental update was appended for a doc with no snapshot row to
+    /// build on (the caller must write a snapshot first).
+    #[error("no snapshot row for {0}")]
+    MissingSnapshot(String),
 }
 
 impl From<rusqlite::Error> for StoreError {
@@ -96,6 +100,45 @@ const MIGRATIONS: &[&str] = &[
     CREATE TABLE sync_job_clock (id INTEGER PRIMARY KEY CHECK(id=1), value INTEGER NOT NULL) STRICT;
     INSERT INTO sync_job_clock VALUES (1,0);",
     "ALTER TABLE chat_sync_jobs ADD COLUMN cursor TEXT NOT NULL DEFAULT '';",
+    // Opening-tail cache: last messages as JSON, stamped with a fingerprint of
+    // the snapshot bytes. A mismatch drops the row; it never paints alone.
+    "CREATE TABLE opening_tails (
+        doc_id TEXT PRIMARY KEY,
+        stamp TEXT NOT NULL,
+        payload BLOB NOT NULL
+     ) STRICT;",
+    // v8 — incremental persistence: Loro updates appended on top of a doc's
+    // `snapshots` row (each ~100 B per streamed commit vs. a multi-MB
+    // snapshot rewrite). Replayed in `ordinal` order after the snapshot;
+    // `cursor` is the chat2 cursor as of that update, so the newest row's
+    // cursor supersedes the snapshot row's. Every snapshot write for the doc
+    // clears its log in the same transaction (compaction). Plain rowid, no
+    // AUTOINCREMENT: order only matters within one doc, and a fresh rowid is
+    // always above every surviving row's.
+    "CREATE TABLE snapshot_updates (
+        ordinal INTEGER PRIMARY KEY,
+        doc_id TEXT NOT NULL,
+        bytes BLOB NOT NULL,
+        cursor INTEGER NOT NULL,
+        saved_at INTEGER NOT NULL
+     ) STRICT;
+     CREATE INDEX snapshot_updates_doc ON snapshot_updates(doc_id, ordinal);",
+    // v9 — per-row registry replica (`registry_store.rs`): one row per registry
+    // row, written only when it changes, plus the doc's meta document.
+    // `archived` marks chat rows whose chat stays cold on load.
+    "CREATE TABLE registry_rows (
+        kind     TEXT NOT NULL,
+        id       TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        body     BLOB NOT NULL,
+        PRIMARY KEY (kind, id)
+     ) STRICT;
+     CREATE TABLE registry_meta (
+        id   INTEGER PRIMARY KEY CHECK (id = 1),
+        body BLOB NOT NULL
+     ) STRICT;",
+    // Upstream's migrations from here, after Forge's three: stores in the
+    // fleet are already at version 9. Each is safe to run on any store.
     // Updates that came by relay, until a saved snapshot holds them. Nothing on
     // the edge can give these back to a device that crashes before saving.
     "CREATE TABLE IF NOT EXISTS chat_inbox (
@@ -155,7 +198,55 @@ const MIGRATIONS: &[&str] = &[
         seq INTEGER NOT NULL
      ) STRICT;
      CREATE INDEX IF NOT EXISTS row_deltas_doc ON row_deltas(doc_id,ordinal);",
+    // Forge's tables again, for a store an upstream build migrated: its
+    // versions 7 to 12 are the six entries above, so it skipped Forge's 7 to 9.
+    "CREATE TABLE IF NOT EXISTS opening_tails (
+        doc_id TEXT PRIMARY KEY,
+        stamp TEXT NOT NULL,
+        payload BLOB NOT NULL
+     ) STRICT;
+     CREATE TABLE IF NOT EXISTS snapshot_updates (
+        ordinal INTEGER PRIMARY KEY,
+        doc_id TEXT NOT NULL,
+        bytes BLOB NOT NULL,
+        cursor INTEGER NOT NULL,
+        saved_at INTEGER NOT NULL
+     ) STRICT;
+     CREATE INDEX IF NOT EXISTS snapshot_updates_doc ON snapshot_updates(doc_id, ordinal);
+     CREATE TABLE IF NOT EXISTS registry_rows (
+        kind     TEXT NOT NULL,
+        id       TEXT NOT NULL,
+        archived INTEGER NOT NULL DEFAULT 0,
+        body     BLOB NOT NULL,
+        PRIMARY KEY (kind, id)
+     ) STRICT;
+     CREATE TABLE IF NOT EXISTS registry_meta (
+        id   INTEGER PRIMARY KEY CHECK (id = 1),
+        body BLOB NOT NULL
+     ) STRICT;",
 ];
+
+/// A logged incremental update ([`DocsStore::append_snapshot_update`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SnapshotUpdate {
+    /// Loro update bytes (`ExportMode::updates(since)`); may be empty for a
+    /// cursor-only advance.
+    pub bytes: Vec<u8>,
+    /// chat2 room cursor as of this update.
+    pub cursor: u64,
+}
+
+/// Where a chat's local copy stands, read from metadata alone (no blob):
+/// the verified cursor its snapshot plus logged updates have reached.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatCursor {
+    pub doc_id: String,
+    /// Last chat2 seq applied on disk (the newest logged cursor, else the
+    /// snapshot row's).
+    pub cursor: u64,
+    pub log_rows: u64,
+    pub log_bytes: u64,
+}
 
 const STORE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
@@ -690,6 +781,145 @@ impl DocsStore {
         token
     }
 
+    /// Fingerprint of snapshot bytes. Cheap (ends only) and changes when the
+    /// blob does, including same-length rewrites.
+    pub fn snapshot_stamp(bytes: &[u8]) -> String {
+        fn hex16(chunk: &[u8]) -> String {
+            chunk.iter().map(|b| format!("{b:02x}")).collect()
+        }
+        let head = hex16(&bytes[..bytes.len().min(16)]);
+        let tail = if bytes.len() > 16 {
+            hex16(&bytes[bytes.len() - 16..])
+        } else {
+            String::new()
+        };
+        format!("{}:{head}:{tail}", bytes.len())
+    }
+
+    /// Persist the opening tail for `doc_id` only when `stamp` is the stamp of
+    /// the snapshot currently stored. Returns false when the snapshot moved.
+    pub fn save_opening_tail(
+        &self,
+        doc_id: &str,
+        stamp: &str,
+        payload: &[u8],
+    ) -> Result<bool, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let current: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT bytes FROM snapshots WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(bytes) = current else {
+                return Ok(false);
+            };
+            if Self::snapshot_stamp(&bytes) != stamp {
+                return Ok(false);
+            }
+            conn.execute(
+                "INSERT INTO opening_tails (doc_id, stamp, payload) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(doc_id) DO UPDATE SET stamp = excluded.stamp, payload = excluded.payload",
+                params![doc_id, stamp, payload],
+            )?;
+            Ok(true)
+        })
+    }
+
+    /// Tail payload when its stamp still matches the stored snapshot.
+    pub fn load_opening_tail(&self, doc_id: &str) -> Result<Option<Vec<u8>>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let row: Option<(Vec<u8>, String)> = conn
+                .query_row(
+                    "SELECT bytes, (SELECT stamp FROM opening_tails WHERE doc_id = ?1) FROM snapshots WHERE doc_id = ?1",
+                    params![doc_id],
+                    |row| Ok((row.get(0)?, row.get::<_, Option<String>>(1)?.unwrap_or_default())),
+                )
+                .optional()?;
+            let Some((bytes, stamp)) = row else {
+                return Ok(None);
+            };
+            if stamp.is_empty() || stamp != Self::snapshot_stamp(&bytes) {
+                return Ok(None);
+            }
+            conn.query_row(
+                "SELECT payload FROM opening_tails WHERE doc_id = ?1 AND stamp = ?2",
+                params![doc_id, stamp],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+    }
+
+    /// Newest chat snapshots, skipping subagent docs and every id that is
+    /// not a chat ([`crate::is_chat_doc_id`]): canvas page bodies
+    /// (`canvas/…`, owned by the canvas host), the registry doc
+    /// (`registry1`, owned by the workspace host) and `{chat}.pre-chat2`
+    /// rollback copies. Used to prewarm chat opens, so a row here WILL be
+    /// opened as a chat: opening a rollback copy ran the chat2 adopt over
+    /// it, saved `{id}.pre-chat2.pre-chat2`, and dialled a room the edge
+    /// 404s forever (`registry1.pre-chat2…`, 2026-11-06).
+    pub fn recent_snapshot_ids(&self, limit: usize) -> Result<Vec<String>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT doc_id FROM snapshots
+                 WHERE instr(doc_id, '--sub--') = 0
+                 ORDER BY saved_at DESC",
+            )?;
+            let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+            let mut ids = Vec::with_capacity(limit);
+            for row in rows {
+                let id = row?;
+                if crate::is_chat_doc_id(&id) {
+                    ids.push(id);
+                    if ids.len() == limit {
+                        break;
+                    }
+                }
+            }
+            Ok(ids)
+        })
+    }
+
+    /// Boot cleanup for the `registry1.pre-chat2[.pre-chat2…]` chain: rows a
+    /// chat open of the registry's rollback copy minted (one more level per
+    /// boot) and then kept syncing as chats. The registry re-syncs from its
+    /// own room, so nothing here is a transcript. Narrow by design: real
+    /// chats' `{chat}.pre-chat2` rollback copies stay. Returns the number of
+    /// snapshot rows removed.
+    pub fn purge_registry_rollback_chain(&self) -> Result<usize, StoreError> {
+        store_blocking(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let pattern = "registry1.pre-chat2%";
+            let removed = tx.execute(
+                "DELETE FROM snapshots WHERE doc_id LIKE ?1",
+                params![pattern],
+            )?;
+            // Per-doc sync state the chat open left behind; without this the
+            // outbox keeps the ids in durable sync discovery.
+            for table in [
+                "snapshot_updates",
+                "chat_outbox",
+                "chat_outbox_initialized",
+                "chat_sync_jobs",
+                "opening_tails",
+            ] {
+                tx.execute(
+                    &format!("DELETE FROM {table} WHERE doc_id LIKE ?1"),
+                    params![pattern],
+                )?;
+            }
+            tx.commit()?;
+            Ok(removed)
+        })
+    }
+
     /// Save (upsert) the snapshot for `doc_id`.
     pub fn save_snapshot(&self, doc_id: &str, bytes: &[u8]) -> Result<(), StoreError> {
         store_blocking(|| self.save_snapshot_blocking(doc_id, bytes))
@@ -806,15 +1036,135 @@ impl DocsStore {
              ON CONFLICT(doc_id) DO UPDATE SET bytes = excluded.bytes, saved_at = excluded.saved_at",
             params![doc_id, bytes, saved_at],
         )?;
+        clear_snapshot_updates(&tx, doc_id)?;
         self.replace_base(&tx, doc_id)?;
         self.invalidate_failed_publication(&tx, doc_id)?;
         tx.commit()?;
         Ok(self.new_base(doc_id, saved_at))
     }
 
+    /// Append the Loro update since the last persisted version on top of
+    /// `doc_id`'s snapshot row, with the chat2 cursor as of that update. One
+    /// transaction: a kill mid-append leaves either the whole row or nothing.
+    /// Fails with [`StoreError::MissingSnapshot`] when there is no snapshot
+    /// row to build on.
+    pub fn append_snapshot_update(
+        &self,
+        doc_id: &str,
+        bytes: &[u8],
+        cursor: u64,
+    ) -> Result<(), StoreError> {
+        store_blocking(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let has_base = tx
+                .query_row(
+                    "SELECT 1 FROM snapshots WHERE doc_id = ?1",
+                    params![doc_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !has_base {
+                return Err(StoreError::MissingSnapshot(doc_id.to_owned()));
+            }
+            tx.execute(
+                "INSERT INTO snapshot_updates (doc_id, bytes, cursor, saved_at) VALUES (?1, ?2, ?3, ?4)",
+                params![doc_id, bytes, cursor as i64, now_ms()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// [`Self::append_snapshot_update`] for several `(bytes, cursor)` rows in
+    /// one transaction (a stale chat's fetched tail): all land or none do.
+    /// Cursors must ascend. No-op for an empty batch.
+    pub fn append_snapshot_updates(
+        &self,
+        doc_id: &str,
+        updates: &[(Vec<u8>, u64)],
+    ) -> Result<(), StoreError> {
+        if updates.is_empty() {
+            return Ok(());
+        }
+        store_blocking(|| {
+            let mut conn = self.conn();
+            let tx = conn.transaction()?;
+            let has_base = tx
+                .query_row(
+                    "SELECT 1 FROM snapshots WHERE doc_id = ?1",
+                    params![doc_id],
+                    |_| Ok(()),
+                )
+                .optional()?
+                .is_some();
+            if !has_base {
+                return Err(StoreError::MissingSnapshot(doc_id.to_owned()));
+            }
+            let now = now_ms();
+            for (bytes, cursor) in updates {
+                tx.execute(
+                    "INSERT INTO snapshot_updates (doc_id, bytes, cursor, saved_at) VALUES (?1, ?2, ?3, ?4)",
+                    params![doc_id, bytes, *cursor as i64, now],
+                )?;
+            }
+            tx.commit()?;
+            Ok(())
+        })
+    }
+
+    /// Every doc with a verified cursor at epoch >= `min_epoch`, with where
+    /// its snapshot plus log stand — metadata only, no blob is read. The
+    /// staleness input for catching chats up without opening them.
+    pub fn chat_cursors(&self, min_epoch: u32) -> Result<Vec<ChatCursor>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT s.doc_id, COALESCE(MAX(u.cursor), s.cursor, 0), COUNT(u.ordinal),
+                        COALESCE(SUM(LENGTH(u.bytes)), 0)
+                 FROM snapshots s LEFT JOIN snapshot_updates u ON u.doc_id = s.doc_id
+                 WHERE s.cursor_verified = 1 AND COALESCE(s.epoch, 0) >= ?1
+                 GROUP BY s.doc_id",
+            )?;
+            let rows = stmt.query_map(params![min_epoch as i64], |row| {
+                Ok(ChatCursor {
+                    doc_id: row.get(0)?,
+                    cursor: row.get::<_, i64>(1)? as u64,
+                    log_rows: row.get::<_, i64>(2)? as u64,
+                    log_bytes: row.get::<_, i64>(3)? as u64,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        })
+    }
+
+    /// Logged updates for `doc_id`, oldest first — import them after the
+    /// snapshot from [`Self::load_snapshot_with_cursor`]. Empty for docs that
+    /// only ever had whole-snapshot saves (pre-v8 rows load unchanged).
+    pub fn load_snapshot_updates(&self, doc_id: &str) -> Result<Vec<SnapshotUpdate>, StoreError> {
+        store_blocking(|| {
+            let conn = self.conn();
+            let mut stmt = conn.prepare(
+                "SELECT bytes, cursor FROM snapshot_updates WHERE doc_id = ?1 ORDER BY ordinal",
+            )?;
+            let rows = stmt.query_map(params![doc_id], |row| {
+                Ok(SnapshotUpdate {
+                    bytes: row.get(0)?,
+                    cursor: row.get::<_, i64>(1)? as u64,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(StoreError::from)
+        })
+    }
+
     /// Save the snapshot together with its chat2 room cursor and doc epoch —
     /// ONE transaction, so bytes and cursor can never disagree (the C2 rule;
-    /// a divergent pair is exactly the restored-backup redownload bug).
+    /// a divergent pair is exactly the restored-backup redownload bug). Any
+    /// logged incremental updates for the doc are dropped in the same
+    /// transaction: the new snapshot supersedes them.
     pub fn save_snapshot_with_cursor(
         &self,
         doc_id: &str,
@@ -841,6 +1191,7 @@ impl DocsStore {
                  cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 0",
             params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
         )?;
+        clear_snapshot_updates(&tx, doc_id)?;
         self.replace_base(&tx, doc_id)?;
         self.invalidate_failed_publication(&tx, doc_id)?;
         tx.commit()?;
@@ -848,6 +1199,10 @@ impl DocsStore {
         Ok(())
     }
 
+    /// [`Self::save_snapshot_with_cursor`] by the causal-aware persister: the
+    /// cursor is trusted on load. This is also the compaction write for the
+    /// incremental log ([`Self::append_snapshot_update`]) — snapshot in,
+    /// logged updates out, atomically.
     pub fn save_verified_snapshot_with_cursor(
         &self,
         doc_id: &str,
@@ -877,6 +1232,7 @@ impl DocsStore {
                  cursor = excluded.cursor, epoch = excluded.epoch, cursor_verified = 1",
             params![doc_id, bytes, saved_at, cursor as i64, epoch as i64],
         )?;
+        clear_snapshot_updates(&tx, doc_id)?;
         self.replace_base(&tx, doc_id)?;
         self.invalidate_failed_publication(&tx, doc_id)?;
         tx.commit()?;
@@ -1101,6 +1457,7 @@ impl DocsStore {
         let mut conn = self.conn();
         let tx = conn.transaction()?;
         tx.execute("DELETE FROM snapshots WHERE doc_id = ?1", params![doc_id])?;
+        clear_snapshot_updates(&tx, doc_id)?;
         self.replace_base(&tx, doc_id)?;
         tx.execute("DELETE FROM chat_outbox WHERE doc_id = ?1", params![doc_id])?;
         tx.execute(
@@ -1265,6 +1622,17 @@ impl DocsStore {
         // connection itself is still usable.
         self.conn.lock().unwrap_or_else(PoisonError::into_inner)
     }
+}
+
+/// Drop a doc's incremental log inside the transaction that writes (or
+/// removes) its snapshot row — the log is only meaningful relative to the
+/// snapshot it was appended to.
+fn clear_snapshot_updates(tx: &rusqlite::Transaction<'_>, doc_id: &str) -> Result<(), StoreError> {
+    tx.execute(
+        "DELETE FROM snapshot_updates WHERE doc_id = ?1",
+        params![doc_id],
+    )?;
+    Ok(())
 }
 
 /// One saved delta row.
@@ -1694,10 +2062,11 @@ mod tests {
                 let store = DocsStore::open(dir.path()).unwrap();
                 store.save_verified_snapshot_with_cursor("chat", &base_bytes, 10, 2).unwrap();
                 let conn = store.conn();
+                // (The three after the table's, and Forge's tables again.)
                 conn.execute_batch(&format!(
                     "DROP TABLE snapshot_deltas;
                      CREATE TABLE snapshot_deltas ({columns}) STRICT;
-                     DELETE FROM schema_migrations WHERE version > (SELECT MAX(version) - 3 FROM schema_migrations);"
+                     DELETE FROM schema_migrations WHERE version > (SELECT MAX(version) - 4 FROM schema_migrations);"
                 ))
                 .unwrap();
                 let fields = match shape {
@@ -1921,6 +2290,62 @@ mod tests {
     }
 
     #[test]
+    fn snapshot_updates_append_in_order_and_every_snapshot_write_clears_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert!(matches!(
+            store.append_snapshot_update("chat", b"orphan", 1),
+            Err(StoreError::MissingSnapshot(_))
+        ));
+        store
+            .save_verified_snapshot_with_cursor("chat", b"base", 10, 2)
+            .unwrap();
+        store.append_snapshot_update("chat", b"u1", 11).unwrap();
+        store.append_snapshot_update("chat", b"", 12).unwrap();
+        store.append_snapshot_update("other", b"", 0).unwrap_err();
+        store.save_snapshot("other", b"x").unwrap();
+        store.append_snapshot_update("other", b"o1", 1).unwrap();
+        drop(store);
+
+        let store = DocsStore::open(dir.path()).unwrap();
+        assert_eq!(
+            store.load_snapshot_updates("chat").unwrap(),
+            vec![
+                SnapshotUpdate {
+                    bytes: b"u1".to_vec(),
+                    cursor: 11
+                },
+                SnapshotUpdate {
+                    bytes: Vec::new(),
+                    cursor: 12
+                },
+            ]
+        );
+        // The snapshot row is untouched by appends.
+        assert_eq!(
+            store.load_snapshot_with_cursor("chat").unwrap(),
+            Some((b"base".to_vec(), 10, 2))
+        );
+        // Compaction: a fresh snapshot supersedes the log atomically.
+        store
+            .save_verified_snapshot_with_cursor("chat", b"base2", 12, 2)
+            .unwrap();
+        assert!(store.load_snapshot_updates("chat").unwrap().is_empty());
+        assert_eq!(store.load_snapshot_updates("other").unwrap().len(), 1);
+        // So do the unverified save paths and deletion.
+        store.append_snapshot_update("chat", b"u3", 13).unwrap();
+        store
+            .save_snapshot_with_cursor("chat", b"rebuilt", 0, 2)
+            .unwrap();
+        assert!(store.load_snapshot_updates("chat").unwrap().is_empty());
+        store.append_snapshot_update("chat", b"u4", 14).unwrap();
+        store.save_snapshot("chat", b"plain").unwrap();
+        assert!(store.load_snapshot_updates("chat").unwrap().is_empty());
+        store.delete_snapshot("other").unwrap();
+        assert!(store.load_snapshot_updates("other").unwrap().is_empty());
+    }
+
+    #[test]
     fn snapshot_roundtrip_and_overwrite() {
         let dir = tempfile::tempdir().unwrap();
         let store = DocsStore::open(dir.path()).unwrap();
@@ -1942,6 +2367,87 @@ mod tests {
             store.load_snapshot("chat-1").unwrap().as_deref(),
             Some(&b"v2-longer-bytes"[..])
         );
+    }
+
+    #[test]
+    fn prewarm_ids_are_chats_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        for id in [
+            "chat-1",
+            "registry1",
+            "canvas/cv_page",
+            "chat-1--sub--a",
+            "chat-1.pre-chat2",
+            "registry1.pre-chat2",
+            "registry1.pre-chat2.pre-chat2",
+            "has space",
+        ] {
+            store.save_snapshot(id, b"doc").unwrap();
+        }
+        assert_eq!(store.recent_snapshot_ids(10).unwrap(), vec!["chat-1"]);
+        // The limit counts chats, not rows: newer non-chat rows above the
+        // cut must not crowd the one real chat out.
+        assert_eq!(store.recent_snapshot_ids(1).unwrap(), vec!["chat-1"]);
+    }
+
+    #[test]
+    fn registry_rollback_chain_purge_leaves_chat_rollbacks_alone() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = DocsStore::open(dir.path()).unwrap();
+        for id in [
+            "registry1",
+            "registry1.pre-chat2",
+            "registry1.pre-chat2.pre-chat2",
+            "registry1.pre-chat2.pre-chat2.pre-chat2",
+            "chat-1",
+            "chat-1.pre-chat2",
+            "chat-1.pre-chat2.pre-chat2",
+        ] {
+            store.save_snapshot(id, b"doc").unwrap();
+        }
+        store
+            .enqueue_chat_update("registry1.pre-chat2", "b1", b"row")
+            .unwrap();
+        store.enqueue_chat_update("chat-1", "b2", b"row").unwrap();
+        store
+            .schedule_sync_job("registry1.pre-chat2.pre-chat2", "wake")
+            .unwrap();
+
+        assert_eq!(store.purge_registry_rollback_chain().unwrap(), 3);
+
+        for id in [
+            "registry1",
+            "chat-1",
+            "chat-1.pre-chat2",
+            "chat-1.pre-chat2.pre-chat2",
+        ] {
+            assert!(
+                store.load_snapshot(id).unwrap().is_some(),
+                "{id} must survive"
+            );
+        }
+        for id in [
+            "registry1.pre-chat2",
+            "registry1.pre-chat2.pre-chat2",
+            "registry1.pre-chat2.pre-chat2.pre-chat2",
+        ] {
+            assert!(store.load_snapshot(id).unwrap().is_none(), "{id} must go");
+        }
+        assert!(
+            !store
+                .has_pending_chat_updates("registry1.pre-chat2")
+                .unwrap()
+        );
+        assert!(store.has_pending_chat_updates("chat-1").unwrap());
+        assert_eq!(
+            store
+                .sync_job_version("registry1.pre-chat2.pre-chat2", "wake")
+                .unwrap(),
+            None
+        );
+        // Idempotent: a clean store is a no-op on the next boot.
+        assert_eq!(store.purge_registry_rollback_chain().unwrap(), 0);
     }
 
     #[test]

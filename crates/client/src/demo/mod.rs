@@ -9,6 +9,7 @@
 //! id), streaming replies through `SegmentWriter`, flipping session status
 //! rows, draining the queue, and answering relay RPCs.
 
+pub(crate) mod agents;
 mod fixtures;
 mod png;
 mod terminal;
@@ -84,6 +85,7 @@ pub(crate) struct DemoHost {
     terminals: terminal::DemoTerminals,
     /// Forked side chats → the chat they copy.
     forks: Mutex<HashMap<String, String>>,
+    agents: Arc<agents::DemoAgents>,
 }
 
 fn doc_err(err: zeron_doc::DocError) -> ClientError {
@@ -106,6 +108,7 @@ impl DemoHost {
             cancel: Mutex::new(None),
             terminals: terminal::DemoTerminals::default(),
             forks: Mutex::new(HashMap::new()),
+            agents: Arc::new(agents::DemoAgents::new()),
         })
     }
 
@@ -353,7 +356,7 @@ impl DemoHost {
                         None,
                     );
                 }
-                SessionCommandPayload::Steer { prompt, message_id } => {
+                SessionCommandPayload::Steer { prompt, message_id, .. } => {
                     let prompt = self.adopt_attachments(&client, &host, &prompt);
                     let steps = self.reply_for(&prompt);
                     let id = message_id.unwrap_or_else(crate::new_id);
@@ -590,6 +593,7 @@ impl DemoHost {
                 doc.set_chat_last_message(
                     chat_id,
                     &zeron_proto::view::single_line(&preview),
+                    zeron_proto::MessageAuthor::User,
                     Utc::now(),
                 )?;
                 if untitled {
@@ -752,7 +756,7 @@ impl DemoHost {
         let viewing = core.snapshot().revision > 0 && self.is_viewing(&core);
         let _ = client.registry_write(|doc| {
             if !preview.is_empty() {
-                doc.set_chat_last_message(chat_id, &preview, Utc::now())?;
+                doc.set_chat_last_message(chat_id, &preview, zeron_proto::MessageAuthor::Assistant, Utc::now())?;
             }
             if viewing {
                 doc.set_chat_seen(chat_id, Utc::now() + chrono::Duration::milliseconds(1))?;
@@ -1096,6 +1100,44 @@ impl DemoHost {
             }
             other => Err(ClientError::Unsupported(other.to_owned())),
         }
+    }
+
+    /// The generic host bridge (`Client::host_call`): only the Agent RPCs
+    /// have a demo host behind them.
+    pub(crate) async fn host_call(
+        &self,
+        device_id: &str,
+        method: &str,
+        params: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let client = self.host_bridge_target(device_id, method)?;
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        self.agents.call(&client, method, &params)
+    }
+
+    pub(crate) fn host_watch(
+        &self,
+        device_id: &str,
+        method: &str,
+        params: &serde_json::Value,
+    ) -> Result<tokio::sync::mpsc::UnboundedReceiver<serde_json::Value>> {
+        self.host_bridge_target(device_id, method)?;
+        if method != zeron_rpc::methods::WATCH_AGENT_DETAIL {
+            return Err(ClientError::Unsupported(format!("{method} in demo mode")));
+        }
+        self.agents
+            .watch(params["agentId"].as_str().unwrap_or_default())
+    }
+
+    fn host_bridge_target(&self, device_id: &str, method: &str) -> Result<Arc<ClientInner>> {
+        if !agents::DemoAgents::handles(method) {
+            return Err(ClientError::Unsupported(format!("{method} in demo mode")));
+        }
+        let client = self.client()?;
+        if !client.network_online() || !self.host_online(&client, device_id) {
+            return Err(ClientError::HostUnavailable(device_id.to_owned()));
+        }
+        Ok(client)
     }
 
     pub(crate) async fn list_harnesses(&self, _device_id: &str) -> Vec<HarnessInfo> {

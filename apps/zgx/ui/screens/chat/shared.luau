@@ -23,6 +23,20 @@ local Draft = require("@ds/draft_text")
 local ComposerAtoms = require("@ds/composer_atoms")
 local AttachmentMentions = require("@ds/attachment_mentions")
 local Carried = require("@app/screens/chat/carried")
+-- Forge: an Agent's blocks in a reply (the `ask_human` card, a started chat's
+-- line), registered with the transcript wherever a chat shows.
+require("@app/screens/chat/forge_agent_blocks")
+-- (And a signed-out agent's sign-in card.)
+require("@app/screens/chat/forge_sign_in")
+-- Forge: the transcript's level of tool calls and thinking, bound and
+-- followed from the account wherever a chat shows (transcript-density).
+require("@app/screens/settings/forge_density")
+-- Forge: Link previews said to the host, and the composer's chips bound
+-- (link-previews).
+require("@app/screens/settings/forge_link_previews")
+-- Forge: the Agent a chat coordinates, for a message it sent (`chat_of`).
+local forge_agents = require("@account/forge_agents")
+local AgentTile = require("@ds/agent_tile")
 local M = {}
 
 -- The draft, what it carries, the options picked in a question being
@@ -691,6 +705,15 @@ function M.open_model_picker(): boolean
 	M.open_model:set(M.open_model:peek() + 1)
 	return true
 end
+-- The same for a new chat's Work-in panel, on its projects (`/space`).
+M.open_where = ui.shared("chat.composer.open_where", 0)
+function M.open_where_picker(): boolean
+	if composers() <= 0 then
+		return false
+	end
+	M.open_where:set(M.open_where:peek() + 1)
+	return true
+end
 
 -- Files carried over the chat (from outside, or the files pane), by the
 -- zone they're over: the session page, a new chat's page, the composer's
@@ -836,8 +859,13 @@ end
 -- short id, untitled), its agent's mark, what it's doing (a status' kind, nil
 -- at rest; "connecting" for one not begun) and what it runs on (`ran_on`). Nil
 -- for one that isn't listed.
+-- Forge: with the Agent it coordinates (account/forge_agents), its name and
+-- tile, so its line reads "Message from Agent [tile] Name"
+-- (ds/forge_agent_line).
 local chat_asks = ui.shared("chat.asks", {} :: { [string]: string })
-function M.chat_of(id: string): { title: string, mark: string?, status: string?, detail: string? }?
+function M.chat_of(
+	id: string
+): { title: string, mark: string?, status: string?, detail: string?, agent: { name: string, tile: () -> Node }? }?
 	local now = sessions.now:get()
 	local found: any = nil
 	for _, c in now.chats do
@@ -878,11 +906,20 @@ function M.chat_of(id: string): { title: string, mark: string?, status: string?,
 		-- (A child made, whose first turn hasn't been heard of.)
 		status = "connecting"
 	end
+	local agent = forge_agents.for_chat(id)
 	return {
 		title = if title ~= "" then title else string.sub(id, 1, 8),
 		mark = found.agent,
 		status = status,
 		detail = sessions.ran_on(found),
+		agent = if agent
+			then {
+				name = agent.name,
+				tile = function(): Node
+					return AgentTile { glyph = agent.glyph, tint = agent.tint, size = 14 }
+				end,
+			}
+			else nil,
 	}
 end
 

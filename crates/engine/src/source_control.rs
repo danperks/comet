@@ -22,14 +22,16 @@ use zeron_proto::{
     ChangeRequestState, ChangeRequestSummary,
 };
 
+pub mod origin;
+pub mod pr_state;
+
 const GIT_TIMEOUT: Duration = Duration::from_secs(10);
 const GITHUB_TIMEOUT: Duration = Duration::from_secs(20);
 const GIT_OUTPUT_LIMIT: usize = 64 * 1024;
 /// `ssh -G` only reads configuration; it never connects.
 const SSH_CONFIG_TIMEOUT: Duration = Duration::from_secs(3);
 /// `repository()` follows renames: the old name resolves to the current one.
-const GITHUB_REPOSITORY_QUERY: &str =
-    "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner } }";
+const GITHUB_REPOSITORY_QUERY: &str = "query($owner: String!, $name: String!) { repository(owner: $owner, name: $name) { nameWithOwner } }";
 const GITHUB_OUTPUT_LIMIT: usize = 1024 * 1024;
 const GITHUB_RESULT_LIMIT: &str = "20";
 const GITHUB_JSON_FIELDS: &str = "number,title,url,state,baseRefName,headRefName,updatedAt,isCrossRepository,headRepositoryOwner";
@@ -171,6 +173,12 @@ pub trait CheckoutChangeRequestLookup: Send + Sync {
         &self,
         source: &CheckoutSourceContext,
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError>;
+
+    /// One `gh pr view <url>` for a PR the session already knows about.
+    async fn resolve_known_url(
+        &self,
+        url: &str,
+    ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError>;
 }
 
 /// Host-side resolver. All subprocesses run on the device that owns `cwd`.
@@ -310,15 +318,21 @@ impl ChangeRequestResolver {
     }
 
     /// Resolve an already-inspected checkout without repeating Git subprocesses.
+    /// A checkout cloned from Cursor Origin asks `origin` instead of `gh`.
     pub async fn resolve_github_source(
         &self,
         source: &CheckoutSourceContext,
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
-        if source.branch.host.is_none()
-            || source.branch.owner.is_none()
-            || source.branch.repository.is_none()
-        {
+        let Some(host) = source.branch.host.as_deref() else {
             return Err(ChangeRequestError::UnsupportedRepository);
+        };
+        if source.branch.owner.is_none() || source.branch.repository.is_none() {
+            return Err(ChangeRequestError::UnsupportedRepository);
+        }
+        if origin::is_origin_host(host) {
+            return origin::OriginCli::with_runner(self.inspector.runner.clone())
+                .find_for_branch(source)
+                .await;
         }
         self.github.find_for_branch(source).await
     }
@@ -344,6 +358,13 @@ impl CheckoutChangeRequestLookup for ChangeRequestResolver {
         source: &CheckoutSourceContext,
     ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
         ChangeRequestResolver::resolve_github_source(self, source).await
+    }
+
+    async fn resolve_known_url(
+        &self,
+        url: &str,
+    ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
+        self.github.view_url(url).await
     }
 }
 
@@ -978,7 +999,9 @@ impl GitHubCli {
         {
             return Ok(page);
         }
-        let page = self.fetch_list_page(repository, filter, after, refresh).await?;
+        let page = self
+            .fetch_list_page(repository, filter, after, refresh)
+            .await?;
         if let Some((store, account)) = stored {
             store.save(&account, repository, filter, &page).await;
         }
@@ -1305,6 +1328,47 @@ impl ChangeRequestProvider for GitHubCli {
             return Ok(found);
         }
         Ok(None)
+    }
+}
+
+impl GitHubCli {
+    /// One `gh pr view` of a URL the session already has. No head selectors.
+    pub async fn view_url(
+        &self,
+        url: &str,
+    ) -> Result<Option<ChangeRequestSummary>, ChangeRequestError> {
+        let url = url.trim();
+        if zeron_proto::pr::parse_pr_url(url).is_none() {
+            return Ok(None);
+        }
+        let request = ProcessRequest {
+            program: "gh".into(),
+            args: vec![
+                "pr".into(),
+                "view".into(),
+                url.into(),
+                "--json".into(),
+                GITHUB_JSON_FIELDS.into(),
+            ],
+            stdin: None,
+            cwd: None,
+            env: vec![
+                ("GH_PROMPT_DISABLED".into(), "1".into()),
+                ("GH_HOST".into(), "github.com".into()),
+            ],
+            timeout: GITHUB_TIMEOUT,
+            output_limit: GITHUB_OUTPUT_LIMIT,
+        };
+        let output = self.runner.run(request).await.map_err(classify_run_error)?;
+        if !output.success {
+            return Err(classify_github_failure(&output.stderr));
+        }
+        if output.stdout_truncated {
+            return Err(ChangeRequestError::Decode);
+        }
+        let pull_request: GhPullRequest =
+            serde_json::from_slice(&output.stdout).map_err(|_| ChangeRequestError::Decode)?;
+        to_summary(self.provider(), pull_request).map(Some)
     }
 }
 
@@ -2273,7 +2337,7 @@ struct SystemProcessRunner;
 impl ProcessRunner for SystemProcessRunner {
     async fn run(&self, request: ProcessRequest) -> Result<ProcessOutput, ProcessRunError> {
         let mut command = tokio::process::Command::new(&request.program);
-        if request.program == "gh" {
+        if matches!(request.program.as_str(), "gh" | "origin") {
             zeron_harness::compose_login_shell_path(&mut command);
         }
         #[cfg(windows)]
@@ -3012,9 +3076,8 @@ mod tests {
 
     #[tokio::test]
     async fn ssh_alias_remote_matches_through_ssh_config() {
-        let runner = FakeProcessRunner::with_responses([command_success(
-            "user git\nhostname github.com\n",
-        )]);
+        let runner =
+            FakeProcessRunner::with_responses([command_success("user git\nhostname github.com\n")]);
         let resolver = ChangeRequestResolver {
             inspector: GitCheckoutInspector::new(runner.clone()),
             github: GitHubCli::with_runner(runner.clone()),
@@ -3037,7 +3100,10 @@ mod tests {
                 .as_deref(),
             Some("acme/zeron")
         );
-        assert_eq!(resolver.github_slug("https://gitlab.com/acme/zeron").await, None);
+        assert_eq!(
+            resolver.github_slug("https://gitlab.com/acme/zeron").await,
+            None
+        );
         assert_eq!(runner.requests().len(), 1);
     }
 
@@ -3405,6 +3471,37 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn known_pull_request_is_one_view_not_a_head_list() {
+        let json = serde_json::to_vec(&pull_request(
+            90,
+            "OPEN",
+            "acme",
+            "feature/status",
+            "2026-08-15T12:00:00Z",
+        ))
+        .unwrap();
+        let runner = FakeProcessRunner::with_responses([command_success(json)]);
+        let github = GitHubCli::with_runner(runner.clone());
+        let summary = github
+            .view_url("https://github.com/acme/zeron/pull/90")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(summary.number, 90);
+        let requests = runner.requests();
+        assert_eq!(requests.len(), 1);
+        assert_eq!(
+            requests[0].args[..3],
+            [
+                "pr".to_owned(),
+                "view".to_owned(),
+                "https://github.com/acme/zeron/pull/90".into()
+            ]
+        );
+        assert!(!requests[0].args.iter().any(|arg| arg == "--head"));
+    }
+
+    #[tokio::test]
     async fn github_cli_uses_exact_arguments_and_checkout_cwd() {
         let source = source("feature/status", "acme", Some("main"));
         let json = serde_json::to_vec(&vec![pull_request(
@@ -3513,7 +3610,13 @@ mod tests {
         assert_eq!(first.next_cursor.as_deref(), Some("Y3Vyc29yOjUw"));
         assert_eq!(first.total_count, Some(120));
         let second = github
-            .list_page("acme/zeron", filter, first.next_cursor.as_deref(), false, false)
+            .list_page(
+                "acme/zeron",
+                filter,
+                first.next_cursor.as_deref(),
+                false,
+                false,
+            )
             .await
             .unwrap();
         assert_eq!(second.items[0].number, 2);
@@ -4256,10 +4359,10 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
             // Git reports slash-separated paths on Windows, while settings
             // retain canonical Win32 prefixes. Compare the actual directory.
             assert!(
-                refs.iter().any(|entry| entry
-                    .worktree_path
-                    .as_ref()
-                    .is_some_and(|listed| same_file::is_same_file(listed, path).unwrap_or(false))),
+                refs.iter()
+                    .any(|entry| entry.worktree_path.as_ref().is_some_and(|listed| {
+                        same_file::is_same_file(listed, path).unwrap_or(false)
+                    })),
                 "Git refs must include worktree {path}; got {refs:?}"
             );
         }
@@ -4332,7 +4435,10 @@ printf '%s\n' '[{"number":90,"title":"Host-resolved pull request","url":"https:/
             ],
         );
         run_git(&checkout, &["config", "branch.main.remote", "upstream"]);
-        run_git(&checkout, &["config", "branch.main.merge", "refs/heads/main"]);
+        run_git(
+            &checkout,
+            &["config", "branch.main.merge", "refs/heads/main"],
+        );
 
         let resolver = ChangeRequestResolver::new();
         let source = resolver

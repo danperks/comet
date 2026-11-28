@@ -269,6 +269,9 @@ end
 stub.unwatch = function(key: string)
 	note(`unwatch:{key}`)
 end
+stub.unsaved = function(on: boolean)
+	note(`unsaved:{on}`)
+end
 
 -- The host's watch: a frame for every watch, numbered per folder, kept
 -- here and read through `frames` as the host's are.

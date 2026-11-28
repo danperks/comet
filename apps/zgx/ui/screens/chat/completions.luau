@@ -59,6 +59,9 @@ export type Bind = {
 	-- in (not listed among the chats `@` offers).
 	cargo: (() -> { any })?,
 	chat: (() -> string?)?,
+	-- Whether `/space` is offered before the chat starts (`run("space")`
+	-- opens this composer's Work-in panel).
+	space: boolean?,
 }
 
 -- `@`'s sections, in their order: the chat's files, other chats, what the
@@ -199,7 +202,7 @@ function M.bind(b: Bind): { [string]: any }
 			end
 		end
 		-- Then Zeron's own (named clear of the agent's).
-		for _, row in ZeronCommands.rows(taken, b.in_chat()) do
+		for _, row in ZeronCommands.rows(taken, b.in_chat(), b.space) do
 			table.insert(slash, row)
 		end
 		given["/"] = slash
@@ -222,6 +225,11 @@ function M.bind(b: Bind): { [string]: any }
 		if key and harness and target then
 			Invocations.load(harness, target)
 		end
+	end)
+	-- Words typed read the list once for each agent and place, ahead of
+	-- the first `/` or `$`.
+	ui.effect(function()
+		Invocations.warm(b.agent(), b.target(), b.text)
 	end)
 	-- What was last searched for: kept, so a reload doesn't search again.
 	local searched = ui.state(`{b.key}_mention_searched`, nil :: string?)

@@ -463,11 +463,35 @@ fn norm(id: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn curated_catalog(harness: &str) -> Vec<ModelInfo> {
+/// `fallback_models` is pure in `harness` but builds a few dozen strings per
+/// call, and the workspace view asks for a label per chat row on every
+/// derive (once a second on the phone). Built once per harness instead.
+static STATIC_CATALOGS: std::sync::LazyLock<
+    std::sync::RwLock<std::collections::HashMap<String, std::sync::Arc<Vec<ModelInfo>>>>,
+> = std::sync::LazyLock::new(Default::default);
+
+pub(crate) fn static_catalog(harness: &str) -> std::sync::Arc<Vec<ModelInfo>> {
+    if let Some(found) = STATIC_CATALOGS
+        .read()
+        .ok()
+        .and_then(|map| map.get(harness).cloned())
+    {
+        return found;
+    }
+    let built = std::sync::Arc::new(fallback_models(harness));
+    // Two threads can build at once; whichever inserted first wins and the
+    // other returns that one, so every caller shares a single `Arc`.
+    match STATIC_CATALOGS.write() {
+        Ok(mut map) => map.entry(harness.to_owned()).or_insert(built).clone(),
+        Err(_) => built,
+    }
+}
+
+fn curated_catalog(harness: &str) -> std::sync::Arc<Vec<ModelInfo>> {
     if harness == "claude-code" || harness == "mock" {
-        fallback_models(harness)
+        static_catalog(harness)
     } else {
-        Vec::new()
+        std::sync::Arc::new(Vec::new())
     }
 }
 
@@ -550,7 +574,7 @@ fn learned_label(harness: &str, model_id: &str) -> Option<String> {
 
 /// Human label for a chat's model id (chip / row subtitle).
 pub fn model_label(harness: &str, model_id: &str) -> String {
-    let catalog = fallback_models(harness);
+    let catalog = static_catalog(harness);
     if let Some(found) = catalog
         .iter()
         .find(|m| m.id == model_id)
@@ -716,6 +740,17 @@ mod tests {
         assert_eq!(out[0].id, "claude-opus-5");
         assert_eq!(out[0].label, "Opus 5");
         assert!(out[0].options.iter().any(|o| o.id == "contextWindow"));
+    }
+
+    #[test]
+    fn static_catalog_is_built_once_per_harness() {
+        for harness in ["claude-code", "codex", "grok", "unknown-harness"] {
+            let first = static_catalog(harness);
+            assert_eq!(*first, fallback_models(harness));
+            assert!(std::sync::Arc::ptr_eq(&first, &static_catalog(harness)));
+        }
+        assert_eq!(model_label("claude-code", "claude-opus-5"), "Opus 5");
+        assert_eq!(model_label("codex", "not-a-model"), "not-a-model");
     }
 
     #[test]

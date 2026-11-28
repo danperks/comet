@@ -29,7 +29,8 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 command -v cargo >/dev/null 2>&1 || PATH="$HOME/.cargo/bin:$PATH"
 PROFILE="${PROFILE:-release}"
 ARCH="$(uname -m)"
-VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
+VERSION="${ZERON_ENGINE_VERSION:-$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')}"
+TARGET_DIR="${CARGO_TARGET_DIR:-$ROOT/target}"
 ZGX_VERSION="${ZGX_VERSION:-}"
 if [[ -n "$ZGX_VERSION" ]]; then
   [[ "$ZGX_VERSION" == "$VERSION" || "$ZGX_VERSION" =~ ^"$VERSION"-(beta|dev)\.[0-9]+$ ]] ||
@@ -89,12 +90,18 @@ elif [[ "$PROFILE" == "release" ]]; then
   # so its size is wake time. Only here: macOS and Windows keep their build times.
   # The release was already stripped, with no debug info to split. Luau (the
   # engine's visuals and plugin services) without its asserts.
-  CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 LUAU_CXXFLAGS=-DNDEBUG \
-    cargo build --release -p zeron
-  BIN="$ROOT/target/release/zeron"
+  # ZERON_PACKAGE_FAT_LTO=0 (scripts/publish-fleet.sh) keeps the release profile
+  # the checkout and the caller's environment ask for.
+  if [[ "${ZERON_PACKAGE_FAT_LTO:-1}" == "0" ]]; then
+    LUAU_CXXFLAGS=-DNDEBUG cargo build --release -p zeron
+  else
+    CARGO_PROFILE_RELEASE_LTO=fat CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 LUAU_CXXFLAGS=-DNDEBUG \
+      cargo build --release -p zeron
+  fi
+  BIN="$TARGET_DIR/release/zeron"
 else
   cargo build -p zeron
-  BIN="$ROOT/target/debug/zeron"
+  BIN="$TARGET_DIR/debug/zeron"
 fi
 # The background engine the app starts: sessions keep running with the app
 # closed, in a process of its own.

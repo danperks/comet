@@ -100,6 +100,8 @@ pub struct HostCapabilities {
     pub mid_turn_steering: Option<bool>,
     /// The host moves the chat to another provider between turns.
     pub provider_switch: bool,
+    /// The host starts the next turn on a provider or model picked mid-turn.
+    pub next_turn_config: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
@@ -314,6 +316,7 @@ impl From<&zc::ComposerState> for ComposerState {
                     queued_attachments: caps.queued_attachments,
                     mid_turn_steering: caps.mid_turn_steering,
                     provider_switch: caps.provider_switch,
+                    next_turn_config: caps.next_turn_config,
                 },
             },
             live: LiveStatus {
@@ -484,6 +487,15 @@ pub enum QueueEditFinish {
     Unavailable,
 }
 
+/// Where a reopened chat's unread messages start.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct FirstUnread {
+    /// The first transcript entry newer than the previous visit's seen marker.
+    pub entry_id: String,
+    /// Unread messages from the first one to the end.
+    pub count: u32,
+}
+
 /// One open chat. Obtain via `CoreClient.open_session`.
 #[derive(uniffi::Object)]
 pub struct SessionHandle {
@@ -572,6 +584,18 @@ impl SessionHandle {
 
     pub fn mark_seen(&self) {
         self.inner.mark_seen();
+    }
+
+    /// The first message newer than the chat's seen marker as it stood when
+    /// the view attached, and how many there are — the "jump to first
+    /// unread" target (`zeron_proto::unread`). `None` when nothing is unread.
+    /// Ask once, when the transcript first lays out; the marker moves with
+    /// the attach, so later asks reflect this visit.
+    pub fn first_unread(&self) -> Option<FirstUnread> {
+        self.inner.first_unread().map(|u| FirstUnread {
+            entry_id: u.entry_id,
+            count: u.count,
+        })
     }
 
     /// Send: a new turn when idle; while working, queue (or steer per `busy`).

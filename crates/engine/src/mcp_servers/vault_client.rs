@@ -106,6 +106,14 @@ impl VaultClientError {
     pub fn is_stale(&self) -> bool {
         self.code.as_deref() == Some("stale")
     }
+
+    /// True when the edge has no Vault service binding configured (for example
+    /// a self-hosted edge without Vault). Callers fall back to local storage.
+    pub fn is_vault_unconfigured(&self) -> bool {
+        self.status == Some(503)
+            && self.code.as_deref() == Some("unavailable")
+            && self.message.contains("not configured")
+    }
 }
 
 /// Wire type matching `VaultConnectionsView` in `edge/vault/src/api.ts`.

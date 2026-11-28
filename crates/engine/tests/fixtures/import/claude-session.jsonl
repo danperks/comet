@@ -1,0 +1,4 @@
+{"type":"queue-operation","operation":"enqueue","timestamp":"2026-08-10T15:16:49.266Z"}
+{"type":"user","isMeta":true,"message":{"role":"user","content":"ignore this caveat"}}
+{"type":"user","timestamp":"2026-08-10T15:16:49.241Z","cwd":"/tmp/app","message":{"role":"user","content":"Fix the importer"}}
+{"type":"assistant","timestamp":"2026-08-10T15:16:49.291Z","message":{"role":"assistant","content":[{"type":"text","text":"On it."}]}}

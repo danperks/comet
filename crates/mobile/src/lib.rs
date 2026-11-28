@@ -9,6 +9,7 @@
 uniffi::setup_scaffolding!("zeron_core");
 
 mod client_ffi;
+mod files;
 pub mod layout;
 pub mod caption;
 pub mod orb;

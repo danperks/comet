@@ -22,13 +22,16 @@
 //! typed API mirrors the old `WorkspaceDoc` surface so `WorkspaceHost` is a
 //! drop-in swap.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
-use zeron_proto::{Chat, ChatConfig, Device, MAX_SIDEBAR_PINS, Session, SidebarPreferences, Space};
+use zeron_proto::{
+    Chat, ChatConfig, Device, MAX_SIDEBAR_PINS, MessageAuthor, Session, SidebarPreferences, Space,
+};
 
 use crate::schema::DocError;
 use crate::workspace::{DeletedSpace, WorkspaceState};
@@ -43,6 +46,10 @@ pub const KIND_PREFERENCES: &str = "preferences";
 /// Readiness only; membership and order live on individual pins.
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
 pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
+mod agent_notify;
+mod agents;
+pub use agents::{AgentNameRepair, AgentStateRepair, KIND_AGENTS, agent_state_for_coordinator};
+mod chat_workspace;
 /// A repository's name and icon, shared by its copies; see `repository_looks`.
 pub const KIND_REPOSITORY_LOOKS: &str = "repositoryLooks";
 mod cloud_agents;
@@ -51,6 +58,12 @@ mod repository_looks;
 mod row_cache;
 mod sidebar_pins;
 mod sidebar_sections;
+mod forge_prs;
+mod session_list;
+mod storage;
+mod transcript_density;
+use storage::PersistDirty;
+pub use storage::{PersistBatch, StoredRow, decode_row, encode_row};
 
 /// Snapshot row id in the local `DocsStore` for the persisted registry state.
 pub const REGISTRY_DOC_ID: &str = "registry1";
@@ -152,6 +165,15 @@ pub enum OpKind {
     Update,
     /// Tombstones when causally newer than the row.
     Delete,
+}
+
+/// A chat row's published room head ([`RegistryDoc::chat_heads`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ChatHead {
+    pub chat_id: String,
+    /// The chat's host device.
+    pub device_id: String,
+    pub head_seq: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -270,11 +292,60 @@ pub fn apply_op(row: Option<&RegistryRow>, op: &RowOp) -> (Option<RegistryRow>, 
     }
 }
 
-/// A row as a re-seed op (server-behind-client recovery): one upsert carrying
-/// the row's ORIGINAL per-field clocks, or a delete for tombstones.
-pub fn row_to_seed_op(row: &RegistryRow) -> RowOp {
+/// Bytes of JSON one op may carry. The edge rejects an op over 16 KiB
+/// (`MAX_OP_BYTES`), and a rejected batch never retires: every write queued
+/// behind it is wedged. Wide rows (one field per chat) are split to this.
+const OP_BUDGET: usize = 12 * 1024;
+
+/// `op` as ops that each fit [`OP_BUDGET`]. Fields are independent LWW
+/// registers, so the pieces leave the server with the same row as the whole.
+/// A single field over the budget goes alone (there is nothing to split).
+fn split_oversize(op: RowOp) -> Vec<RowOp> {
+    let Some(set) = op.set.as_ref().filter(|set| set.len() > 1) else {
+        return vec![op];
+    };
+    let weigh = |key: &String, value: &Value| {
+        let clock = op
+            .clocks
+            .as_ref()
+            .and_then(|clocks| clocks.get(key))
+            .map_or(0, String::len);
+        2 * key.len() + clock + value.to_string().len() + 16
+    };
+    let total: usize = set.iter().map(|(key, value)| weigh(key, value)).sum();
+    if total <= OP_BUDGET {
+        return vec![op];
+    }
+    let piece = |set: BTreeMap<String, Value>| RowOp {
+        clocks: op.clocks.as_ref().map(|clocks| {
+            set.keys()
+                .filter_map(|key| Some((key.clone(), clocks.get(key)?.clone())))
+                .collect()
+        }),
+        set: Some(set),
+        ..op.clone()
+    };
+    let mut pieces = Vec::new();
+    let (mut part, mut size) = (BTreeMap::new(), 0);
+    for (key, value) in set {
+        let weight = weigh(key, value);
+        if !part.is_empty() && size + weight > OP_BUDGET {
+            pieces.push(piece(std::mem::take(&mut part)));
+            size = 0;
+        }
+        size += weight;
+        part.insert(key.clone(), value.clone());
+    }
+    pieces.push(piece(part));
+    pieces
+}
+
+/// A row as re-seed ops (server-behind-client recovery): an upsert carrying
+/// the row's ORIGINAL per-field clocks (split to fit the server's op cap), or
+/// a delete for tombstones.
+pub fn row_to_seed_ops(row: &RegistryRow) -> Vec<RowOp> {
     if row.deleted {
-        return RowOp {
+        return vec![RowOp {
             kind: row.kind.clone(),
             id: row.id.clone(),
             op: OpKind::Delete,
@@ -284,9 +355,9 @@ pub fn row_to_seed_op(row: &RegistryRow) -> RowOp {
                 .clone()
                 .unwrap_or_else(|| encode_hlc(0, 0, "seed")),
             clocks: None,
-        };
+        }];
     }
-    RowOp {
+    split_oversize(RowOp {
         kind: row.kind.clone(),
         id: row.id.clone(),
         op: OpKind::Upsert,
@@ -300,8 +371,14 @@ pub fn row_to_seed_op(row: &RegistryRow) -> RowOp {
             .max_clock()
             .map(str::to_string)
             .unwrap_or_else(|| encode_hlc(0, 0, "seed")),
-        clocks: Some(row.clocks.clone()),
-    }
+        clocks: Some(
+            row.clocks
+                .iter()
+                .filter(|(key, _)| row.fields.contains_key(*key))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        ),
+    })
 }
 
 /// One op with EXACTLY the effect of applying `a` then `b` (same row) to any
@@ -502,6 +579,23 @@ pub struct RegistryDoc {
     /// Bumped on every mutation (local or applied) — the engine host converts
     /// this into watch-channel publishes and snapshot debounces.
     generation: u64,
+    /// Rows whose overlay value may differ since the last
+    /// [`Self::drain_changes`]; lets a reader refresh only those rows.
+    changes: RegistryChanges,
+    /// Rows whose stored copy is stale (see `registry/storage.rs`).
+    dirty: PersistDirty,
+    /// [`Self::generation`] as of the last persist batch: any later
+    /// mutation means the meta document (cursor, clock, queue) is stale.
+    persisted_generation: u64,
+    /// Archived chats stay out of memory ([`Self::enable_cold_archive`]).
+    cold_enabled: bool,
+    /// Chat ids whose `chats`/`sessions` rows live only in the row store.
+    cold: HashSet<String>,
+    /// Server rows for cold chats since the last persist batch, by
+    /// `(kind, id)`: written to the store, never materialized.
+    cold_updates: HashMap<(String, String), RegistryRow>,
+    /// Cold chats the server un-archived; the host loads their session rows.
+    warm_requests: Vec<String>,
     /// Parsed typed lists, kept up to date row by row (see `row_cache`).
     cache: std::sync::Mutex<row_cache::RowCache>,
     /// Authoritative rows changed since the last save; `None` after a change
@@ -509,6 +603,65 @@ pub struct RegistryDoc {
     unsaved: Option<HashSet<(String, String)>>,
     /// Rows parsed by typed reads so far (diagnostics and tests).
     rows_parsed: std::sync::atomic::AtomicU64,
+}
+
+/// Which rows a run of mutations may have changed, by kind then id. `all`
+/// means a whole-doc replace (hello state, re-seed, or too many rows to
+/// track): every row must be re-read.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RegistryChanges {
+    pub all: bool,
+    pub rows: HashMap<String, HashSet<String>>,
+    tracked: usize,
+}
+
+/// Above this many tracked ids a drain is no cheaper than a full read.
+const MAX_TRACKED_CHANGES: usize = 2048;
+
+impl RegistryChanges {
+    fn mark(&mut self, kind: &str, id: &str) {
+        if self.all {
+            return;
+        }
+        let ids = self.rows.entry(kind.to_owned()).or_default();
+        if !ids.contains(id) {
+            ids.insert(id.to_owned());
+            self.tracked += 1;
+            if self.tracked > MAX_TRACKED_CHANGES {
+                self.mark_all();
+            }
+        }
+    }
+
+    fn mark_all(&mut self) {
+        self.all = true;
+        self.rows.clear();
+        self.tracked = 0;
+    }
+
+    /// Ids of `kind` that changed (empty when none, or when `all`).
+    pub fn ids(&self, kind: &str) -> impl Iterator<Item = &str> {
+        self.rows
+            .get(kind)
+            .into_iter()
+            .flat_map(|ids| ids.iter().map(String::as_str))
+    }
+
+    /// Whether anything outside the sidebar entity kinds (devices, spaces,
+    /// chats, sessions) changed.
+    pub fn touches_other_kinds(&self) -> bool {
+        self.all
+            || self.rows.keys().any(|kind| {
+                !matches!(
+                    kind.as_str(),
+                    KIND_DEVICES | KIND_SPACES | KIND_CHATS | KIND_SESSIONS
+                )
+            })
+    }
+
+    pub fn is_empty(&self) -> bool {
+        !self.all && self.rows.is_empty()
+    }
 }
 
 impl RegistryDoc {
@@ -523,6 +676,16 @@ impl RegistryDoc {
             local_only: false,
             local_writes: false,
             generation: 0,
+            changes: RegistryChanges {
+                all: true,
+                ..Default::default()
+            },
+            dirty: PersistDirty::default(),
+            persisted_generation: 0,
+            cold_enabled: false,
+            cold: HashSet::new(),
+            cold_updates: HashMap::new(),
+            warm_requests: Vec::new(),
             cache: std::sync::Mutex::new(row_cache::RowCache::default()),
             unsaved: Some(HashSet::new()),
             rows_parsed: std::sync::atomic::AtomicU64::new(0),
@@ -541,11 +704,14 @@ impl RegistryDoc {
         if let Some(unsaved) = &mut self.unsaved {
             unsaved.insert((kind.to_owned(), id.to_owned()));
         }
+        self.changes.mark(kind, id);
+        self.dirty.mark(kind, id);
     }
 
     /// Pending ops on a row changed: its overlay (pending is saved whole).
     fn touch_overlay(&mut self, kind: &str, id: &str) {
         self.cache_mut().touch(kind, id);
+        self.changes.mark(kind, id);
     }
 
     fn touch_ops<'a>(&mut self, ops: impl IntoIterator<Item = &'a RowOp>) {
@@ -560,6 +726,8 @@ impl RegistryDoc {
     fn touch_everything(&mut self) {
         self.cache_mut().touch_all();
         self.unsaved = None;
+        self.changes.mark_all();
+        self.dirty.mark_all();
     }
 
     /// Changes whenever a row of `kind` may have changed: a publisher skips
@@ -589,6 +757,12 @@ impl RegistryDoc {
     /// Monotonic local change counter (any mutation bumps it).
     pub fn generation(&self) -> u64 {
         self.generation
+    }
+
+    /// Take the rows mutated since the last drain (see [`RegistryChanges`]).
+    /// A fresh or loaded doc reports `all`.
+    pub fn drain_changes(&mut self) -> RegistryChanges {
+        std::mem::take(&mut self.changes)
     }
 
     pub fn pending_len(&self) -> usize {
@@ -634,7 +808,7 @@ impl RegistryDoc {
                 .authoritative
                 .values()
                 .flat_map(|m| m.values())
-                .map(row_to_seed_op)
+                .flat_map(row_to_seed_ops)
                 .collect();
             self.enqueue_ops(seed);
         }
@@ -845,11 +1019,12 @@ impl RegistryDoc {
         if seq < self.server_seq {
             // The server lost state (reset/wipe). Local rows are the only
             // copy: keep them and re-seed the server with ORIGINAL clocks.
+            self.changes.mark_all();
             let seed: Vec<RowOp> = self
                 .authoritative
                 .values()
                 .flat_map(|m| m.values())
-                .map(row_to_seed_op)
+                .flat_map(row_to_seed_ops)
                 .collect();
             for row in rows {
                 self.put_authoritative(row);
@@ -863,23 +1038,20 @@ impl RegistryDoc {
         }
         // Full replace — but local-only rows the server never saw (e.g. it
         // GC-jumped our cursor while we held unseeded rows) re-seed too.
-        let mut incoming: HashMap<String, HashMap<String, RegistryRow>> = HashMap::new();
-        for row in rows {
-            incoming
-                .entry(row.kind.clone())
-                .or_default()
-                .insert(row.id.clone(), row);
-        }
+        // (Cold rows are never local-only: they came from the server.)
+        let incoming: HashSet<(&str, &str)> = rows
+            .iter()
+            .map(|row| (row.kind.as_str(), row.id.as_str()))
+            .collect();
         let mut seed: Vec<RowOp> = Vec::new();
         for (kind, by_id) in &self.authoritative {
             for (id, row) in by_id {
-                if !incoming.get(kind).is_some_and(|m| m.contains_key(id)) {
-                    seed.push(row_to_seed_op(row));
+                if !incoming.contains(&(kind.as_str(), id.as_str())) {
+                    seed.extend(row_to_seed_ops(row));
                 }
             }
         }
-        self.authoritative = incoming;
-        self.touch_everything();
+        self.replace_authoritative(rows);
         self.server_seq = seq;
         self.gc_floor = gc_floor;
         if seed.is_empty() {
@@ -909,6 +1081,53 @@ impl RegistryDoc {
         if seq > self.server_seq {
             self.server_seq = seq;
         }
+        true
+    }
+
+    /// Apply an ephemeral liveness beat: `device` reports that the runs of
+    /// `chats` were still alive at `at` (epoch ms). Only the `updatedAt`
+    /// FIELD of each matching session row moves forward (never its clock,
+    /// never any other field): the beat is not a write — it is this
+    /// replica's observation, kept in memory so the staleness gate
+    /// (`SESSION_STALE_MS`) stays satisfied without the host rewriting the
+    /// row every 15 s. Rows another device owns, tombstones and unknown
+    /// chats are ignored (writer discipline, mirrored from the room). The
+    /// next real row from the server replaces the row wholesale, and every
+    /// real session write stamps a fresh `updatedAt`, so the overlay can
+    /// never outrun the truth. Returns whether anything moved.
+    pub fn apply_liveness(&mut self, device: &str, at: i64, chats: &[String]) -> bool {
+        let Some(rows) = self.authoritative.get_mut(KIND_SESSIONS) else {
+            return false;
+        };
+        let mut moved = Vec::new();
+        for chat in chats {
+            let Some(row) = rows.get_mut(chat) else {
+                continue;
+            };
+            if row.deleted || row.fields.get("deviceId").and_then(Value::as_str) != Some(device) {
+                continue;
+            }
+            if row
+                .fields
+                .get("updatedAt")
+                .and_then(Value::as_i64)
+                .is_some_and(|current| current >= at)
+            {
+                continue;
+            }
+            row.fields.insert("updatedAt".to_owned(), json!(at));
+            moved.push(chat.clone());
+        }
+        if moved.is_empty() {
+            return false;
+        }
+        for chat in &moved {
+            self.touch_overlay(KIND_SESSIONS, chat);
+        }
+        self.generation += 1;
+        // An ephemeral overlay: readers re-derive, the row store does not
+        // write (`registry/storage.rs` compares the two generations).
+        self.persisted_generation += 1;
         true
     }
 
@@ -947,6 +1166,15 @@ impl RegistryDoc {
         let mut out = Vec::new();
         for batch in &mut self.pending {
             if !batch.in_flight {
+                // A batch queued before ops were split (or by any writer that
+                // did not) would be rejected for size, again, on every push.
+                let wide = |op: &RowOp| op.set.as_ref().is_some_and(|set| set.len() > 1);
+                if batch.ops.iter().any(wide) {
+                    batch.ops = std::mem::take(&mut batch.ops)
+                        .into_iter()
+                        .flat_map(split_oversize)
+                        .collect();
+                }
                 batch.in_flight = true;
                 out.push(batch.clone());
             }
@@ -962,11 +1190,58 @@ impl RegistryDoc {
     }
 
     fn put_authoritative(&mut self, row: RegistryRow) {
+        if self.absorb_cold(&row) {
+            return;
+        }
         self.touch_row(&row.kind, &row.id);
         self.authoritative
             .entry(row.kind.clone())
             .or_default()
             .insert(row.id.clone(), row);
+    }
+
+    /// Replace every authoritative row (a full `state` frame). With cold
+    /// archiving on, archived chats (and their session rows) go cold
+    /// instead of warm — except chats a queued local op targets, which the
+    /// overlay must be able to show.
+    fn replace_authoritative(&mut self, rows: Vec<RegistryRow>) {
+        self.touch_everything();
+        self.cold.clear();
+        self.cold_updates.clear();
+        self.warm_requests.clear();
+        let mut incoming: HashMap<String, HashMap<String, RegistryRow>> = HashMap::new();
+        if self.cold_enabled {
+            let pending: HashSet<&str> = self
+                .pending_ops()
+                .filter(|op| op.kind == KIND_CHATS || op.kind == KIND_SESSIONS)
+                .map(|op| op.id.as_str())
+                .collect();
+            let cold: HashSet<String> = rows
+                .iter()
+                .filter(|row| storage::row_archived(row) && !pending.contains(row.id.as_str()))
+                .map(|row| row.id.clone())
+                .collect();
+            for row in rows {
+                if (row.kind == KIND_CHATS || row.kind == KIND_SESSIONS) && cold.contains(&row.id) {
+                    self.cold_updates
+                        .insert((row.kind.clone(), row.id.clone()), row);
+                } else {
+                    incoming
+                        .entry(row.kind.clone())
+                        .or_default()
+                        .insert(row.id.clone(), row);
+                }
+            }
+            self.cold = cold;
+        } else {
+            for row in rows {
+                incoming
+                    .entry(row.kind.clone())
+                    .or_default()
+                    .insert(row.id.clone(), row);
+            }
+        }
+        self.authoritative = incoming;
     }
 
     // ── local writes ────────────────────────────────────────────────────────
@@ -1239,6 +1514,16 @@ impl RegistryDoc {
     /// row in one pass — rescanning the queue per row made every read
     /// O(rows × pending).
     fn overlay_rows(&self, kind: &str) -> Vec<RegistryRow> {
+        self.overlay_rows_ref(kind)
+            .into_iter()
+            .map(Cow::into_owned)
+            .collect()
+    }
+
+    /// [`Self::overlay_rows`] without copying: a row with no pending op is
+    /// borrowed from the authoritative map. Every full read (each registry
+    /// event re-materializes the whole doc) goes through here.
+    fn overlay_rows_ref(&self, kind: &str) -> Vec<Cow<'_, RegistryRow>> {
         let authoritative = self.authoritative.get(kind);
         let mut ids: Vec<&str> = authoritative
             .map(|m| m.keys().map(String::as_str).collect())
@@ -1253,10 +1538,13 @@ impl RegistryDoc {
         }
         ids.into_iter()
             .filter_map(|id| {
-                overlay(
-                    authoritative.and_then(|m| m.get(id)),
-                    ops.get(id).into_iter().flatten().copied(),
-                )
+                let base = authoritative.and_then(|m| m.get(id));
+                match (base, ops.get(id)) {
+                    (Some(row), None) => (!row.deleted).then_some(Cow::Borrowed(row)),
+                    (base, row_ops) => {
+                        overlay(base, row_ops.into_iter().flatten().copied()).map(Cow::Owned)
+                    }
+                }
             })
             .collect()
     }
@@ -1336,6 +1624,13 @@ impl RegistryDoc {
     }
 
     fn row_exists(&self, kind: &str, id: &str) -> bool {
+        if kind == KIND_CHATS && self.cold.contains(id) {
+            // A cold chat is live (tombstones never go cold); only a queued
+            // delete can have removed it.
+            return !self
+                .pending_ops()
+                .any(|op| op.kind == kind && op.id == id && op.op == OpKind::Delete);
+        }
         self.overlay_row(kind, id).is_some()
     }
 
@@ -1415,6 +1710,14 @@ impl RegistryDoc {
     pub fn device_deleted(&self, id: &str) -> bool {
         self.overlay_row_or_tombstone(KIND_DEVICES, id)
             .is_some_and(|r| r.deleted)
+    }
+
+    /// One device row, overlay applied (`None` when missing or deleted).
+    pub fn device(&self, device_id: &str) -> Result<Option<Device>, DocError> {
+        Ok(self
+            .overlay_row(KIND_DEVICES, device_id)
+            .and_then(|row| row_to::<crate::workspace::RawDevice>(&row))
+            .map(Device::from))
     }
 
     /// Whether `chat_id`'s row was deleted — a tombstone, not merely a chat
@@ -1533,10 +1836,55 @@ impl RegistryDoc {
         Ok(DeletedSpace { existed, chat_ids })
     }
 
+    /// Delete a space but keep its chats: each chat whose `spaceId` matches
+    /// is detached (`spaceId` cleared) and archived, then the space row is
+    /// tombstoned. The chat updates precede the delete in one ordered batch,
+    /// so even when the queue chunks it no replica sees a chat pointing at
+    /// the deleted space (which the orphan sweep would delete). Returns the
+    /// detached chat ids; `existed` is false when there was no such space.
+    pub fn retire_space(&mut self, space_id: &str) -> Result<DeletedSpace, DocError> {
+        let existed = self.row_exists(KIND_SPACES, space_id);
+        let chat_ids: Vec<String> = self
+            .read_chats()?
+            .into_iter()
+            .filter(|c| c.space_id.as_deref() == Some(space_id))
+            .map(|c| c.id)
+            .collect();
+        let hlc = self.next_hlc();
+        let mut ops: Vec<RowOp> = chat_ids
+            .iter()
+            .map(|chat_id| RowOp {
+                kind: KIND_CHATS.to_string(),
+                id: chat_id.clone(),
+                op: OpKind::Update,
+                set: Some(fields([
+                    ("spaceId", Value::Null),
+                    ("archived", json!(true)),
+                ])),
+                hlc: hlc.clone(),
+                clocks: None,
+            })
+            .collect();
+        ops.push(RowOp {
+            kind: KIND_SPACES.to_string(),
+            id: space_id.to_string(),
+            op: OpKind::Delete,
+            set: None,
+            hlc,
+            clocks: None,
+        });
+        self.enqueue_ops(ops);
+        Ok(DeletedSpace { existed, chat_ids })
+    }
+
     // ── chats ───────────────────────────────────────────────────────────────
 
     pub fn upsert_chat(&mut self, chat: &Chat) -> Result<(), DocError> {
         let config = match &chat.config {
+            Some(config) => serde_json::to_value(config)?,
+            None => Value::Null,
+        };
+        let next_config = match &chat.next_config {
             Some(config) => serde_json::to_value(config)?,
             None => Value::Null,
         };
@@ -1557,9 +1905,14 @@ impl RegistryDoc {
                     .unwrap_or(Value::Null),
             ),
             ("config", config),
+            ("nextConfig", next_config),
             (
                 "lastMessagePreview",
                 opt_str(chat.last_message_preview.as_deref()),
+            ),
+            (
+                "lastMessageAuthor",
+                opt_str(chat.last_message_author.map(MessageAuthor::as_str)),
             ),
             ("lastMessageAt", opt_ms(chat.last_message_at)),
             ("createdAt", json!(chat.created_at.timestamp_millis())),
@@ -1714,6 +2067,23 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    pub fn set_chat_parent(
+        &mut self,
+        chat_id: &str,
+        parent_chat_id: Option<&str>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("parentChatId", opt_str(parent_chat_id))]),
+        );
+        Ok(true)
+    }
+
     pub fn set_chat_archived(&mut self, chat_id: &str, archived: bool) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
             return Ok(false);
@@ -1725,6 +2095,71 @@ impl RegistryDoc {
             fields([("archived", json!(archived))]),
         );
         Ok(true)
+    }
+
+    /// The host's view of a chat2 room's head seq, carried on the chat row
+    /// (`headSeq`) so viewers can tell a stale local copy from a fresh one
+    /// without opening the room. Monotonic: no write when the stored head is
+    /// already >= `head_seq`; `false` when the row doesn't exist. The edge
+    /// passes the field through untouched and older clients ignore it.
+    pub fn set_chat_head(&mut self, chat_id: &str, head_seq: u64) -> Result<bool, DocError> {
+        let Some(row) = self.overlay_row(KIND_CHATS, chat_id) else {
+            return Ok(false);
+        };
+        let current = row.fields.get("headSeq").and_then(Value::as_u64);
+        if current.is_some_and(|seq| seq >= head_seq) {
+            return Ok(true);
+        }
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("headSeq", json!(head_seq))]),
+        );
+        Ok(true)
+    }
+
+    /// The published head of `chat_id`'s room, if its host has written one.
+    pub fn chat_head(&self, chat_id: &str) -> Option<u64> {
+        self.overlay_row(KIND_CHATS, chat_id)?
+            .fields
+            .get("headSeq")?
+            .as_u64()
+    }
+
+    /// `(chat id, host device, headSeq)` for every live, unarchived chat2
+    /// chat whose host has published a head marker — the viewer's staleness
+    /// input ([`Self::set_chat_head`]). Chats without a marker (older hosts)
+    /// are absent: nothing is known about them, so nothing is fetched. With
+    /// cold archiving on ([`Self::enable_cold_archive`]) archived rows are
+    /// not in memory at all; the `archived` check covers hosts that keep
+    /// every row.
+    pub fn chat_heads(&self) -> Vec<ChatHead> {
+        self.overlay_rows_ref(KIND_CHATS)
+            .into_iter()
+            .filter(|row| {
+                !row.fields
+                    .get("archived")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+            })
+            .filter(|row| {
+                row.fields
+                    .get("roomGen")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1)
+                    >= 2
+            })
+            .filter_map(|row| {
+                let head_seq = row.fields.get("headSeq")?.as_u64()?;
+                let device_id = row.fields.get("deviceId")?.as_str()?.to_owned();
+                Some(ChatHead {
+                    chat_id: row.id.clone(),
+                    device_id,
+                    head_seq,
+                })
+            })
+            .collect()
     }
 
     /// The chat's activity times, and nothing else on its row.
@@ -1876,6 +2311,47 @@ impl RegistryDoc {
         Ok(true)
     }
 
+    /// The config the chat's next user turn runs with, picked while a turn
+    /// was running (`None` withdraws the pick). The host applies it as that
+    /// turn starts ([`Self::apply_chat_next_config`]); `config` is untouched
+    /// until then, so the live turn's provider stays what the row says.
+    pub fn set_chat_next_config(
+        &mut self,
+        chat_id: &str,
+        config: Option<&ChatConfig>,
+    ) -> Result<bool, DocError> {
+        if !self.row_exists(KIND_CHATS, chat_id) {
+            return Ok(false);
+        }
+        let value = match config {
+            Some(config) => serde_json::to_value(config)?,
+            None => Value::Null,
+        };
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("nextConfig", value)]),
+        );
+        Ok(true)
+    }
+
+    /// Make the chat's pending next-turn config its config, in one write, and
+    /// return it. `None` (nothing written) when no pick is pending.
+    pub fn apply_chat_next_config(&mut self, chat_id: &str) -> Result<Option<ChatConfig>, DocError> {
+        let Some(next) = self.chat(chat_id)?.and_then(|chat| chat.next_config) else {
+            return Ok(None);
+        };
+        let value = serde_json::to_value(&next)?;
+        self.write(
+            KIND_CHATS,
+            chat_id,
+            OpKind::Update,
+            fields([("config", value), ("nextConfig", Value::Null)]),
+        );
+        Ok(Some(next))
+    }
+
     /// Host-side resume continuity. An empty `session_id` is the explicit
     /// "do not resume" tombstone written after a harness rejects a resume.
     pub fn set_chat_harness_session(
@@ -1903,11 +2379,13 @@ impl RegistryDoc {
         Ok(true)
     }
 
-    /// Host-side sidebar freshness: preview + timestamp of the latest message.
+    /// Host-side sidebar freshness: preview, author and timestamp of the
+    /// latest message.
     pub fn set_chat_last_message(
         &mut self,
         chat_id: &str,
         preview: &str,
+        role: MessageAuthor,
         at: DateTime<Utc>,
     ) -> Result<bool, DocError> {
         if !self.row_exists(KIND_CHATS, chat_id) {
@@ -1919,6 +2397,7 @@ impl RegistryDoc {
             OpKind::Update,
             fields([
                 ("lastMessagePreview", json!(preview)),
+                ("lastMessageAuthor", json!(role.as_str())),
                 ("lastMessageAt", json!(at.timestamp_millis())),
             ]),
         );
@@ -1960,6 +2439,14 @@ impl RegistryDoc {
         ]);
         self.write(KIND_SESSIONS, &session.chat_id.clone(), OpKind::Upsert, set);
         Ok(())
+    }
+
+    /// One session-status row, overlay applied.
+    pub fn session(&self, chat_id: &str) -> Result<Option<Session>, DocError> {
+        Ok(self
+            .overlay_row(KIND_SESSIONS, chat_id)
+            .and_then(|row| row_to::<crate::workspace::RawSession>(&row))
+            .map(Session::from))
     }
 
     pub fn read_sessions(&self) -> Result<Vec<Session>, DocError> {
@@ -2008,7 +2495,8 @@ impl RegistryDoc {
         let removed: Vec<_> = self
             .ordered_sidebar_pins()
             .into_iter()
-            .filter(|(id, _)| !known.contains(id))
+            // A cold chat is not in `chat_ids` and still exists.
+            .filter(|(id, _)| !known.contains(id) && !self.row_exists(KIND_CHATS, id))
             .collect();
         for (id, _) in &removed {
             self.change_sidebar_pin(&zeron_proto::SidebarPinChange::Unpin {
@@ -2025,6 +2513,48 @@ impl RegistryDoc {
             chats: self.read_chats()?,
             sessions: self.read_sessions()?,
         })
+    }
+
+    /// Bring a `state` previously produced by [`Self::read_all`] (or by this)
+    /// up to date by re-reading only the rows in `changes`. Every vector
+    /// keeps `read_all`'s id order, so the result equals a fresh `read_all`.
+    pub fn refresh_state(
+        &self,
+        state: &mut WorkspaceState,
+        changes: &RegistryChanges,
+    ) -> Result<(), DocError> {
+        if changes.all {
+            *state = self.read_all()?;
+            return Ok(());
+        }
+        fn put<T>(rows: &mut Vec<T>, id: &str, key: impl Fn(&T) -> &str, next: Option<T>) {
+            match (rows.binary_search_by(|row| key(row).cmp(id)), next) {
+                (Ok(at), Some(next)) => rows[at] = next,
+                (Ok(at), None) => {
+                    rows.remove(at);
+                }
+                (Err(at), Some(next)) => rows.insert(at, next),
+                (Err(_), None) => {}
+            }
+        }
+        for id in changes.ids(KIND_DEVICES) {
+            put(&mut state.devices, id, |d| d.id.as_str(), self.device(id)?);
+        }
+        for id in changes.ids(KIND_SPACES) {
+            put(&mut state.spaces, id, |s| s.id.as_str(), self.space(id)?);
+        }
+        for id in changes.ids(KIND_CHATS) {
+            put(&mut state.chats, id, |c| c.id.as_str(), self.chat(id)?);
+        }
+        for id in changes.ids(KIND_SESSIONS) {
+            put(
+                &mut state.sessions,
+                id,
+                |s| s.chat_id.as_str(),
+                self.session(id)?,
+            );
+        }
+        Ok(())
     }
 
     // ── migration ───────────────────────────────────────────────────────────
@@ -2099,6 +2629,10 @@ impl RegistryDoc {
                 Some(config) => serde_json::to_value(config)?,
                 None => Value::Null,
             };
+            let next_config = match &chat.next_config {
+                Some(config) => serde_json::to_value(config)?,
+                None => Value::Null,
+            };
             seed(
                 KIND_CHATS,
                 &chat.id,
@@ -2112,9 +2646,14 @@ impl RegistryDoc {
                     ("branch", opt_str(chat.branch.as_deref())),
                     ("checkoutId", opt_str(chat.checkout_id.as_deref())),
                     ("config", config),
+                    ("nextConfig", next_config),
                     (
                         "lastMessagePreview",
                         opt_str(chat.last_message_preview.as_deref()),
+                    ),
+                    (
+                        "lastMessageAuthor",
+                        opt_str(chat.last_message_author.map(MessageAuthor::as_str)),
                     ),
                     ("lastMessageAt", opt_ms(chat.last_message_at)),
                     ("createdAt", json!(chat.created_at.timestamp_millis())),

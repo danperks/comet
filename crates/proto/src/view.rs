@@ -124,6 +124,74 @@ pub fn running_subagents(session: Option<&Session>, now: DateTime<Utc>) -> u32 {
         .map_or(0, |s| s.running_subagents)
 }
 
+/// What a working chat is doing right now, for the running-children card
+/// and any other "live" subline. Live terminal work wins (an active OSC 7501
+/// program report: its title or app, then its message), then the assistant's
+/// latest reply text. The user's prompt is never activity: a child that has
+/// only its brief so far — or a row an older engine wrote without the role
+/// tag — yields `None`, and the caller shows nothing or "Starting…". Pure.
+pub fn live_activity(chat: &Chat, session: Option<&Session>) -> Option<String> {
+    if let Some(activity) = session.and_then(|s| s.terminal_activity.as_ref())
+        && activity.report.state.active()
+    {
+        let report = &activity.report;
+        let head = report
+            .title
+            .as_deref()
+            .or(report.app.as_deref())
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let message = report
+            .message
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let line = match (head, message) {
+            (Some(head), Some(message)) => format!("{head} · {message}"),
+            (Some(one), None) | (None, Some(one)) => one.to_owned(),
+            (None, None) => String::new(),
+        };
+        let line = single_line(&line);
+        if !line.is_empty() {
+            return Some(line);
+        }
+    }
+    if chat.last_message_author != Some(crate::MessageAuthor::Assistant) {
+        return None;
+    }
+    chat.last_message_preview
+        .as_deref()
+        .map(single_line)
+        .filter(|line| !line.is_empty())
+}
+
+/// Whether a top-level chat shows its running-children card, given the
+/// chat's own display status (with any in-flight send reading Working).
+/// While its own turn runs, its working indicator says it is busy; the card
+/// is for a parent that is idle while its workers are not. Pure.
+pub fn shows_running_children(parent: ChatIndicator) -> bool {
+    parent != ChatIndicator::Working
+}
+
+/// Splits a worker chat title into its task tag and the rest:
+/// `"t-12: Fix the test"` → `(Some("t-12"), "Fix the test")`. Titles without
+/// the `start_worker` prefix come back whole. Pure.
+pub fn split_task_tag(title: &str) -> (Option<&str>, &str) {
+    let rest = title.strip_prefix("t-").unwrap_or("");
+    let digits = rest.bytes().take_while(u8::is_ascii_digit).count();
+    if digits == 0 {
+        return (None, title);
+    }
+    let Some(after) = rest[digits..].strip_prefix(':') else {
+        return (None, title);
+    };
+    let body = after.trim_start();
+    if body.is_empty() {
+        return (None, title);
+    }
+    (Some(&title[..2 + digits]), body)
+}
+
 /// Background processes of a chat, staleness-checked like
 /// [`running_subagents`]: engines heartbeat a live runtime's row, so a row
 /// past [`SESSION_STALE_MS`] belongs to an engine that took its processes
@@ -647,6 +715,72 @@ mod gate_tests {
             native_display_status(&chat, Some(&session), later),
             ChatIndicator::Idle
         );
+    }
+
+    #[test]
+    fn live_activity_never_shows_the_prompt() {
+        use crate::{MessageAuthor, ProgramState, ProgramStatus, TerminalActivity};
+        let now = Utc::now();
+        let mut chat: Chat = serde_json::from_value(serde_json::json!({
+            "id": "chat", "deviceId": "dev", "archived": false,
+            "createdAt": now, "lastMessageAt": now,
+            "lastMessagePreview": "You are a worker for Zeron, a Zeron Agent, on one task.",
+        }))
+        .unwrap();
+        let mut session = running_session(0, now);
+        // Untagged (older engine) and user-tagged previews are the brief.
+        assert_eq!(live_activity(&chat, Some(&session)), None);
+        chat.last_message_author = Some(MessageAuthor::User);
+        assert_eq!(live_activity(&chat, Some(&session)), None);
+        assert_eq!(live_activity(&chat, None), None);
+        // A reply is what the child is doing; it flattens to one line.
+        chat.last_message_author = Some(MessageAuthor::Assistant);
+        chat.last_message_preview = Some("Reading the\n  test file".into());
+        assert_eq!(
+            live_activity(&chat, Some(&session)).as_deref(),
+            Some("Reading the test file")
+        );
+        // Live terminal work beats the reply; a finished report does not.
+        session.terminal_activity = Some(TerminalActivity {
+            terminal_id: "pty".into(),
+            updated_at: now,
+            report: ProgramStatus {
+                id: "".into(),
+                state: ProgramState::Working,
+                kind: None,
+                app: Some("cargo".into()),
+                title: Some("cargo test".into()),
+                message: Some("compiling zeron-ui".into()),
+                progress: None,
+            },
+        });
+        assert_eq!(
+            live_activity(&chat, Some(&session)).as_deref(),
+            Some("cargo test · compiling zeron-ui")
+        );
+        session.terminal_activity.as_mut().unwrap().report.title = None;
+        session.terminal_activity.as_mut().unwrap().report.message = None;
+        assert_eq!(live_activity(&chat, Some(&session)).as_deref(), Some("cargo"));
+        session.terminal_activity.as_mut().unwrap().report.state = ProgramState::Done;
+        assert_eq!(
+            live_activity(&chat, Some(&session)).as_deref(),
+            Some("Reading the test file")
+        );
+        chat.last_message_preview = Some("   ".into());
+        assert_eq!(live_activity(&chat, Some(&session)), None);
+    }
+
+    #[test]
+    fn task_tag_splits_off_worker_titles() {
+        assert_eq!(
+            split_task_tag("t-12: Fix the flaky test"),
+            (Some("t-12"), "Fix the flaky test")
+        );
+        assert_eq!(split_task_tag("t-7:Tight"), (Some("t-7"), "Tight"));
+        assert_eq!(split_task_tag("Review PR 27"), (None, "Review PR 27"));
+        assert_eq!(split_task_tag("t-: nope"), (None, "t-: nope"));
+        assert_eq!(split_task_tag("t-3 no colon"), (None, "t-3 no colon"));
+        assert_eq!(split_task_tag("t-3: "), (None, "t-3: "));
     }
 
     #[test]

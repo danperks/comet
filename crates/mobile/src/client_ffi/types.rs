@@ -444,6 +444,10 @@ pub struct PullRequest {
     pub state: PullRequestState,
     pub base_ref: String,
     pub head_ref: String,
+    /// Epoch millis of the latest transcript message that mentions `url`.
+    /// `0` when the link is only on the engine change request: that summary
+    /// has no `updated_at`.
+    pub posted_at_ms: u64,
 }
 
 impl From<&zc::ChangeRequestSummary> for PullRequest {
@@ -460,6 +464,7 @@ impl From<&zc::ChangeRequestSummary> for PullRequest {
             },
             base_ref: p.base_ref.clone(),
             head_ref: p.head_ref.clone(),
+            posted_at_ms: 0,
         }
     }
 }
@@ -482,6 +487,9 @@ pub struct SessionRow {
     pub title: String,
     pub has_title: bool,
     pub preview: Option<String>,
+    /// Live work while Working (terminal report or latest reply); never the
+    /// prompt. The running-subagents card's subline.
+    pub activity: Option<String>,
     /// `None` = projectless (host's home folder).
     pub project: Option<ProjectRef>,
     pub device_id: String,
@@ -547,6 +555,7 @@ impl From<&zc::SessionRow> for SessionRow {
             title: r.title.clone(),
             has_title: r.has_title,
             preview: r.preview.clone(),
+            activity: r.activity.clone(),
             project: r.project.as_ref().map(|p| ProjectRef {
                 id: p.id.clone(),
                 name: p.name.clone(),
@@ -746,6 +755,9 @@ pub struct WorkspaceSnapshot {
     pub pull_requests: PullRequestGroups,
     pub archived: Vec<SessionRow>,
     pub devices: Vec<DeviceView>,
+    /// Non-archived Agents, oldest first. Their coordinator chats are in
+    /// none of the session lists above.
+    pub agents: Vec<super::AgentRowView>,
 }
 
 impl From<&zc::WorkspaceSnapshot> for WorkspaceSnapshot {
@@ -761,6 +773,7 @@ impl From<&zc::WorkspaceSnapshot> for WorkspaceSnapshot {
             pull_requests: (&w.pull_requests).into(),
             archived: rows(&w.archived),
             devices: w.devices.iter().map(Into::into).collect(),
+            agents: w.agents.iter().map(|a| (&**a).into()).collect(),
         }
     }
 }

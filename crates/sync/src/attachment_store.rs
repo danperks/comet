@@ -353,6 +353,7 @@ mod tests {
                 payload: SessionCommandPayload::Steer {
                     prompt: "look".into(),
                     message_id: Some("m1".into()),
+                    interrupt: false,
                 },
             },
             uploads: vec![HeldUpload {

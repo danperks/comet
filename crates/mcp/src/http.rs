@@ -123,14 +123,19 @@ pub trait ExternalMcpProxy: Send + Sync {
 }
 
 /// One run's access: who it speaks for, its tools (made at its first
-/// call), its calls in flight (so a 2025 client's
+/// request, [`tools_for`]), its calls in flight (so a 2025 client's
 /// `notifications/cancelled` can stop one) and its `subscriptions/listen`
 /// streams. Not connection state: the same for every request the run's
 /// token makes. Its calls and streams end when the run's [`Grant`] drops.
 struct GrantState {
     token: String,
     origin: Origin,
-    tools: std::sync::OnceLock<Arc<Tools>>,
+    /// Its MCP client's per-call deadline ([`Tools::limit_calls`]).
+    call_limit: Option<std::time::Duration>,
+    tools: tokio::sync::OnceCell<Arc<Tools>>,
+    /// The run the engine waits to hear connected ([`Grant::expect_connected`]),
+    /// until its tools have been told.
+    expected_run: Mutex<Option<String>>,
     in_flight: Mutex<HashMap<String, tokio::task::AbortHandle>>,
     listens: Mutex<HashMap<u64, tokio::task::AbortHandle>>,
     next_listen: std::sync::atomic::AtomicU64,
@@ -154,6 +159,27 @@ impl Grant {
     pub fn token(&self) -> &str {
         &self.state.token
     }
+
+    /// The engine started `run` on this grant and waits to hear that its
+    /// agent connected to these tools: they say so (`McpConnected`, as a
+    /// `zeron mcp` process does for the run in its environment) at the
+    /// agent's first message past `initialize`, or now if it has already
+    /// sent one (a runtime started ahead of its run).
+    pub fn expect_connected(&self, run: &str) {
+        *lock(&self.state.expected_run) = Some(run.to_owned());
+        if let Some(tools) = self.state.tools.get() {
+            expect_run(&self.state, tools);
+        }
+    }
+}
+
+/// Tell the grant's tools which run the engine waits to hear about, once.
+/// Called wherever the tools are in hand, so a run named before they were
+/// made and one named after both reach them.
+fn expect_run(grant: &GrantState, tools: &Tools) {
+    if let Some(run) = lock(&grant.expected_run).take() {
+        crate::agent_tools::expect_connected(tools, &run);
+    }
 }
 
 impl std::fmt::Debug for Grant {
@@ -175,6 +201,14 @@ impl Drop for Grant {
         }
         for (_, stream) in lock(&self.state.listens).drain() {
             stream.abort();
+        }
+        // What its tools held for the run is handed back, as `zeron mcp`
+        // does when its agent closes stdin (the desktop lease: the next
+        // agent would otherwise wait out its idle timeout).
+        if let Some(tools) = self.state.tools.get().cloned()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            runtime.spawn(async move { crate::agent_tools::finish(&tools).await });
         }
     }
 }
@@ -268,11 +302,23 @@ impl McpHttpServer {
 
     /// A fresh token for one run speaking as `origin`.
     pub fn grant(&self, origin: Origin) -> std::io::Result<Grant> {
+        self.grant_limited(origin, None)
+    }
+
+    /// [`Self::grant`] for an agent whose MCP client abandons a tool call
+    /// after `call_limit`.
+    pub fn grant_limited(
+        &self,
+        origin: Origin,
+        call_limit: Option<std::time::Duration>,
+    ) -> std::io::Result<Grant> {
         let token = zeron_rpc::ipc_auth::generate_token()?;
         let state = Arc::new(GrantState {
             token,
             origin,
-            tools: std::sync::OnceLock::new(),
+            call_limit,
+            tools: tokio::sync::OnceCell::new(),
+            expected_run: Mutex::new(None),
             in_flight: Mutex::new(HashMap::new()),
             listens: Mutex::new(HashMap::new()),
             next_listen: std::sync::atomic::AtomicU64::new(0),
@@ -513,11 +559,24 @@ fn modernize(mut response: Value, method: &str) -> Value {
     response
 }
 
-fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
-    grant
+/// The grant's tools, made at its first request with what they may offer
+/// decided ([`crate::agent_tools::init_served`]), as `zeron mcp` decides it
+/// when its process starts. Requests that arrive meanwhile wait for it.
+async fn tools_for(inner: &Inner, grant: &GrantState) -> Arc<Tools> {
+    let tools = grant
         .tools
-        .get_or_init(|| (inner.factory)(&grant.origin))
-        .clone()
+        .get_or_init(|| async {
+            let tools = (inner.factory)(&grant.origin);
+            if let Some(limit) = grant.call_limit {
+                tools.limit_calls(limit);
+            }
+            crate::agent_tools::init_served(&tools).await;
+            tools
+        })
+        .await
+        .clone();
+    expect_run(grant, &tools);
+    tools
 }
 
 fn external_server_id(path: &str) -> Option<&str> {
@@ -705,6 +764,15 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
         _ => tracing::debug!(chat = ?grant.origin.chat_id, method, ?era, "agent MCP request"),
     }
 
+    // Anything past a 2025 client's opening `initialize` comes from an agent
+    // that has this server: the engine waiting to hear so is told, once.
+    // (Not the `initialize` itself: answering it is not the agent having
+    // read the answer.)
+    if !(era == Era::Legacy && method == "initialize") {
+        let tools = tools_for(&inner, &grant).await;
+        crate::agent_tools::agent_connected(&tools);
+    }
+
     let Some(id) = id else {
         // Notifications. The 2026 transport has none (closing a stream is
         // the cancel); a 2025 client cancels by id.
@@ -740,7 +808,7 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
             }
             match method.as_str() {
                 "server/discover" => {
-                    let tools = tools_for(&inner, &grant);
+                    let tools = tools_for(&inner, &grant).await;
                     json_response(
                         StatusCode::OK,
                         &json!({
@@ -762,15 +830,20 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                         }),
                     )
                 }
-                "subscriptions/listen" => listen(&inner, &grant, id, &params),
+                "subscriptions/listen" => {
+                    listen(tools_for(&inner, &grant).await, &grant, id, &params)
+                }
                 // Gone in this revision (handshake, liveness by request).
                 "initialize" | "ping" | "logging/setLevel" => json_response(
                     StatusCode::NOT_FOUND,
                     &error_response(id, METHOD_NOT_FOUND, &format!("unknown method: {method}")),
                 ),
-                "tools/call" => call(&inner, &grant, &headers, id, method, params, true),
+                "tools/call" => {
+                    let tools = tools_for(&inner, &grant).await;
+                    call(tools, &grant, &headers, id, method, params, true)
+                }
                 _ => {
-                    let tools = tools_for(&inner, &grant);
+                    let tools = tools_for(&inner, &grant).await;
                     let response = handle_request(&tools, id, &method, params).await;
                     let status = if response["error"]["code"] == METHOD_NOT_FOUND {
                         StatusCode::NOT_FOUND
@@ -792,11 +865,14 @@ async fn handle(inner: Arc<Inner>, request: Request<hyper::body::Incoming>) -> R
                 );
             }
             match method.as_str() {
-                "tools/call" => call(&inner, &grant, &headers, id, method, params, false),
+                "tools/call" => {
+                    let tools = tools_for(&inner, &grant).await;
+                    call(tools, &grant, &headers, id, method, params, false)
+                }
                 // `initialize` included: answered with no session id, so the
                 // client sends none (and one sent anyway is ignored).
                 _ => {
-                    let tools = tools_for(&inner, &grant);
+                    let tools = tools_for(&inner, &grant).await;
                     json_response(StatusCode::OK, &handle_request(&tools, id, &method, params).await)
                 }
             }
@@ -866,7 +942,7 @@ fn sse_body<G: Send + 'static>(rx: mpsc::Receiver<Bytes>, guard: G) -> Body {
 /// progress and keep-alives while it runs) when the client takes one, else
 /// as one JSON object once it ends.
 fn call(
-    inner: &Arc<Inner>,
+    tools: Arc<Tools>,
     grant: &Arc<GrantState>,
     headers: &HeaderMap,
     id: Value,
@@ -874,7 +950,6 @@ fn call(
     params: Value,
     modern: bool,
 ) -> Response<Body> {
-    let tools = tools_for(inner, grant);
     let progress_token = params
         .get("_meta")
         .and_then(|meta| meta.get("progressToken"))
@@ -950,13 +1025,12 @@ fn call(
 /// `subscriptions/listen` (2026): acknowledge what's honoured — tool-list
 /// changes only — and then send each one, tagged with the subscription, on
 /// this stream until the client closes it.
-fn listen(inner: &Arc<Inner>, grant: &Arc<GrantState>, id: Value, params: &Value) -> Response<Body> {
+fn listen(tools: Arc<Tools>, grant: &Arc<GrantState>, id: Value, params: &Value) -> Response<Body> {
     let wants_tools = params
         .get("notifications")
         .and_then(|filter| filter.get("toolsListChanged"))
         .and_then(Value::as_bool)
         .unwrap_or(false);
-    let tools = tools_for(inner, grant);
     let (out_tx, out_rx) = mpsc::channel::<Bytes>(16);
     // Registered before it runs, under the lock a dropping grant drains.
     let mut listens = lock(&grant.listens);

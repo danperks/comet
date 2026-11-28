@@ -150,8 +150,11 @@ local function tile(props: Props): Node
 			props.inside or ui.text {
 				if type(props.label) == "function" or control.is_message(props.label) then initial else initial(),
 				-- (A big tile's initial grows with it: half its side.)
+				-- (Forge, sidebar-project-icon: and a tile smaller than a
+				-- row's shrinks it, so it stays inside.)
 				text_size = if size >= 32
 					then ui.raw(math.floor(size * 0.46 + 0.5), "a big tile's initial, in proportion to it")
+					elseif size < 16 then ui.raw(math.floor(size * 0.67 + 0.5), "a small tile's initial, in proportion to it")
 					else "$font.size.xs",
 				weight = "$font.weight.semibold",
 			},

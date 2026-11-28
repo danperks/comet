@@ -8,7 +8,7 @@ final class TransitionTourTests: XCTestCase {
         let app = XCUIApplication()
         app.launchArguments = ["-demo"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["Sessions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Zeron"].waitForExistence(timeout: 10))
         sleep(1)
         // Push a session, then pop.
         app.cells.matching(identifier: "session-chat-cjk").firstMatch.tap()
@@ -41,7 +41,7 @@ extension TransitionTourTests {
         let app = XCUIApplication()
         app.launchArguments = ["-demo"]
         app.launch()
-        XCTAssertTrue(app.staticTexts["Sessions"].waitForExistence(timeout: 10))
+        XCTAssertTrue(app.staticTexts["Zeron"].waitForExistence(timeout: 10))
         sleep(1)
         app.cells.matching(identifier: "session-chat-cjk").firstMatch.tap()
         sleep(2)

@@ -1,7 +1,8 @@
 //! RegistryClient — WebSocket transport for the workspace registry
 //! (docs/registry-sync.md): hello/cursor handshake, push/ack for pending op
-//! batches, merged-row broadcasts, presence beats, probe/redial liveness, and
-//! reconnect with exponential backoff.
+//! batches, merged-row broadcasts, presence and liveness beats (ephemera the
+//! room coalesces into `beat` frames for clients that declare the `live`
+//! capability), probe/redial liveness, and reconnect with exponential backoff.
 //!
 //! The client owns no row semantics: everything applies through the shared
 //! [`zeron_doc::RegistryDoc`] under a lock. Wire frames are JSON text —
@@ -84,7 +85,17 @@ pub enum RegistryEvent {
     Applied,
     /// A remote device's presence beat arrived, or a rejoin's own beat went out.
     Presence,
+    /// A remote engine's liveness beat moved `updatedAt` on some of its
+    /// session rows (in memory only — nothing to persist, nothing to push).
+    Liveness,
 }
+
+/// Capabilities this client declares in its hello. `live`: it understands
+/// `beat`/`live` frames and the `live` map in `state`, and may send `live`
+/// beats itself. A server that echoes the capability in its `state` frame
+/// accepts them; against an older edge the engine keeps writing rows.
+const CLIENT_CAPS: &[&str] = &["live"];
+const CAP_LIVE: &str = "live";
 
 // ── who can't follow the relay layer ────────────────────────────────────────
 
@@ -96,6 +107,7 @@ enum ClientFrame<'a> {
     Hello {
         cursor: Option<u64>,
         device: &'a str,
+        caps: &'a [&'a str],
     },
     Push {
         batch: &'a str,
@@ -104,7 +116,21 @@ enum ClientFrame<'a> {
     Presence {
         at: i64,
     },
+    /// The runs of `chats` (hosted here) are alive as of `at`. Memory-only
+    /// on the room, like presence; never a row write.
+    Live {
+        at: i64,
+        chats: &'a [String],
+    },
     Probe,
+}
+
+/// One device's latest liveness beat as the room relays it.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LiveBeat {
+    pub at: i64,
+    #[serde(default)]
+    pub chats: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -118,6 +144,11 @@ enum ServerFrame {
         rows: Vec<RegistryRow>,
         #[serde(default)]
         presence: HashMap<String, i64>,
+        #[serde(default)]
+        live: HashMap<String, LiveBeat>,
+        /// What the room speaks beyond the base protocol (see `CLIENT_CAPS`).
+        #[serde(default)]
+        caps: Vec<String>,
     },
     Rows {
         seq: u64,
@@ -132,6 +163,14 @@ enum ServerFrame {
     Presence {
         device: String,
         at: i64,
+    },
+    /// Coalesced ephemera (capable sockets only): every presence beat and
+    /// liveness beat the room saw in its last window, in one frame.
+    Beat {
+        #[serde(default)]
+        presence: HashMap<String, i64>,
+        #[serde(default)]
+        live: HashMap<String, LiveBeat>,
     },
     #[serde(rename = "probe-ok")]
     ProbeOk {
@@ -275,7 +314,10 @@ pub struct RegistryClient {
     probe: mpsc::Sender<()>,
     redial: mpsc::Sender<()>,
     presence_out: mpsc::Sender<i64>,
+    live_out: mpsc::Sender<(i64, Vec<String>)>,
     presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
+    /// The room echoed the `live` capability in its last `state`.
+    server_live: Arc<std::sync::atomic::AtomicBool>,
     own_beat: Arc<std::sync::atomic::AtomicI64>,
     last_asked: Arc<Mutex<Option<tokio::time::Instant>>>,
     stats: Arc<Stats>,
@@ -352,7 +394,9 @@ impl RegistryClient {
         let (probe_tx, probe_rx) = mpsc::channel(1);
         let (redial_tx, redial_rx) = mpsc::channel(1);
         let (presence_tx, presence_rx) = mpsc::channel(4);
+        let (live_tx, live_rx) = mpsc::channel(4);
         let presence = Arc::new(Mutex::new(HashMap::new()));
+        let server_live = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let own_beat = Arc::new(std::sync::atomic::AtomicI64::new(0));
         let last_asked = Arc::new(Mutex::new(None));
         let stats = Arc::new(Stats::default());
@@ -368,12 +412,15 @@ impl RegistryClient {
             probe_rx,
             redial_rx,
             presence_rx,
+            live_rx,
             presence: presence.clone(),
+            server_live: server_live.clone(),
             own_beat: own_beat.clone(),
             last_asked: last_asked.clone(),
             stats: stats.clone(),
             transport,
             sync_busy: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            gates: Arc::default(),
         };
         let task = tokio::spawn(actor.run(ready_tx));
 
@@ -386,7 +433,9 @@ impl RegistryClient {
                 probe: probe_tx,
                 redial: redial_tx,
                 presence_out: presence_tx,
+                live_out: live_tx,
                 presence,
+                server_live,
                 own_beat,
                 last_asked,
                 stats,
@@ -420,6 +469,25 @@ impl RegistryClient {
     pub fn set_presence(&self, at: i64) {
         *lock(&self.last_asked) = Some(tokio::time::Instant::now());
         let _ = self.presence_out.try_send(at);
+    }
+
+    /// Whether the room accepts liveness beats ([`Self::set_liveness`]). An
+    /// older edge does not; callers then keep the row-write heartbeat.
+    pub fn supports_liveness(&self) -> bool {
+        self.server_live.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Publish one liveness beat: the runs of `chats` (hosted by this
+    /// device) are alive as of `at`. One small frame covers every running
+    /// chat; the room relays it as ephemera, and peers move only the
+    /// `updatedAt` of those session rows ([`RegistryDoc::apply_liveness`]).
+    /// Dropped when the room lacks the capability or the socket is down —
+    /// beats are periodic, so the next one covers it.
+    pub fn set_liveness(&self, at: i64, chats: Vec<String>) {
+        if !self.supports_liveness() || chats.is_empty() {
+            return;
+        }
+        let _ = self.live_out.try_send((at, chats));
     }
 
     /// Remote devices' live presence beats (entries within the 30s TTL),
@@ -500,7 +568,9 @@ struct Actor {
     probe_rx: mpsc::Receiver<()>,
     redial_rx: mpsc::Receiver<()>,
     presence_rx: mpsc::Receiver<i64>,
+    live_rx: mpsc::Receiver<(i64, Vec<String>)>,
     presence: Arc<Mutex<HashMap<String, (i64, tokio::time::Instant)>>>,
+    server_live: Arc<std::sync::atomic::AtomicBool>,
     /// Our own last beat that went out on a live session (0 = none yet).
     own_beat: Arc<std::sync::atomic::AtomicI64>,
     /// When the host last asked for a beat ([`RegistryClient::set_presence`]).
@@ -513,6 +583,7 @@ struct Actor {
     transport: Option<Arc<dyn RegistryTransport>>,
     /// One offline sync in flight at a time.
     sync_busy: Arc<std::sync::atomic::AtomicBool>,
+    gates: Arc<crate::endpoint_gate::RegistryGates>,
 }
 
 enum SessionEnd {
@@ -718,6 +789,7 @@ impl Actor {
         let hello = serde_json::to_string(&ClientFrame::Hello {
             cursor,
             device: &self.device_id,
+            caps: CLIENT_CAPS,
         })
         .expect("hello serializes");
         if pipe.tx.send(hello).await.is_err() {
@@ -745,6 +817,8 @@ impl Actor {
             gc_floor,
             rows,
             presence,
+            live,
+            caps,
         })) = state
         else {
             tracing::warn!("registry: no state frame within deadline");
@@ -760,13 +834,10 @@ impl Actor {
                 tracing::info!("registry: server behind local state; re-seeding");
             }
         }
-        {
-            let now = tokio::time::Instant::now();
-            let mut map = lock(&self.presence);
-            for (device, at) in presence {
-                map.insert(device, (at, now));
-            }
-        }
+        self.server_live
+            .store(caps.iter().any(|c| c == CAP_LIVE), Relaxed);
+        self.absorb_presence(presence);
+        self.absorb_live(&live);
         self.stats.connected.store(true, Relaxed);
         self.stats.synced.store(true, Relaxed);
         self.stats.last_pushed_ms.store(epoch_ms(), Relaxed);
@@ -829,6 +900,17 @@ impl Actor {
                         }
                     }
                 }
+                beat = self.live_rx.recv() => {
+                    if let Some((at, chats)) = beat
+                        && self.server_live.load(Relaxed)
+                    {
+                        let frame = serde_json::to_string(&ClientFrame::Live { at, chats: &chats })
+                            .expect("live serializes");
+                        if pipe.tx.send(frame).await.is_err() {
+                            return SessionEnd::Reconnect;
+                        }
+                    }
+                }
                 _ = self.probe_rx.recv() => {
                     if !self.send_probe(&mut pipe, &mut probe_deadline).await {
                         return SessionEnd::Reconnect;
@@ -855,6 +937,37 @@ impl Actor {
                     }
                 }
             }
+        }
+    }
+
+    /// Record remote presence beats (device → epoch ms, stamped now).
+    fn absorb_presence(&self, presence: HashMap<String, i64>) {
+        if presence.is_empty() {
+            return;
+        }
+        let now = tokio::time::Instant::now();
+        let mut map = lock(&self.presence);
+        for (device, at) in presence {
+            map.insert(device, (at, now));
+        }
+    }
+
+    /// Apply remote liveness beats to the doc (in memory) and tell watchers
+    /// when a row's freshness actually moved. Our own beats are not news.
+    fn absorb_live(&self, live: &HashMap<String, LiveBeat>) {
+        if live.is_empty() {
+            return;
+        }
+        let moved = {
+            let mut doc = lock(&self.doc);
+            live.iter()
+                .filter(|(device, _)| **device != self.device_id)
+                .fold(false, |moved, (device, beat)| {
+                    doc.apply_liveness(device, beat.at, &beat.chats) || moved
+                })
+        };
+        if moved {
+            let _ = self.events.send(RegistryEvent::Liveness);
         }
     }
 
@@ -905,16 +1018,24 @@ impl Actor {
         let doc = self.doc.clone();
         let events = self.events.clone();
         let presence = self.presence.clone();
+        let server_live = self.server_live.clone();
+        let device_id = self.device_id.clone();
         let stats = self.stats.clone();
         let busy = self.sync_busy.clone();
+        let gates = self.gates.clone();
         tokio::spawn(async move {
             let batches: Vec<PendingBatch> = lock(&doc).take_pushable();
             let mut push_failed = false;
             for batch in &batches {
+                if !gates.push.open() {
+                    push_failed = true;
+                    break;
+                }
                 let body =
                     serde_json::json!({ "batch": batch.batch, "ops": batch.ops }).to_string();
                 match transport.push(body).await {
                     Ok(ack) => {
+                        gates.push.reset();
                         let parsed = serde_json::from_str::<serde_json::Value>(&ack)
                             .ok()
                             .and_then(|v| {
@@ -941,6 +1062,7 @@ impl Actor {
                     }
                     Err(err) => {
                         tracing::warn!(error = %err, "registry: http push failed; will retry");
+                        gates.push.note(&err);
                         push_failed = true;
                         break;
                     }
@@ -951,6 +1073,10 @@ impl Actor {
                 // that until the next socket disconnect — un-mark so the
                 // next cycle (HTTP or WS) retries them.
                 lock(&doc).mark_disconnected();
+            }
+            if !gates.pull.open() {
+                busy.store(false, Relaxed);
+                return;
             }
             let since = lock(&doc).cursor();
             match transport.fetch(since).await {
@@ -964,12 +1090,23 @@ impl Actor {
                         rows: Vec<RegistryRow>,
                         #[serde(default)]
                         presence: HashMap<String, i64>,
+                        #[serde(default)]
+                        live: HashMap<String, LiveBeat>,
+                        #[serde(default)]
+                        caps: Vec<String>,
                     }
                     match serde_json::from_str::<PullBody>(&body) {
                         Ok(pull) => {
+                            gates.pull.reset();
                             let mut d = lock(&doc);
                             d.apply_state(pull.seq, pull.full, pull.gc_floor, pull.rows);
+                            for (device, beat) in &pull.live {
+                                if *device != device_id {
+                                    d.apply_liveness(device, beat.at, &beat.chats);
+                                }
+                            }
                             drop(d);
+                            server_live.store(pull.caps.iter().any(|c| c == CAP_LIVE), Relaxed);
                             let now = tokio::time::Instant::now();
                             let mut map = lock(&presence);
                             for (device, at) in pull.presence {
@@ -982,11 +1119,13 @@ impl Actor {
                         }
                         Err(err) => {
                             tracing::warn!(error = %err, "registry: http pull body unparseable");
+                            gates.pull.close(&err);
                         }
                     }
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "registry: http pull failed; will retry");
+                    gates.pull.note(&err);
                 }
             }
             busy.store(false, Relaxed);
@@ -1040,6 +1179,13 @@ impl Actor {
                 lock(&self.presence).insert(device, (at, tokio::time::Instant::now()));
                 let _ = self.events.send(RegistryEvent::Presence);
             }
+            ServerFrame::Beat { presence, live } => {
+                if !presence.is_empty() {
+                    self.absorb_presence(presence);
+                    let _ = self.events.send(RegistryEvent::Presence);
+                }
+                self.absorb_live(&live);
+            }
             ServerFrame::ProbeOk { .. } => {
                 self.stats.last_pushed_ms.store(epoch_ms(), Relaxed);
             }
@@ -1049,18 +1195,18 @@ impl Actor {
                 gc_floor,
                 rows,
                 presence,
-                ..
+                live,
+                caps,
             } => {
                 // Servers only send state as a hello answer, but applying a
                 // late duplicate is harmless and simpler than special-casing.
                 let mut doc = lock(&self.doc);
                 doc.apply_state(seq, full, gc_floor, rows);
                 drop(doc);
-                let now = tokio::time::Instant::now();
-                let mut map = lock(&self.presence);
-                for (device, at) in presence {
-                    map.insert(device, (at, now));
-                }
+                self.server_live
+                    .store(caps.iter().any(|c| c == CAP_LIVE), Relaxed);
+                self.absorb_presence(presence);
+                self.absorb_live(&live);
                 let _ = self.events.send(RegistryEvent::Applied);
             }
             ServerFrame::Error { code, message } => {

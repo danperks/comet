@@ -5,7 +5,7 @@
 
 use zeron_cli::EngineCommand;
 
-use crate::{auth_cli, engine_config_from_env, ipc_cli, mcp_cli, plugin_cli};
+use crate::{auth_cli, engine_config_from_env, forge_import_cli, ipc_cli, mcp_cli, plugin_cli};
 
 pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
     match command {
@@ -57,6 +57,11 @@ pub fn run_engine_command(command: EngineCommand) -> anyhow::Result<()> {
                 config.ipc_port,
                 &config.data_dir,
             ))
+        }
+        EngineCommand::ImportForge(args) => {
+            let runtime = tokio::runtime::Runtime::new()?;
+            let config = engine_config_from_env();
+            runtime.block_on(forge_import_cli::run(config.ipc_port, &config.data_dir, args))
         }
         EngineCommand::Engine => crate::background::run(),
         EngineCommand::DiscoverModels(harness) => {

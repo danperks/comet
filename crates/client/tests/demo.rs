@@ -638,6 +638,145 @@ fn provider_switch_needs_a_host_that_switches() {
     client.set_session_config("chat-blog", &model).unwrap();
 }
 
+#[test]
+fn demo_agents_list_answer_and_pause_through_the_host_rpcs() {
+    let (client, _dir) = demo(fast());
+    let ws = client.workspace();
+    let agents: Vec<(&str, String)> = ws
+        .agents
+        .iter()
+        .map(|a| (a.name.as_str(), a.status_label()))
+        .collect();
+    assert_eq!(
+        agents,
+        [
+            ("Release train", "Needs you".to_owned()),
+            ("Issue triage", "Working · 1 worker".to_owned()),
+            ("Docs gardener", "Paused".to_owned()),
+        ]
+    );
+    // Coordinators open by id but are listed only under Agents.
+    assert!(ws.session("chat-agent-release").is_some());
+    assert!(
+        !ws.front
+            .recent
+            .iter()
+            .any(|r| r.id.starts_with("chat-agent"))
+    );
+    assert_eq!(
+        ws.agent_for_chat("chat-agent-release")
+            .map(|a| a.id.as_str()),
+        Some("agent-release")
+    );
+
+    let rt = zeron_client::runtime::shared();
+    let detail = rt.block_on(client.agent_detail("agent-release")).unwrap();
+    let view = client.agent_detail_view("agent-release", &detail);
+    let groups: Vec<&str> = view.board.iter().map(|g| g.label.as_str()).collect();
+    assert_eq!(
+        groups,
+        [
+            "Running",
+            "Verifying / Review",
+            "Pending",
+            "Blocked",
+            "Done",
+            "Cancelled"
+        ]
+    );
+    let running = &view.board[0].tasks[0];
+    assert_eq!(
+        running.worker_chat_id.as_deref(),
+        Some("chat-agent-w-flaky")
+    );
+    assert_eq!(
+        running.worker.as_ref().map(|w| w.indicator),
+        Some(ChatIndicator::Working)
+    );
+    // One decision waits on the user: a choice, answered in the chat.
+    let open: Vec<_> = detail.inbox.iter().filter(|i| i.is_open()).collect();
+    assert_eq!(open.len(), 1);
+    assert_eq!(open[0].options, ["Ship without notarizing", "Wait for me"]);
+    let memory = rt
+        .block_on(client.read_agent_memory("agent-release", "MEMORY.md"))
+        .unwrap();
+    assert!(memory.starts_with("# Release train"));
+
+    let frames = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let seen = frames.clone();
+    let watch = rt
+        .block_on(client.watch_agent_detail(
+            "agent-release",
+            move |detail| seen.lock().unwrap().push(detail),
+            || {},
+        ))
+        .unwrap();
+    wait_for("the first frame", Duration::from_secs(5), || {
+        frames.lock().unwrap().len() == 1
+    });
+    rt.block_on(client.answer_agent("agent-release", "q-1", "Wait for me"))
+        .unwrap();
+    wait_for("the answered frame", Duration::from_secs(5), || {
+        frames.lock().unwrap().len() == 2
+    });
+    let answered = frames.lock().unwrap()[1].clone();
+    assert!(answered.inbox.iter().all(|i| !i.is_open()));
+    watch.cancel();
+    wait_for(
+        "the row to drop its question",
+        Duration::from_secs(5),
+        || client.workspace().agents[0].status_label() != "Needs you",
+    );
+
+    let patch = zeron_proto::agents::AgentPatch {
+        state: Some(zeron_proto::agents::AgentState::Paused),
+        ..Default::default()
+    };
+    rt.block_on(client.update_agent("agent-triage", &patch))
+        .unwrap();
+    assert_eq!(
+        client.agent("agent-triage").map(|a| a.state),
+        Some(zeron_proto::agents::AgentState::Paused)
+    );
+}
+
+#[test]
+fn a_new_demo_agent_lists_with_its_coordinator_out_of_sessions() {
+    let (client, _dir) = demo(fast());
+    let coordinator = zeron_client::ChatConfig {
+        harness: zeron_proto::HarnessId::ClaudeCode,
+        model: Some("claude-opus-5".into()),
+        reasoning: None,
+        model_options: Default::default(),
+        sandbox: zeron_proto::SandboxLevel::WorkspaceWrite,
+        access: Default::default(),
+        plan: false,
+    };
+    let mut params = zeron_client::agents::create_agent_params(
+        "Nightly",
+        &["space-edge".into()],
+        &coordinator,
+        zeron_proto::agents::Autonomy::Cautious,
+        "Keep the edge deploys green.",
+    )
+    .unwrap();
+    zeron_client::agents::set_agent_look(&mut params, Some("moon-stars"), Some("indigo")).unwrap();
+    let row = zeron_client::runtime::shared()
+        .block_on(client.create_agent("dev-vps", params))
+        .unwrap();
+    assert_eq!(row.device_id, "dev-vps", "the projects' host");
+    let ws = client.workspace();
+    let listed = ws.agents.iter().find(|a| a.id == row.id).expect("listed");
+    assert_eq!(listed.name, "Nightly");
+    assert_eq!(
+        (listed.icon.as_deref(), listed.tint.as_deref()),
+        (Some("moon-stars"), Some("indigo"))
+    );
+    assert_eq!(listed.status_label(), "Idle");
+    assert!(ws.session(&row.chat_id).is_some());
+    assert!(!ws.front.recent.iter().any(|r| r.id == row.chat_id));
+}
+
 /// The Activity view's data: a wait reads as Waiting (stoppable when it's a
 /// process), sleep is a synced write that reads back as Asleep, its time
 /// passing reads as woke until seen, and waking clears it.
