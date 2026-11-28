@@ -85,6 +85,10 @@ final class ScreenViewerHost: UIHostingController<ScreenViewerView> {
 
     override var prefersStatusBarHidden: Bool { true }
     override var prefersHomeIndicatorAutoHidden: Bool { true }
+    /// The viewer has no system bar, so opt out of iPhone Duo's trailing
+    /// vertical bar and its safe-area inset when the phone is shut.
+    @available(iOS 27.1, *)
+    override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }
 
     override func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
