@@ -161,6 +161,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var onOpenChat: ((String) -> Void)?
     /// A link to a file on the chat's host (a path, `file://`, `zeron-file:`).
     var onOpenFile: ((TranscriptFileLink) -> Void)?
+    /// The chat's online non-cloud host `(id, name)` when proxied browsing is
+    /// available for this transcript.
+    var proxyHostProvider: (() -> (id: String, name: String)?)?
+    /// Open a URL in the in-app proxied browser routed via `deviceId`.
+    var onOpenProxiedURL: ((URL, String) -> Void)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
     /// An attachment's picture, for an image chip opened full size.
@@ -852,6 +857,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             onOpenChat?(id)
             return
         }
+        // Loopback, mDNS, and Tailscale links route through the chat's online host.
+        if ProxiedBrowserURL.shouldProxyByDefault(url),
+           let host = proxyHostProvider?(),
+           let onOpenProxiedURL {
+            onOpenProxiedURL(url, host.id)
+            return
+        }
         switch SlackPermalink.handoff(for: url) {
         case .slackApp:
             // Universal links hand the https permalink to Slack when the app is installed.
@@ -900,8 +912,18 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
               let index = frame.indexOf(key: model.display.key)
         else { return nil }
         let block = model.display.copyText
-        return UIContextMenuConfiguration(identifier: NSNumber(value: model.display.key), previewProvider: nil) { _ in
+        let rowPoint = convert(location, to: row)
+        let tappedLinkURL: URL? = row.linkTarget(at: rowPoint).flatMap(URL.init(string:)).flatMap {
+            ProxiedBrowserURL.isHTTP($0) ? $0 : nil
+        }
+        let proxyHost = tappedLinkURL != nil ? proxyHostProvider?() : nil
+        return UIContextMenuConfiguration(identifier: NSNumber(value: model.display.key), previewProvider: nil) { [weak self] _ in
             var actions: [UIMenuElement] = []
+            if let url = tappedLinkURL, let host = proxyHost, let openProxied = self?.onOpenProxiedURL {
+                actions.append(UIAction(title: "Open via \(host.name)", image: UIImage(systemName: "globe")) { _ in
+                    openProxied(url, host.id)
+                })
+            }
             if !block.isEmpty {
                 actions.append(UIAction(title: "Copy", image: UIImage(systemName: "doc.on.doc")) { _ in
                     UIPasteboard.general.string = block

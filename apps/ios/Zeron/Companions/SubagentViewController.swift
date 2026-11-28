@@ -59,6 +59,23 @@ final class SubagentViewController: UIViewController {
             guard let self else { return }
             TranscriptFileOpener.open(link, chatId: self.rootChatId, app: self.app, from: self)
         }
+        list.proxyHostProvider = { [weak self] in
+            guard let self else { return nil }
+            return self.app.onlineProxyHost(forChatId: self.rootChatId)
+        }
+        list.onOpenProxiedURL = { [weak self] url, deviceId in
+            guard let self else { return }
+            if let router = self.router {
+                router.openBrowser(url: url, deviceId: deviceId)
+            } else {
+                let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId)
+                browser.modalPresentationStyle = .pageSheet
+                if let sheet = browser.sheetPresentationController {
+                    sheet.detents = [.large()]
+                }
+                self.present(browser, animated: true)
+            }
+        }
         list.alpha = 0
         view.addSubview(list)
         setContentScrollView(list, for: .top)

@@ -1022,6 +1022,19 @@ class SessionsViewController: SessionListController {
                     },
                 ])
             },
+            UIAction(title: "Browser", image: UIImage(systemName: "globe")) { [weak self] _ in
+                guard let self else { return }
+                if let router = self.router {
+                    router.openBrowser(url: nil, deviceId: nil)
+                } else {
+                    let browser = ProxiedBrowserViewController(app: self.app, url: nil, initialDeviceId: nil)
+                    browser.modalPresentationStyle = .pageSheet
+                    if let sheet = browser.sheetPresentationController {
+                        sheet.detents = [.large()]
+                    }
+                    self.present(browser, animated: true)
+                }
+            },
             UIAction(title: "Archived", image: UIImage(systemName: "archivebox")) { [weak self] _ in
                 guard let self else { return }
                 self.navigationController?.pushViewController(FolderViewController(app: self.app, folder: FolderRowVM(id: "archived", name: "Archived", count: 0, symbol: "archivebox")), animated: true)

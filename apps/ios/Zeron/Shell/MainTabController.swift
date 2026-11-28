@@ -160,6 +160,20 @@ final class MainTabController: UIViewController, AppRouter {
         sessionsList.activateSearch()
     }
 
+    func openBrowser(url: URL?, deviceId: String?) {
+        let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId)
+        browser.modalPresentationStyle = .pageSheet
+        if let sheet = browser.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = false
+        }
+        var presenter: UIViewController = self
+        while let next = presenter.presentedViewController, !next.isBeingDismissed {
+            presenter = next
+        }
+        presenter.present(browser, animated: true)
+    }
+
     /// From the new-session sheet: the chat goes in under the sheet at once,
     /// the sheet leaves without its slide, and the handoff animation carries
     /// the draft (page, composer, message) into the chat.

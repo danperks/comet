@@ -7,6 +7,7 @@ protocol AppRouter: AnyObject {
     func presentNewSession(prompt: String?)
     func showSettings()
     func showSearch()
+    func openBrowser(url: URL?, deviceId: String?)
 }
 
 /// The app's shell: Zeron mobile with a sidebar. The sidebar is the phone's
@@ -351,6 +352,21 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
         guard !isCollapsed else { return tabs.showSearch() }
         if displayMode == .secondaryOnly { show(.primary) }
         sidebar.focusSearch()
+    }
+
+    func openBrowser(url: URL?, deviceId: String?) {
+        guard !isCollapsed else { return tabs.openBrowser(url: url, deviceId: deviceId) }
+        let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId)
+        browser.modalPresentationStyle = .pageSheet
+        if let sheet = browser.sheetPresentationController {
+            sheet.detents = [.large()]
+            sheet.prefersGrabberVisible = false
+        }
+        var presenter: UIViewController = self
+        while let next = presenter.presentedViewController, !next.isBeingDismissed {
+            presenter = next
+        }
+        presenter.present(browser, animated: true)
     }
 
     /// A session came on screen in either shell (sidebar, tabs, search):

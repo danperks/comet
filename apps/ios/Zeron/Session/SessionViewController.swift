@@ -154,6 +154,23 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             guard let self else { return }
             TranscriptFileOpener.open(link, chatId: self.chatId, app: self.app, from: self)
         }
+        list.proxyHostProvider = { [weak self] in
+            guard let self else { return nil }
+            return self.app.onlineProxyHost(forChatId: self.chatId)
+        }
+        list.onOpenProxiedURL = { [weak self] url, deviceId in
+            guard let self else { return }
+            if let router = self.router {
+                router.openBrowser(url: url, deviceId: deviceId)
+            } else {
+                let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId)
+                browser.modalPresentationStyle = .pageSheet
+                if let sheet = browser.sheetPresentationController {
+                    sheet.detents = [.large()]
+                }
+                self.present(browser, animated: true)
+            }
+        }
         list.onDistanceFromBottom = { [weak self] d in
             guard let self else { return }
             self.setJumpVisible(d > 140 && !self.list.following)
