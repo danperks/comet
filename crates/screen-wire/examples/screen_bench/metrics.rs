@@ -24,7 +24,12 @@ pub struct Recorder {
     pub delivered_bytes: u64,
     pub keyframes_sent: u64,
     pub keyframe_requests: u64,
+    /// Requests the host's keyframe gate answered with nothing new.
+    pub keyframe_requests_coalesced: u64,
     pub send_dropped_frames: u64,
+    /// Frames the send task held back because the viewer could not decode
+    /// them (its reference chain was broken).
+    pub chain_skipped: u64,
     /// Frames replaced in the host's latest-wins slot before being sent.
     pub slot_overwritten: u64,
     pub suppressed_deltas: u64,

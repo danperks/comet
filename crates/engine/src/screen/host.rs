@@ -27,8 +27,9 @@ use zeron_proto::screen::{
     ScreenVirtualDisplay, SessionDescription, SocketCandidate, encode_screen_sdp_relayed,
 };
 use zeron_screen_wire::{
-    AbrController, AbrSettings, BitrateUpdate, ControlMessage, Datagram, Feedback, Fragmenter,
-    InputBatch, InputEvent, PointerButton, modifiers as wire_modifiers,
+    AbrController, AbrSettings, BitrateUpdate, ChainStep, ControlMessage, Datagram, DeltaChain,
+    Feedback, Fragmenter, InputBatch, InputEvent, KeyframeAction, KeyframeGate, PointerButton,
+    datagram_budget, modifiers as wire_modifiers,
 };
 
 use super::media::{self, MediaMessage};
@@ -201,6 +202,12 @@ pub(crate) enum ViewerSignal {
         viewer_id: String,
     },
     KeyframeRequest,
+    /// A viewer's send task lost part of the reference chain its decoder
+    /// holds (`skipped` frames never sent, or a frame that went out partly)
+    /// and holds deltas back until the next keyframe.
+    ChainBroken {
+        skipped: u64,
+    },
 }
 
 struct ViewerFeedbackState {
@@ -374,11 +381,13 @@ impl QualityLadder {
     }
 
     fn abr_settings(&self) -> AbrSettings {
-        let initial = self.current().bitrate;
-        AbrSettings {
-            min_bps: (initial / 4).clamp(500_000, 3_000_000),
-            max_bps: initial.saturating_mul(2).clamp(initial, 30_000_000),
-        }
+        AbrSettings::for_nominal(self.current().bitrate)
+    }
+
+    /// Below this a network-limited share steps down a tier rather than
+    /// starving this one; the ABR itself may go lower while that happens.
+    fn tier_floor_bps(&self) -> u32 {
+        (self.current().bitrate / 4).clamp(500_000, 3_000_000)
     }
 
     /// Digests one report interval: the worst viewer's feedback plus the
@@ -403,7 +412,7 @@ impl QualityLadder {
         let network_pressure = feedback.frames_dropped >= 3
             && total > 0
             && u64::from(feedback.frames_dropped).saturating_mul(100) >= total.saturating_mul(20);
-        let at_bitrate_floor = current_bps <= self.abr_settings().min_bps.saturating_mul(11) / 10;
+        let at_bitrate_floor = current_bps <= self.tier_floor_bps().saturating_mul(11) / 10;
         // Capture pressure outranks the others: a viewer starved of frames
         // reports gaps too, and this is the cause a bitrate cut cannot fix.
         let pressure = if capture_pressure {
@@ -1542,6 +1551,93 @@ fn interface_ipv4s() -> Vec<Ipv4Addr> {
     Vec::new()
 }
 
+/// No frame for this long: the encoder would not emit a forced IDR until
+/// the screen changes, so a cached keyframe has to answer instead.
+const STATIC_SCREEN_AFTER: Duration = Duration::from_millis(150);
+
+/// The session's side of keyframe recovery: [`KeyframeGate`] plus what it
+/// needs to know about the stream, and whether a viewer's send task is
+/// still holding deltas back for a keyframe the gate deferred.
+#[derive(Default)]
+struct KeyframePolicy {
+    gate: KeyframeGate,
+    break_pending: bool,
+    last_frame_at: Option<Duration>,
+    rtt: Option<Duration>,
+}
+
+impl KeyframePolicy {
+    fn screen_static(&self, now: Duration) -> bool {
+        self.last_frame_at
+            .is_none_or(|at| now.saturating_sub(at) >= STATIC_SCREEN_AFTER)
+    }
+
+    fn on_frame(&mut self, now: Duration, keyframe: bool) {
+        self.last_frame_at = Some(now);
+        if keyframe {
+            self.gate.on_keyframe(now);
+            self.break_pending = false;
+        }
+    }
+
+    /// `local`: a send task broke a chain rather than a viewer asking.
+    fn request(&mut self, now: Duration, local: bool, can_replay: bool) -> KeyframeAction {
+        let action = if local {
+            self.break_pending = true;
+            self.gate.on_chain_break(now, can_replay)
+        } else {
+            self.gate.on_request(now, self.rtt, can_replay)
+        };
+        if action == KeyframeAction::Replay {
+            self.break_pending = false;
+        }
+        action
+    }
+
+    /// Asks again for a break the gate deferred: its viewer sees no gap
+    /// while deltas are held back, so it will not ask itself.
+    fn retry(&mut self, now: Duration, can_replay: bool) -> KeyframeAction {
+        if self.break_pending {
+            self.request(now, true, can_replay)
+        } else {
+            KeyframeAction::Ignore
+        }
+    }
+
+    /// A restarted capture: its first frame is a keyframe anyway.
+    fn reset(&mut self) {
+        self.gate.reset();
+        self.break_pending = false;
+        self.last_frame_at = None;
+    }
+}
+
+/// Carries out what [`KeyframePolicy`] decided.
+fn answer_keyframe_request(
+    action: KeyframeAction,
+    capture: &RemoteDesktopCapture,
+    single_viewer: bool,
+    latest_keyframe: &mut Option<EncodedVideoFrame>,
+    wire_frames: &mut WireFrameSequence,
+    frame_slot: &watch::Sender<Option<EncodedVideoFrame>>,
+    suppress_deltas_until_keyframe: &mut bool,
+) {
+    match action {
+        KeyframeAction::Ignore => return,
+        // With multiple viewers, deltas still serve the healthy ones.
+        KeyframeAction::Force => *suppress_deltas_until_keyframe |= single_viewer,
+        KeyframeAction::Replay => {
+            *suppress_deltas_until_keyframe = true;
+            if let Some(mut keyframe) = latest_keyframe.clone() {
+                keyframe.frame_id = wire_frames.replay_id();
+                *latest_keyframe = Some(keyframe.clone());
+                frame_slot.send_replace(Some(keyframe));
+            }
+        }
+    }
+    let _ = capture.force_keyframe();
+}
+
 #[expect(clippy::too_many_arguments)]
 fn spawn_session(
     mut capture: RemoteDesktopCapture,
@@ -1573,6 +1669,12 @@ fn spawn_session(
         let (signal_tx, mut signal_rx) = mpsc::channel::<ViewerSignal>(64);
         let mut quic_endpoint = quic_endpoint;
         let mut abr = AbrController::new(quality.current().bitrate, quality.abr_settings());
+        if abr.current_bps() != quality.current().bitrate
+            && let Err(err) = capture.set_bitrate(abr.current_bps())
+        {
+            tracing::debug!(error = %err, "abr startup bitrate failed");
+        }
+        let mut keyframes = KeyframePolicy::default();
         let started_at = Instant::now();
         let mut abr_tick = tokio::time::interval(Duration::from_secs(1));
         abr_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
@@ -1688,19 +1790,34 @@ fn spawn_session(
                                 ctx.release_all();
                             }
                         }
-                        Some(ViewerSignal::KeyframeRequest) => {
+                        Some(
+                            signal @ (ViewerSignal::KeyframeRequest
+                            | ViewerSignal::ChainBroken { .. }),
+                        ) => {
+                            let local = match signal {
+                                ViewerSignal::ChainBroken { skipped } => {
+                                    abr.record_skipped_frames(skipped);
+                                    true
+                                }
+                                _ => false,
+                            };
+                            let now = started_at.elapsed();
                             // A cached replay is safe for the common one-viewer
                             // session. With multiple viewers it would rewind
                             // healthy peers too, so only force a fresh IDR.
-                            if viewers.len() <= 1 {
-                                suppress_deltas_until_keyframe = true;
-                                if let Some(mut keyframe) = latest_keyframe.clone() {
-                                    keyframe.frame_id = wire_frames.replay_id();
-                                    latest_keyframe = Some(keyframe.clone());
-                                    frame_slot.send_replace(Some(keyframe));
-                                }
-                            }
-                            let _ = capture.force_keyframe();
+                            let can_replay = viewers.len() <= 1
+                                && latest_keyframe.is_some()
+                                && keyframes.screen_static(now);
+                            let action = keyframes.request(now, local, can_replay);
+                            answer_keyframe_request(
+                                action,
+                                &capture,
+                                viewers.len() <= 1,
+                                &mut latest_keyframe,
+                                &mut wire_frames,
+                                &frame_slot,
+                                &mut suppress_deltas_until_keyframe,
+                            );
                         }
                         None => {}
                     }
@@ -1717,6 +1834,22 @@ fn spawn_session(
                         abr.record_capture_drops(capture_drops);
                     }
                     let report = aggregate_feedback(&mut viewers, aggregate_report_id, now);
+                    if let Some(rtt) = report.as_ref().and_then(|report| report.rtt_micros) {
+                        keyframes.rtt = Some(Duration::from_micros(u64::from(rtt)));
+                    }
+                    let can_replay = viewers.len() <= 1
+                        && latest_keyframe.is_some()
+                        && keyframes.screen_static(now);
+                    let action = keyframes.retry(now, can_replay);
+                    answer_keyframe_request(
+                        action,
+                        &capture,
+                        viewers.len() <= 1,
+                        &mut latest_keyframe,
+                        &mut wire_frames,
+                        &frame_slot,
+                        &mut suppress_deltas_until_keyframe,
+                    );
                     let next_tier = report.as_ref().and_then(|report| {
                         quality.observe(report, abr.current_bps(), capture_drops, now)
                     });
@@ -1753,7 +1886,8 @@ fn spawn_session(
                                 latest_cursor = None;
                                 forget_stream(&frame_slot, &pixel_slot, &shared_config);
                                 quality.commit(tier, now);
-                                abr = AbrController::new(next.bitrate, quality.abr_settings());
+                                abr = AbrController::resume(next.bitrate, quality.abr_settings());
+                                keyframes.reset();
                                 let _ = capture.force_keyframe();
                                 let _ = old_capture.stop().await;
                                 tracing::info!(
@@ -1786,6 +1920,8 @@ fn spawn_session(
                         }
                         Some(CaptureEvent::Frame(mut frame)) => {
                             frame.frame_id = wire_frames.map(frame.frame_id);
+                            let now = started_at.elapsed();
+                            keyframes.on_frame(now, frame.keyframe);
                             if suppress_deltas_until_keyframe && !frame.keyframe {
                                 continue;
                             }
@@ -1794,6 +1930,18 @@ fn spawn_session(
                                 latest_keyframe = Some(frame.clone());
                             }
                             frame_slot.send_replace(Some(frame));
+                            // The screen just changed, so a deferred break
+                            // can only be answered by a fresh IDR.
+                            let action = keyframes.retry(now, false);
+                            answer_keyframe_request(
+                                action,
+                                &capture,
+                                viewers.len() <= 1,
+                                &mut latest_keyframe,
+                                &mut wire_frames,
+                                &frame_slot,
+                                &mut suppress_deltas_until_keyframe,
+                            );
                         }
                         Some(CaptureEvent::Error(err)) => {
                             tracing::warn!(error = %err, "screen capture error");
@@ -1852,10 +2000,11 @@ fn spawn_session(
                             latest_cursor = None;
                             forget_stream(&frame_slot, &pixel_slot, &shared_config);
                             quality = ladder;
-                            abr = AbrController::new(
+                            abr = AbrController::resume(
                                 quality.current().bitrate,
                                 quality.abr_settings(),
                             );
+                            keyframes.reset();
                             let _ = capture.force_keyframe();
                             let display_id = Some(screen.display_id());
                             if let Some(ctx) = input_ctx.as_mut()
@@ -2097,7 +2246,7 @@ async fn serve_quic_viewer(
         }
     });
 
-    let fragmenter = Fragmenter::default();
+    let mut chain = DeltaChain::new();
     let mut last_input_sequence: u64 = 0;
     let mut gated_frame: Option<EncodedVideoFrame> = None;
     let mut unacked_keyframe: Option<(EncodedVideoFrame, u32)> = None;
@@ -2141,12 +2290,13 @@ async fn serve_quic_viewer(
             _ = wait_for_config_ack(config_ack_deadline), if config_ack_deadline.is_some() => {
                 config_ack_deadline = None;
                 if let Some(frame) = gated_frame.take() {
-                    if transmit_frame(&connection, &fragmenter, &frame, &signals).await.is_err() {
-                        break;
-                    }
-                    if frame.keyframe {
-                        unacked_keyframe = Some((frame, 0));
-                        keyframe_retry.reset();
+                    match offer_frame(&connection, &mut chain, &frame, &signals).await {
+                        Err(()) => break,
+                        Ok(true) if frame.keyframe => {
+                            unacked_keyframe = Some((frame, 0));
+                            keyframe_retry.reset();
+                        }
+                        Ok(_) => {}
                     }
                 }
                 let _ = signals.send(ViewerSignal::KeyframeRequest).await;
@@ -2163,7 +2313,7 @@ async fn serve_quic_viewer(
                     }
                 });
                 if let Some(frame) = retry
-                    && transmit_frame(&connection, &fragmenter, &frame, &signals).await.is_err()
+                    && transmit_frame(&connection, &frame, &signals).await.is_err()
                 {
                     break;
                 }
@@ -2178,14 +2328,15 @@ async fn serve_quic_viewer(
                         if gated_frame.as_ref().is_none_or(|held| !held.keyframe || frame.keyframe) {
                             gated_frame = Some(frame);
                         }
-                    } else if transmit_frame(&connection, &fragmenter, &frame, &signals)
-                        .await
-                        .is_err()
-                    {
-                        break;
-                    } else if frame.keyframe {
-                        unacked_keyframe = Some((frame, 0));
-                        keyframe_retry.reset();
+                    } else {
+                        match offer_frame(&connection, &mut chain, &frame, &signals).await {
+                            Err(()) => break,
+                            Ok(true) if frame.keyframe => {
+                                unacked_keyframe = Some((frame, 0));
+                                keyframe_retry.reset();
+                            }
+                            Ok(_) => {}
+                        }
                     }
                 }
             }
@@ -2206,13 +2357,13 @@ async fn serve_quic_viewer(
                         && config_ack_deadline.is_none()
                         && let Some(frame) = gated_frame.take()
                     {
-                        if transmit_frame(&connection, &fragmenter, &frame, &signals).await.is_err()
-                        {
-                            break;
-                        }
-                        if frame.keyframe {
-                            unacked_keyframe = Some((frame, 0));
-                            keyframe_retry.reset();
+                        match offer_frame(&connection, &mut chain, &frame, &signals).await {
+                            Err(()) => break,
+                            Ok(true) if frame.keyframe => {
+                                unacked_keyframe = Some((frame, 0));
+                                keyframe_retry.reset();
+                            }
+                            Ok(_) => {}
                         }
                     }
                 }
@@ -2225,28 +2376,54 @@ async fn serve_quic_viewer(
     connection.close(0u32.into(), b"done");
 }
 
-async fn transmit_frame(
+/// Sends `frame` if this viewer's decoder can use it. `Ok(sent)`; `Err` once
+/// the connection is gone.
+async fn offer_frame(
     connection: &quinn::Connection,
-    fragmenter: &Fragmenter,
+    chain: &mut DeltaChain,
     frame: &EncodedVideoFrame,
     signals: &mpsc::Sender<ViewerSignal>,
-) -> Result<(), ()> {
-    let mut dropped_fragments = send_frame_datagrams(connection, fragmenter, frame).await?;
+) -> Result<bool, ()> {
+    match chain.admit(frame.frame_id, frame.keyframe) {
+        ChainStep::Send => {
+            if transmit_frame(connection, frame, signals).await? > 0 && !frame.keyframe {
+                chain.mark_broken();
+                let _ = signals.try_send(ViewerSignal::ChainBroken { skipped: 0 });
+            }
+            Ok(true)
+        }
+        ChainStep::Skip { broke } => {
+            // Every held frame, not just the one that broke the chain: the
+            // viewer sees no gap and will not ask for the keyframe itself.
+            let skipped = broke.unwrap_or(0);
+            let _ = signals.try_send(ViewerSignal::ChainBroken { skipped });
+            Ok(false)
+        }
+    }
+}
+
+/// Returns how many fragments never made it into the send buffer.
+async fn transmit_frame(
+    connection: &quinn::Connection,
+    frame: &EncodedVideoFrame,
+    signals: &mpsc::Sender<ViewerSignal>,
+) -> Result<usize, ()> {
+    let mut dropped_fragments = send_frame_datagrams(connection, frame).await?;
     if frame.keyframe && dropped_fragments > 0 {
         // Retry the same frame id: the reassembler accepts duplicate
         // fragments and fills whichever pieces were lost during the first
         // burst. This also recovers a fully dropped IDR on a static screen.
         tokio::time::sleep(Duration::from_millis(15)).await;
-        dropped_fragments = send_frame_datagrams(connection, fragmenter, frame).await?;
+        dropped_fragments = send_frame_datagrams(connection, frame).await?;
         if dropped_fragments > 0 {
-            let _ = signals.send(ViewerSignal::KeyframeRequest).await;
+            let _ = signals.send(ViewerSignal::ChainBroken { skipped: 0 }).await;
         }
     }
     let _ = signals.try_send(ViewerSignal::FrameSent {
         keyframe: frame.keyframe,
         dropped_fragments,
     });
-    Ok(())
+    Ok(dropped_fragments)
 }
 
 async fn wait_for_config_ack(deadline: Option<tokio::time::Instant>) {
@@ -2256,56 +2433,57 @@ async fn wait_for_config_ack(deadline: Option<tokio::time::Instant>) {
     }
 }
 
+/// How long a frame may wait for room in the datagram send buffer. Waiting
+/// (rather than `send_datagram`, which evicts older fragments) keeps the
+/// IDR's tail and the deltas right behind it, which would otherwise cost
+/// another IDR. A delta gets less patience: the send task reads no viewer
+/// input meanwhile, and past this the link is not keeping up anyway.
+const KEYFRAME_SEND_DEADLINE: Duration = Duration::from_millis(1_200);
+const DELTA_SEND_DEADLINE: Duration = Duration::from_millis(100);
+
 async fn send_frame_datagrams(
     connection: &quinn::Connection,
-    fragmenter: &Fragmenter,
     frame: &EncodedVideoFrame,
 ) -> Result<usize, ()> {
-    let fragments = match fragmenter.fragment(
+    // Re-read per frame: the limit grows once path MTU discovery succeeds.
+    let fragmenter = Fragmenter::new(datagram_budget(connection.max_datagram_size()));
+    let mut encoded = Vec::new();
+    let layout = match fragmenter.encode_frame_into(
         frame.frame_id,
         frame.pts_micros,
         frame.keyframe,
         &frame.data,
+        &mut encoded,
     ) {
-        Ok(fragments) => fragments,
+        Ok(layout) => layout,
         Err(err) => {
             tracing::debug!(error = %err, "screen frame not fragmentable");
             return Ok(0);
         }
     };
-    let fragment_count = fragments.len();
-    let keyframe_deadline = Instant::now() + Duration::from_millis(1_200);
-    for (index, fragment) in fragments.into_iter().enumerate() {
-        let encoded: bytes::Bytes = fragment.encode().into();
-        if frame.keyframe {
-            let remaining = keyframe_deadline.saturating_duration_since(Instant::now());
-            if remaining.is_zero() {
-                return Ok(fragment_count.saturating_sub(index));
+    let encoded = bytes::Bytes::from(encoded);
+    let patience = if frame.keyframe {
+        KEYFRAME_SEND_DEADLINE
+    } else {
+        DELTA_SEND_DEADLINE
+    };
+    let deadline = Instant::now() + patience;
+    for (index, range) in layout.ranges().enumerate() {
+        let unsent = layout.len() - index;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Ok(unsent);
+        }
+        match tokio::time::timeout(remaining, connection.send_datagram_wait(encoded.slice(range)))
+            .await
+        {
+            Ok(Ok(())) => {}
+            Ok(Err(quinn::SendDatagramError::ConnectionLost(_))) => return Err(()),
+            Ok(Err(err)) => {
+                tracing::debug!(error = %err, "screen datagram dropped");
+                return Ok(unsent);
             }
-            match tokio::time::timeout(remaining, connection.send_datagram_wait(encoded)).await {
-                Ok(Ok(())) => {}
-                Ok(Err(quinn::SendDatagramError::ConnectionLost(_))) => return Err(()),
-                Ok(Err(err)) => {
-                    tracing::debug!(error = %err, "screen keyframe datagram dropped");
-                    return Ok(fragment_count.saturating_sub(index));
-                }
-                Err(_) => return Ok(fragment_count.saturating_sub(index)),
-            }
-        } else {
-            if connection.datagram_send_buffer_space() < encoded.len() {
-                // `send_datagram` would evict an older fragment. Abandon this
-                // access unit instead of filling the queue with a frame that
-                // can no longer be reassembled.
-                return Ok(fragment_count.saturating_sub(index));
-            }
-            match connection.send_datagram(encoded) {
-                Ok(()) => {}
-                Err(quinn::SendDatagramError::ConnectionLost(_)) => return Err(()),
-                Err(err) => {
-                    tracing::debug!(error = %err, "screen datagram dropped");
-                    return Ok(fragment_count.saturating_sub(index));
-                }
-            }
+            Err(_) => return Ok(unsent),
         }
     }
     Ok(0)
@@ -3264,23 +3442,28 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn acked_keyframe_is_not_resent() {
+    struct QuicViewerHarness {
+        frames: watch::Sender<Option<EncodedVideoFrame>>,
+        connection: quinn::Connection,
+        signals: mpsc::Receiver<ViewerSignal>,
+        _fans: broadcast::Sender<FanEvent>,
+        _client: quinn::Endpoint,
+        _control: (quinn::SendStream, quinn::RecvStream),
+        server: JoinHandle<()>,
+    }
+
+    impl Drop for QuicViewerHarness {
+        fn drop(&mut self) {
+            self.server.abort();
+        }
+    }
+
+    /// One viewer dialled into [`serve_quic_viewer`], past the handshake.
+    async fn quic_viewer() -> QuicViewerHarness {
         let host = quic::start_host_probing(0, None).await.expect("quic host");
         let (fans_tx, _) = broadcast::channel::<FanEvent>(8);
-        let (frame_tx, frame_rx) = watch::channel::<Option<EncodedVideoFrame>>(None);
-        let (signal_tx, mut signal_rx) = mpsc::channel::<ViewerSignal>(64);
-        let (connected_tx, connected_rx) = tokio::sync::oneshot::channel();
-        let signals = tokio::spawn(async move {
-            let mut connected_tx = Some(connected_tx);
-            while let Some(signal) = signal_rx.recv().await {
-                if matches!(signal, ViewerSignal::Connected { .. })
-                    && let Some(tx) = connected_tx.take()
-                {
-                    let _ = tx.send(());
-                }
-            }
-        });
+        let (frames, frame_rx) = watch::channel::<Option<EncodedVideoFrame>>(None);
+        let (signal_tx, mut signals) = mpsc::channel::<ViewerSignal>(64);
         let endpoint = host.endpoint.clone();
         let fans = fans_tx.subscribe();
         let server = tokio::spawn(async move {
@@ -3298,30 +3481,67 @@ mod tests {
         });
 
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port));
-        let (_client, connection) = quic::connect(addr, &host.cert_sha256_hex)
+        let (client, connection) = quic::connect(addr, &host.cert_sha256_hex)
             .await
             .expect("connect");
-        let (mut control, _control_rx) = connection.open_bi().await.expect("control stream");
+        let (mut control, control_rx) = connection.open_bi().await.expect("control stream");
         media::write_handshake(&mut control, "token")
             .await
             .expect("handshake");
-        tokio::time::timeout(Duration::from_secs(2), connected_rx)
-            .await
-            .expect("host registers the viewer")
-            .expect("signal task alive");
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while let Some(signal) = signals.recv().await {
+                if matches!(signal, ViewerSignal::Connected { .. }) {
+                    return;
+                }
+            }
+            panic!("signal channel closed");
+        })
+        .await
+        .expect("host registers the viewer");
+        QuicViewerHarness {
+            frames,
+            connection,
+            signals,
+            _fans: fans_tx,
+            _client: client,
+            _control: (control, control_rx),
+            server,
+        }
+    }
 
-        frame_tx.send_replace(Some(EncodedVideoFrame {
-            frame_id: 1,
+    fn wire_frame(frame_id: u64, keyframe: bool, len: usize) -> EncodedVideoFrame {
+        EncodedVideoFrame {
+            frame_id,
             pts_micros: 0,
-            keyframe: true,
-            data: bytes::Bytes::from(vec![7_u8; 6_000]),
-        }));
+            keyframe,
+            data: bytes::Bytes::from(vec![7_u8; len]),
+        }
+    }
+
+    /// Frame ids of the video datagrams that arrive within `window`.
+    async fn video_frame_ids(connection: &quinn::Connection, window: Duration) -> Vec<u64> {
+        let mut ids = Vec::new();
+        let deadline = tokio::time::Instant::now() + window;
+        while let Ok(Ok(bytes)) =
+            tokio::time::timeout_at(deadline, connection.read_datagram()).await
+        {
+            if let Ok(Datagram::Video(fragment)) = Datagram::decode(&bytes) {
+                ids.push(fragment.frame_id);
+            }
+        }
+        ids
+    }
+
+    #[tokio::test]
+    async fn acked_keyframe_is_not_resent() {
+        let viewer = quic_viewer().await;
+        viewer.frames.send_replace(Some(wire_frame(1, true, 6_000)));
 
         let mut fragment_count = None;
         let mut received = 0_usize;
         let deadline = tokio::time::Instant::now() + Duration::from_millis(700);
         while let Ok(Ok(bytes)) =
-            tokio::time::timeout_at(deadline, connection.read_datagram()).await
+            tokio::time::timeout_at(deadline, viewer.connection.read_datagram()).await
         {
             let Ok(Datagram::Video(fragment)) = Datagram::decode(&bytes) else {
                 continue;
@@ -3331,7 +3551,8 @@ mod tests {
             let count = usize::from(fragment.fragment_count);
             fragment_count = Some(count);
             if received == count {
-                connection
+                viewer
+                    .connection
                     .send_datagram(Datagram::KeyframeAck(1).encode().into())
                     .expect("ack datagram");
             }
@@ -3342,7 +3563,71 @@ mod tests {
             received, fragment_count,
             "an acknowledged keyframe must be sent exactly once"
         );
-        server.abort();
-        signals.abort();
+    }
+
+    #[tokio::test]
+    async fn a_viewer_that_missed_a_frame_gets_no_deltas_until_a_keyframe() {
+        let mut viewer = quic_viewer().await;
+        let window = Duration::from_millis(300);
+        viewer.frames.send_replace(Some(wire_frame(1, true, 3_000)));
+        let ids = video_frame_ids(&viewer.connection, window).await;
+        assert!(!ids.is_empty() && ids.iter().all(|&id| id == 1));
+
+        // Frame 2 never reached this viewer's send task (latest-wins slot).
+        // Unacknowledged, keyframe 1 may be resent meanwhile; never frame 3.
+        viewer.frames.send_replace(Some(wire_frame(3, false, 800)));
+        let ids = video_frame_ids(&viewer.connection, window).await;
+        assert!(!ids.contains(&3), "{ids:?}");
+        let broke = tokio::time::timeout(Duration::from_secs(1), async {
+            loop {
+                match viewer.signals.recv().await {
+                    Some(ViewerSignal::ChainBroken { skipped }) => return skipped,
+                    Some(_) => {}
+                    None => panic!("signal channel closed"),
+                }
+            }
+        })
+        .await
+        .expect("the host is told the chain broke");
+        assert_eq!(broke, 1);
+
+        viewer.frames.send_replace(Some(wire_frame(4, false, 800)));
+        let ids = video_frame_ids(&viewer.connection, window).await;
+        assert!(!ids.contains(&4), "{ids:?}");
+        viewer.frames.send_replace(Some(wire_frame(5, true, 3_000)));
+        let ids = video_frame_ids(&viewer.connection, window).await;
+        assert!(ids.contains(&5), "{ids:?}");
+        viewer.frames.send_replace(Some(wire_frame(6, false, 800)));
+        let ids = video_frame_ids(&viewer.connection, window).await;
+        assert!(ids.contains(&6), "the keyframe heals the chain: {ids:?}");
+    }
+
+    #[test]
+    fn the_bitrate_may_fall_below_the_tier_floor() {
+        let quality = QualityLadder::share(None, 3024, 1964, false);
+        let settings = quality.abr_settings();
+        assert_eq!(settings.min_bps, 350_000);
+        assert!(settings.min_bps < quality.tier_floor_bps());
+    }
+
+    #[test]
+    fn a_deferred_chain_break_is_retried_once_keyframes_may_follow() {
+        let ms = Duration::from_millis;
+        let mut policy = KeyframePolicy::default();
+        policy.on_frame(ms(0), true);
+        // Right behind a keyframe: deferred, not dropped.
+        assert_eq!(policy.request(ms(100), true, false), KeyframeAction::Ignore);
+        assert_eq!(policy.retry(ms(200), false), KeyframeAction::Ignore);
+        assert_eq!(policy.retry(ms(450), false), KeyframeAction::Force);
+        // One forced keyframe answers every break until it arrives.
+        assert_eq!(policy.retry(ms(460), false), KeyframeAction::Ignore);
+        assert_eq!(policy.request(ms(470), false, false), KeyframeAction::Ignore);
+        policy.on_frame(ms(520), true);
+        assert_eq!(policy.retry(ms(2_000), false), KeyframeAction::Ignore);
+        // A viewer asking within the coalesce window of that keyframe has
+        // not seen it yet.
+        assert_eq!(policy.request(ms(600), false, false), KeyframeAction::Ignore);
+        // A static screen answers from the cache.
+        assert_eq!(policy.request(ms(2_000), false, true), KeyframeAction::Replay);
     }
 }

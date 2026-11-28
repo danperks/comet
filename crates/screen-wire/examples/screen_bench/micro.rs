@@ -1,6 +1,6 @@
-//! Throughput and allocation cost of the wire hot path:
-//! `Fragmenter::fragment` → `VideoFragment::encode` → `VideoFragment::decode`
-//! → `Reassembler::accept`.
+//! Throughput and allocation cost of the wire hot path as host and viewer
+//! run it: `Fragmenter::encode_frame_into` (fragment + encode into one
+//! reused buffer) → `VideoFragment::decode` → `Reassembler::accept`.
 
 use std::hint::black_box;
 use std::time::{Duration, Instant};
@@ -15,8 +15,8 @@ pub struct MicroResult {
     pub frame_bytes: usize,
     pub fragments_per_frame: f64,
     pub frames_per_sec: f64,
-    /// fragment, encode, decode, accept.
-    pub phase_ns_per_packet: [f64; 4],
+    /// host (fragment + encode), decode, accept.
+    pub phase_ns_per_packet: [f64; 3],
     pub ns_per_packet: f64,
     pub allocs_per_frame: f64,
     /// Heap bytes allocated per payload byte moved through the pipeline.
@@ -45,44 +45,39 @@ fn measure(
     let data: Vec<u8> = (0..frame_bytes).map(|i| (i % 251) as u8).collect();
     let fragmenter = Fragmenter::new(datagram_len);
     let mut reassembler = Reassembler::new();
-    let mut phases = [Duration::ZERO; 4];
+    let mut wire = Vec::new();
+    let mut phases = [Duration::ZERO; 3];
     let (mut frames, mut packets) = (0_u64, 0_u64);
     let (allocs_before, bytes_before) = alloc_snapshot();
     let started = Instant::now();
     while started.elapsed() < budget || frames < 4 {
         let keyframe = frames == 0;
         let t0 = Instant::now();
-        let fragments = fragmenter
-            .fragment(frames, frames, keyframe, &data)
+        wire.clear();
+        let layout = fragmenter
+            .encode_frame_into(frames, frames, keyframe, &data, &mut wire)
             .expect("fragmentable");
         let t1 = Instant::now();
-        let encoded: Vec<Vec<u8>> = fragments.iter().map(VideoFragment::encode).collect();
-        let t2 = Instant::now();
-        let decoded: Vec<VideoFragment> = encoded
-            .iter()
-            .map(|bytes| VideoFragment::decode(bytes).expect("decodes"))
+        let decoded: Vec<VideoFragment> = layout
+            .ranges()
+            .map(|range| VideoFragment::decode(&wire[range]).expect("decodes"))
             .collect();
-        let t3 = Instant::now();
+        let t2 = Instant::now();
         let mut assembled = None;
         for fragment in decoded {
             if let Some(frame) = reassembler.accept(fragment).expect("accepts") {
                 assembled = Some(frame);
             }
         }
-        let t4 = Instant::now();
+        let t3 = Instant::now();
         let frame = assembled.expect("frame completes");
         assert_eq!(frame.data.len(), frame_bytes);
         black_box(frame);
-        packets += fragments.len() as u64;
+        packets += layout.len() as u64;
         frames += 1;
-        for (slot, (a, b)) in phases
-            .iter_mut()
-            .zip([(t0, t1), (t1, t2), (t2, t3), (t3, t4)])
-        {
+        for (slot, (a, b)) in phases.iter_mut().zip([(t0, t1), (t1, t2), (t2, t3)]) {
             *slot += b - a;
         }
-        drop(fragments);
-        drop(encoded);
     }
     let (allocs_after, bytes_after) = alloc_snapshot();
     let total: Duration = phases.iter().sum();

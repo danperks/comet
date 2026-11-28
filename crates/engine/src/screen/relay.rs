@@ -21,7 +21,8 @@ use tokio_util::sync::CancellationToken;
 use zeron_capture::{EncodedVideoFrame, VideoConfig};
 use zeron_rpc::TokenSource;
 use zeron_screen_wire::{
-    ControlMessage, Datagram, Feedback, InputEvent, InputPump, RelayFrame, RelayVideoFrame,
+    ChainStep, ControlMessage, Datagram, DeltaChain, Feedback, InputEvent, InputPump, RelayFrame,
+    RelayVideoFrame,
 };
 
 use super::host::{FanEvent, ViewerSignal};
@@ -188,6 +189,7 @@ async fn serve_host(relay: &mut HostRelay, socket: Socket) -> HostOutcome {
     let mut streaming = false;
     let mut config = relay.config.lock().ok().and_then(|slot| slot.clone());
     let mut last_input_sequence = 0u64;
+    let mut chain = DeltaChain::new();
     let mut keepalive = tokio::time::interval(KEEPALIVE);
     keepalive.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let outcome = loop {
@@ -242,6 +244,7 @@ async fn serve_host(relay: &mut HostRelay, socket: Socket) -> HostOutcome {
                                 replies.push(RelayFrame::Control(ControlMessage::Config(quic::wire_config(config))));
                             }
                             relay.frames.borrow_and_update();
+                            chain = DeltaChain::new();
                             let _ = relay.signals.send(ViewerSignal::KeyframeRequest).await;
                         }
                     }
@@ -301,20 +304,30 @@ async fn serve_host(relay: &mut HostRelay, socket: Socket) -> HostOutcome {
                 Err(broadcast::error::RecvError::Lagged(_)) => {}
             },
             // The watch slot coalesces: a slow socket skips to the newest
-            // frame, and the viewer's keyframe request repairs the gap.
+            // frame. Deltas after the gap would not decode, so they are held
+            // back and every held one asks the session for a keyframe.
             changed = relay.frames.changed(), if streaming && viewers > 0 => {
                 if changed.is_err() {
                     break HostOutcome::Ended;
                 }
                 let frame = relay.frames.borrow_and_update().clone();
                 if let (Some(frame), Some(config)) = (frame, config.as_ref()) {
-                    if write.send(binary(&relay_video(&frame, config))).await.is_err() {
-                        break HostOutcome::Lost;
+                    match chain.admit(frame.frame_id, frame.keyframe) {
+                        ChainStep::Send => {
+                            if write.send(binary(&relay_video(&frame, config))).await.is_err() {
+                                break HostOutcome::Lost;
+                            }
+                            let _ = relay.signals.try_send(ViewerSignal::FrameSent {
+                                keyframe: frame.keyframe,
+                                dropped_fragments: 0,
+                            });
+                        }
+                        ChainStep::Skip { broke } => {
+                            let _ = relay.signals.try_send(ViewerSignal::ChainBroken {
+                                skipped: broke.unwrap_or(0),
+                            });
+                        }
                     }
-                    let _ = relay.signals.try_send(ViewerSignal::FrameSent {
-                        keyframe: frame.keyframe,
-                        dropped_fragments: 0,
-                    });
                 }
             }
         }
@@ -768,6 +781,29 @@ mod tests {
         assert_eq!(got.config, Some(h264()));
         assert_eq!(*view.status.borrow(), ViewStatus::Live);
         assert!(view.input.is_live(), "a relay view carries input");
+
+        // Frame 3 never reached the relay task: the viewer could not decode
+        // 4, so it waits for the keyframe the host is asked for.
+        let relayed = room.lock().unwrap().host_video_frames;
+        host.frames.send_replace(Some(frame(4, false)));
+        let broke = next_signal(&mut host.signals, |s| {
+            matches!(s, ViewerSignal::ChainBroken { .. })
+        })
+        .await;
+        assert!(matches!(broke, ViewerSignal::ChainBroken { skipped: 1 }));
+        host.frames.send_replace(Some(frame(5, true)));
+        let got = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                frames.changed().await.unwrap();
+                if let Some(got) = frames.borrow_and_update().clone() {
+                    return got;
+                }
+            }
+        })
+        .await
+        .expect("keyframe relayed");
+        assert_eq!(got.frame, frame(5, true));
+        assert_eq!(room.lock().unwrap().host_video_frames, relayed + 1);
 
         view.input.send(InputEvent::PointerMove { x: 0.5, y: 0.5 });
         let input = next_signal(&mut host.signals, |s| {

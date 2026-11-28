@@ -21,17 +21,22 @@
 mod abr;
 mod control;
 mod input;
+mod keyframe;
 mod pump;
 mod relay;
 mod video;
 
-pub use abr::{AbrController, AbrSettings, AbrSignals, BitrateChangeReason, BitrateUpdate};
+pub use abr::{
+    ABR_FLOOR_BPS, AbrController, AbrSettings, AbrSignals, BitrateChangeReason, BitrateUpdate,
+};
 pub use control::{ControlMessage, WireCodec, WireConfig};
 pub use input::{InputBatch, InputEvent, PointerButton, modifiers};
+pub use keyframe::{ChainStep, DeltaChain, KEYFRAME_COALESCE_WINDOW, KeyframeAction, KeyframeGate};
 pub use pump::InputPump;
-pub use relay::{RelayFrame, RelayVideoFrame};
+pub use relay::{RELAY_VIDEO_HEADER_LEN, RelayFrame, RelayVideoFrame};
 pub use video::{
-    AssembledFrame, Feedback, Fragmenter, Reassembler, ReassemblyStats, VideoFragment,
+    AssembledFrame, Feedback, FrameDatagrams, Fragmenter, KEYFRAME_REQUEST_INTERVAL, Reassembler,
+    ReassemblyStats, VIDEO_FRAGMENT_HEADER_LEN, VideoFragment,
 };
 
 use thiserror::Error;
@@ -39,6 +44,19 @@ use thiserror::Error;
 /// Fits inside a single QUIC datagram on any sane path MTU (1200-byte QUIC
 /// minimum minus packet overhead), so fragments never get IP-fragmented.
 pub const MAX_DATAGRAM_LEN: usize = 1150;
+
+/// Largest video datagram a host sends once its connection reports room for
+/// it: under a 1500-byte MTU with IPv6, QUIC and a tunnel header to spare.
+/// Receivers size nothing by it, so bigger fragments stay wire-compatible.
+pub const MAX_PATH_DATAGRAM_LEN: usize = 1350;
+
+/// The video datagram budget for a connection whose current datagram limit
+/// is `max_datagram_size` (quinn's `Connection::max_datagram_size`): never
+/// more than the connection can carry, capped at [`MAX_PATH_DATAGRAM_LEN`].
+#[must_use]
+pub fn datagram_budget(max_datagram_size: Option<usize>) -> usize {
+    max_datagram_size.map_or(MAX_DATAGRAM_LEN, |size| size.min(MAX_PATH_DATAGRAM_LEN))
+}
 
 /// Upper bound for one reassembled access unit; anything larger is corrupt.
 pub const MAX_FRAME_LEN: usize = 8 * 1024 * 1024;
@@ -227,6 +245,15 @@ mod tests {
             Datagram::decode(&[]),
             Err(WireError::Truncated { needed: 1, had: 0 })
         );
+    }
+
+    #[test]
+    fn datagram_budget_follows_the_connection_up_to_the_cap() {
+        assert_eq!(datagram_budget(None), MAX_DATAGRAM_LEN);
+        assert_eq!(datagram_budget(Some(1_162)), 1_162);
+        assert_eq!(datagram_budget(Some(1_412)), MAX_PATH_DATAGRAM_LEN);
+        // A path that shrank below the default must not be overrun.
+        assert_eq!(datagram_budget(Some(1_000)), 1_000);
     }
 
     #[test]
