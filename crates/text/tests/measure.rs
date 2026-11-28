@@ -1,6 +1,6 @@
 //! Measurement ground truth, the width cache, and the fallback measurer.
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 

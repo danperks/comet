@@ -24,7 +24,8 @@ use zeron_harness::{CancellationToken, ClaudeHarness, Harness, RunControls};
 use zeron_proto::{HarnessId, RunRequest, SandboxLevel};
 
 const ROLE: &str = "ZERON_AGENTS_DIE_ROLE";
-const TEST: &str = "agents_a_killed_engine_left_running_are_ended_by_the_next";
+const TEST: &str =
+    "agents_die_with_engine::agents_a_killed_engine_left_running_are_ended_by_the_next";
 
 /// `polite` exits on SIGTERM; `stubborn` ignores it (as does the shell it
 /// starts in a process group of its own), so only SIGKILL ends them.
@@ -176,6 +177,9 @@ fn agents_a_killed_engine_left_running_are_ended_by_the_next() {
             std::env::var_os("ZERON_DATA_DIR").unwrap().into(),
             std::env::var_os("ZERON_AGENTS_DIE_WORK").unwrap().into(),
         );
+    }
+    if !crate::support::in_own_process(TEST) {
+        return;
     }
     let root = tempfile::tempdir().unwrap();
     let home = root.path().join("home");

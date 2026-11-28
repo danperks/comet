@@ -28,6 +28,39 @@ macro_rules! not_on_windows {
     };
 }
 
+macro_rules! not_on_windows_top_level {
+    ($($module:ident => $path:literal,)*) => {
+        $(
+            #[cfg(not(windows))]
+            #[path = $path]
+            mod $module;
+        )*
+    };
+}
+
+// Top-level `crates/engine/tests/*.rs` suites mounted in place (keeps upstream
+// file paths conflict-free while avoiding a separate ~150 MB binary per file).
+not_on_windows_top_level! {
+    acp_registry_rpc => "../acp_registry_rpc.rs",
+    agent_commands => "../agent_commands.rs",
+    agent_lifecycle => "../agent_lifecycle.rs",
+    agents_die_with_engine => "../agents_die_with_engine.rs",
+    antigravity_live => "../antigravity_live.rs",
+    big_remote_chats => "../big_remote_chats.rs",
+    cloud_attachments => "../cloud_attachments.rs",
+    cloud_killed_turn => "../cloud_killed_turn.rs",
+    cloud_wake_update => "../cloud_wake_update.rs",
+    delegation => "../delegation.rs",
+    delete_ends_run => "../delete_ends_run.rs",
+    launch_agents => "../launch_agents.rs",
+    queue_attachments => "../queue_attachments.rs",
+    registry_login_tunnel => "../registry_login_tunnel.rs",
+    registry_writes_live => "../registry_writes_live.rs",
+    steer_now => "../steer_now.rs",
+    terminal_query_order => "../terminal_query_order.rs",
+    warm_start => "../warm_start.rs",
+}
+
 not_on_windows! {
     acp_lifecycle,
     adapter_chaos_live,

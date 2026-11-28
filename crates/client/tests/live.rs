@@ -4,7 +4,7 @@
 //! engine: it seeds registry rows through its own `RegistryClient` and
 //! answers commands by injecting Loro updates into the room.
 
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

@@ -226,6 +226,11 @@ async fn sign_in(tunnel: bool) {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_registry_agents_sign_in_publishes_its_callback_for_the_requester_and_finishes() {
+    if !crate::support::in_own_process(
+        "registry_login_tunnel::a_registry_agents_sign_in_publishes_its_callback_for_the_requester_and_finishes",
+    ) {
+        return;
+    }
     if has_python() {
         sign_in(false).await;
     }
@@ -236,6 +241,11 @@ async fn a_registry_agents_sign_in_publishes_its_callback_for_the_requester_and_
 /// WebRTC fails both alike).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_registry_agents_sign_in_finishes_through_the_requesters_browser() {
+    if !crate::support::in_own_process(
+        "registry_login_tunnel::a_registry_agents_sign_in_finishes_through_the_requesters_browser",
+    ) {
+        return;
+    }
     if has_python() {
         sign_in(true).await;
     }

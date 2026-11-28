@@ -38,11 +38,18 @@ cd "$(dirname "$0")/../.."
 # Test binaries that run nothing on Linux are left out: they would still be
 # compiled and linked. Windows-only files (#![cfg(windows)]), and files whose
 # every test is #[ignore]d because it needs a live service or a real CLI.
-skip=" codex_availability windows_native managed_install muse_account_live pi_live real_acp_lifecycle real_quiet_survey coordinator "
+skip=" coordinator "
 tests=()
-for f in crates/harness/tests/*.rs crates/preview/tests/*.rs crates/doc/tests/*.rs; do
+for f in crates/preview/tests/*.rs crates/doc/tests/*.rs; do
   name="$(basename "$f" .rs)"
   [[ "$skip" == *" $name "* ]] || tests+=(--test "$name")
+done
+# Standalone harness test binaries run on Linux (the pure suites are mounted
+# in `misc`; Windows-only and all-ignored live binaries are skipped above).
+for t in acp acp_quiet acp_registry acp_registry_sign_in acp_stall \
+  claude_refresh_lock codex cursor_shim managed_install_failure \
+  opencode pi_rpc shell_env_resolution; do
+  tests+=(--test "$t")
 done
 # `misc` (harness, engine and preview): the small suites, one binary each.
 # The orb geometry tests live in zeron-orb's `geometry`. `restart_hook`

@@ -71,6 +71,11 @@ fn find<'a>(list: &'a Value, key: &str, id: &str) -> Option<&'a Value> {
 
 #[tokio::test]
 async fn registry_agents_are_listed_added_as_harnesses_and_removed() {
+    if !crate::support::in_own_process(
+        "acp_registry_rpc::registry_agents_are_listed_added_as_harnesses_and_removed",
+    ) {
+        return;
+    }
     let dir = tempfile::tempdir().unwrap();
     unsafe {
         std::env::set_var("ZERON_ACP_REGISTRY_LOOPBACK", "1");

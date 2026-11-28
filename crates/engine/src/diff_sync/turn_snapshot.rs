@@ -42,12 +42,23 @@ const STORE_DIR: &str = "turn-snapshots";
 /// Largest untracked file a snapshot carries. The Changes pane cannot render
 /// more than [`super::MAX_DIFF_SOURCE_BYTES`] of a file anyway; the headroom
 /// keeps ordinary binary assets (screenshots, fonts) in the file list.
-const MAX_UNTRACKED_FILE_BYTES: u64 = 8 * 1024 * 1024;
+/// Scaled down under `cfg(test)` (preserving the 32x total/per-file ratio) so
+/// unit tests exercise the exact eviction rules without creating 20k files /
+/// 264 MiB on disk.
+const MAX_UNTRACKED_FILE_BYTES: u64 = if cfg!(test) {
+    128 * 1024
+} else {
+    8 * 1024 * 1024
+};
 /// Budget for untracked content, applied to each untracked directory on its
 /// own and then to everything that is left. Source-sized trees fit with room
 /// to spare; build output, dependency trees and datasets do not.
-const MAX_UNTRACKED_FILES: usize = 10_000;
-const MAX_UNTRACKED_BYTES: u64 = 256 * 1024 * 1024;
+const MAX_UNTRACKED_FILES: usize = if cfg!(test) { 60 } else { 10_000 };
+const MAX_UNTRACKED_BYTES: u64 = if cfg!(test) {
+    4 * 1024 * 1024
+} else {
+    256 * 1024 * 1024
+};
 /// Cap on one untracked listing from git.
 const MAX_UNTRACKED_LISTING_BYTES: usize = 8 * 1024 * 1024;
 /// Backstop for a whole snapshot (a wedged mount, a hung clean filter). The

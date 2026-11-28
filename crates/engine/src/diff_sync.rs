@@ -829,7 +829,12 @@ async fn reconcile(inner: &Arc<DiffSyncInner>, chats: Vec<Chat>, fresh: bool) {
 /// symlinks (a symlinked dep cycle must not send this into a spin), and treats
 /// unreadable dirs as leaves. `.git` internal churn is real diff signal, so it
 /// counts toward the budget rather than being skipped.
+#[cfg(test)]
 fn exceeds_watch_budget(root: &Path) -> bool {
+    exceeds_watch_budget_with_limit(root, MAX_WATCH_DIRS)
+}
+
+fn exceeds_watch_budget_with_limit(root: &Path, limit: usize) -> bool {
     let mut queue = std::collections::VecDeque::from([root.to_path_buf()]);
     let mut seen = 0usize;
     while let Some(dir) = queue.pop_front() {
@@ -842,7 +847,7 @@ fn exceeds_watch_budget(root: &Path) -> bool {
             // (pnpm/npm) can't blow up the walk.
             if entry.file_type().is_ok_and(|t| t.is_dir()) {
                 seen += 1;
-                if seen > MAX_WATCH_DIRS {
+                if seen > limit {
                     return true;
                 }
                 queue.push_back(entry.path());
@@ -872,8 +877,12 @@ fn exceeds_watch_budget(root: &Path) -> bool {
 /// their git dir outside the root, so it rides along whenever the root's
 /// watch doesn't already cover it.
 fn watch_targets(identity: &CheckoutIdentity) -> Vec<PathBuf> {
+    watch_targets_with_limit(identity, MAX_WATCH_DIRS)
+}
+
+fn watch_targets_with_limit(identity: &CheckoutIdentity, limit: usize) -> Vec<PathBuf> {
     let mut targets = Vec::new();
-    let root_fits = !exceeds_watch_budget(&identity.root);
+    let root_fits = !exceeds_watch_budget_with_limit(&identity.root, limit);
     if root_fits {
         targets.push(identity.root.clone());
     } else {
@@ -881,7 +890,7 @@ fn watch_targets(identity: &CheckoutIdentity) -> Vec<PathBuf> {
             "diff-sync: tree too large to watch live; watching the git dir, edits ride the repair tick");
     }
     let git_covered = root_fits && identity.git_dir.starts_with(&identity.root);
-    if !git_covered && !exceeds_watch_budget(&identity.git_dir) {
+    if !git_covered && !exceeds_watch_budget_with_limit(&identity.git_dir, limit) {
         targets.push(identity.git_dir.clone());
     }
     targets
@@ -2292,8 +2301,9 @@ pub async fn capture_turn_diff(
 #[cfg(test)]
 mod watch_budget_tests {
     use super::{
-        CheckoutIdentity, MAX_WATCH_DIRS, exceeds_watch_budget, has_non_utf8_status_path,
-        is_checkout_change, path_batches, watch_targets,
+        CheckoutIdentity, MAX_WATCH_DIRS, exceeds_watch_budget, exceeds_watch_budget_with_limit,
+        has_non_utf8_status_path, is_checkout_change, path_batches, watch_targets,
+        watch_targets_with_limit,
     };
 
     /// Captures take turns, but a stuck one can't keep the rest of the open
@@ -2433,14 +2443,16 @@ mod watch_budget_tests {
 
     #[test]
     fn budget_is_exceeded_and_probe_stays_bounded() {
+        assert_eq!(MAX_WATCH_DIRS, 8_000);
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
-        // One flat directory of MAX_WATCH_DIRS + 50 subdirs trips the budget;
+        let limit = 64;
+        // One flat directory of `limit + 50` subdirs trips the budget;
         // the BFS must stop right after the threshold, not enumerate the rest.
-        for i in 0..(MAX_WATCH_DIRS + 50) {
+        for i in 0..(limit + 50) {
             std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
         }
-        assert!(exceeds_watch_budget(root));
+        assert!(exceeds_watch_budget_with_limit(root, limit));
     }
 
     fn identity(root: &std::path::Path, git_dir: &std::path::Path) -> CheckoutIdentity {
@@ -2481,14 +2493,15 @@ mod watch_budget_tests {
     fn over_budget_root_falls_back_to_the_git_dir() {
         let tmp = tempfile::tempdir().unwrap();
         let root = tmp.path();
+        let limit = 64;
         std::fs::create_dir_all(root.join(".git/refs")).unwrap();
         // Blow the budget with a flat dependency-tree stand-in.
-        for i in 0..(MAX_WATCH_DIRS + 50) {
+        for i in 0..(limit + 50) {
             std::fs::create_dir(root.join(format!("d{i}"))).unwrap();
         }
         // Commits/index churn must still watch live even though edits can't.
         assert_eq!(
-            watch_targets(&identity(root, &root.join(".git"))),
+            watch_targets_with_limit(&identity(root, &root.join(".git")), limit),
             vec![root.join(".git")]
         );
     }

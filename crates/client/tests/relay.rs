@@ -7,7 +7,7 @@
 //! Tests run one at a time: the OS network path and the registry's "this process
 //! runs the layer" flag are process-wide.
 
-mod support;
+use crate::support;
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};

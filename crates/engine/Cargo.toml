@@ -4,6 +4,26 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# Integration tests are mounted into `tests/it/main.rs` (plus the few targets
+# that CI invokes by name or that need a process-wide hook) so `cargo test`
+# does not link ~20 separate ~150 MB binaries against the whole engine.
+autotests = false
+
+[[test]]
+name = "it"
+path = "tests/it/main.rs"
+
+[[test]]
+name = "misc"
+path = "tests/misc/main.rs"
+
+[[test]]
+name = "plugin_services"
+path = "tests/plugin_services.rs"
+
+[[test]]
+name = "restart_hook"
+path = "tests/restart_hook.rs"
 
 [dependencies]
 zeron-launch.workspace = true

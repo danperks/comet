@@ -9,6 +9,8 @@
 //! (zeron-doc `command_output_tail`). (Harness crash diagnostics use the
 //! narrower credential-marker redaction in zeron-harness's crate root.)
 
+use std::borrow::Cow;
+
 /// `text` with terminal escapes stripped and every secret-shaped token
 /// replaced:
 /// - url query strings and fragments (`?state=…`, `#code=…`) and userinfo;
@@ -21,7 +23,8 @@
 /// - JWTs (`eyJ…`), vendor-prefixed keys (`sk-…`, `ghp_…`, `gho_…`, `xai-…`,
 ///   …), the value after `Bearer`, and long base64 / hex runs.
 pub fn redact_output(text: &str) -> String {
-    redact_with(&strip_ansi(text), Redactor::default())
+    let cleaned = strip_ansi_cow(text);
+    redact_with(&cleaned, Redactor::new(cleaned.len(), false))
 }
 
 /// [`redact_output`], hardened for a command's output, which persists in a
@@ -39,14 +42,9 @@ pub fn redact_output(text: &str) -> String {
 /// A command that prints secrets by nature keeps none of its output: see
 /// [`command_prints_secrets`].
 pub fn redact_command_output(text: &str) -> String {
-    let text = drop_private_keys(&strip_ansi(text));
-    redact_with(
-        &text,
-        Redactor {
-            command: true,
-            ..Redactor::default()
-        },
-    )
+    let cleaned = strip_ansi_cow(text);
+    let cleaned = drop_private_keys(&cleaned);
+    redact_with(&cleaned, Redactor::new(cleaned.len(), true))
 }
 
 /// What a command's output is replaced with when the command prints
@@ -54,20 +52,30 @@ pub fn redact_command_output(text: &str) -> String {
 pub const SECRET_OUTPUT_WITHHELD: &str = "(output not kept: may contain secrets)";
 
 fn redact_with(text: &str, mut redactor: Redactor) -> String {
-    let mut word = String::new();
-    for c in text.chars() {
-        if c.is_whitespace() {
-            if !word.is_empty() {
-                redactor.word(&word);
-                word.clear();
+    let mut start = 0usize;
+    let mut in_ws = false;
+    for (idx, c) in text.char_indices() {
+        let ws = c.is_whitespace();
+        if idx == 0 {
+            in_ws = ws;
+            continue;
+        }
+        if ws != in_ws {
+            if in_ws {
+                redactor.spaces(&text[start..idx]);
+            } else {
+                redactor.word(&text[start..idx]);
             }
-            redactor.space(c);
-        } else {
-            word.push(c);
+            start = idx;
+            in_ws = ws;
         }
     }
-    if !word.is_empty() {
-        redactor.word(&word);
+    if start < text.len() {
+        if in_ws {
+            redactor.spaces(&text[start..]);
+        } else {
+            redactor.word(&text[start..]);
+        }
     }
     redactor.finish()
 }
@@ -114,13 +122,25 @@ struct Redactor {
 }
 
 impl Redactor {
-    fn space(&mut self, c: char) {
+    fn new(capacity: usize, command: bool) -> Self {
+        Self {
+            out: String::with_capacity(capacity),
+            space: String::new(),
+            previous: String::new(),
+            state: State::Text,
+            command,
+        }
+    }
+
+    fn spaces(&mut self, ws: &str) {
         // Line-scoped states end with the line. A pending value (`token:` at
         // the end of a line) still hides the next word.
-        if c == '\n' && matches!(self.state, State::Separator(_) | State::Hidden { .. }) {
+        if ws.as_bytes().contains(&b'\n')
+            && matches!(self.state, State::Separator(_) | State::Hidden { .. })
+        {
             self.state = State::Text;
         }
-        self.space.push(c);
+        self.space.push_str(ws);
     }
 
     fn emit(&mut self, text: &str) {
@@ -136,7 +156,9 @@ impl Redactor {
 
     fn word(&mut self, word: &str) {
         self.segment(word);
-        self.previous = word.to_ascii_lowercase();
+        self.previous.clear();
+        self.previous.push_str(word);
+        self.previous.make_ascii_lowercase();
     }
 
     /// `part` — a word, or what's left of one — in the current state.
@@ -371,12 +393,25 @@ fn parse_label(word: &str) -> Option<LabelParts<'_>> {
     })
 }
 
+/// Lowercases an ASCII `key` (guaranteed `<= 64` bytes by [`parse_label`]) onto
+/// the stack, avoiding a heap allocation per word.
+fn lower_ascii_key<'a>(key: &str, buf: &'a mut [u8; 64]) -> &'a str {
+    let bytes = key.as_bytes();
+    let len = bytes.len();
+    for (dst, &b) in buf[..len].iter_mut().zip(bytes) {
+        *dst = b.to_ascii_lowercase();
+    }
+    // SAFETY: `parse_label` only accepts ASCII alphanumeric / `_` / `-` / `.`.
+    std::str::from_utf8(&buf[..len]).unwrap_or("")
+}
+
 /// What `key` labels. `access` / `refresh` (OpenCode's and Pi's OAuth
 /// fields) match exactly — `accessible:` is not a secret — while the other
 /// names match anywhere in the key (`id_token`, `x-api-key`, `passwd`).
 fn label_kind(key: &str, previous: &str) -> Option<Label> {
-    let key = key.to_ascii_lowercase();
-    if matches!(key.as_str(), "authorization" | "proxy-authorization") {
+    let mut buf = [0u8; 64];
+    let key = lower_ascii_key(key, &mut buf);
+    if matches!(key, "authorization" | "proxy-authorization") {
         return Some(Label::Authorization);
     }
     // `status code: 503` is a response code, not a secret.
@@ -389,7 +424,7 @@ fn label_kind(key: &str, previous: &str) -> Option<Label> {
     {
         return None;
     }
-    (EXACT_SECRET_KEYS.contains(&key.as_str()) || SECRET_KEYS.iter().any(|k| key.contains(k)))
+    (EXACT_SECRET_KEYS.contains(&key) || SECRET_KEYS.iter().any(|k| key.contains(k)))
         .then_some(Label::Secret)
 }
 
@@ -397,7 +432,8 @@ fn label_kind(key: &str, previous: &str) -> Option<Label> {
 /// `_`/`-`/`.` separated word of the key (`DB_PASS`, `pwd`, `private_key`;
 /// `passed` and `compass` stay readable) or anywhere for `webhook`.
 fn command_secret_key(key: &str) -> bool {
-    let key = key.to_ascii_lowercase();
+    let mut buf = [0u8; 64];
+    let key = lower_ascii_key(key, &mut buf);
     key.contains("webhook")
         || key.contains("passphrase")
         || key.contains("privatekey")
@@ -420,9 +456,9 @@ fn is_env_key(key: &str) -> bool {
 /// KEY-----` line through its `-----END …` line, one marker line instead.
 /// An unterminated block (the output was cut, or the key printed oddly) is
 /// dropped to the end.
-fn drop_private_keys(text: &str) -> String {
+fn drop_private_keys(text: &str) -> Cow<'_, str> {
     if !text.contains("PRIVATE KEY") {
-        return text.to_owned();
+        return Cow::Borrowed(text);
     }
     let mut out = String::with_capacity(text.len());
     let mut inside = false;
@@ -448,7 +484,7 @@ fn drop_private_keys(text: &str) -> String {
         }
         out.push_str(line);
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Programs and invocations whose output is a secret by nature: their
@@ -690,7 +726,13 @@ const SECRET_PREFIXES: &[&str] = &[
     "ya29.",
 ];
 
-fn redact_word(word: &str, previous: &str) -> String {
+enum RedactedCore {
+    Unchanged,
+    Static(&'static str),
+    Owned(String),
+}
+
+fn redact_word<'a>(word: &'a str, previous: &str) -> Cow<'a, str> {
     const LEAD: &[char] = &['"', '\'', '(', '[', '<', '{', '`'];
     const TRAIL: &[char] = &[
         '"', '\'', '.', ',', ';', ':', ')', ']', '}', '>', '`', '!', '?',
@@ -700,39 +742,47 @@ fn redact_word(word: &str, previous: &str) -> String {
     let core = trimmed.trim_end_matches(TRAIL);
     let (lead, trail) = (&word[..core_start], &trimmed[core.len()..]);
     if core.is_empty() {
-        return word.to_string();
+        return Cow::Borrowed(word);
     }
     let prev = previous.trim_matches(|c: char| !c.is_ascii_alphanumeric());
     let redacted = if prev == "bearer" || prev == "basic" {
-        REDACTED.to_string()
+        RedactedCore::Static(REDACTED)
     } else {
         redact_core(core)
     };
-    format!("{lead}{redacted}{trail}")
+    match redacted {
+        RedactedCore::Unchanged => Cow::Borrowed(word),
+        RedactedCore::Static(rep) if lead.is_empty() && trail.is_empty() => Cow::Borrowed(rep),
+        RedactedCore::Static(rep) => Cow::Owned(format!("{lead}{rep}{trail}")),
+        RedactedCore::Owned(rep) if lead.is_empty() && trail.is_empty() => Cow::Owned(rep),
+        RedactedCore::Owned(rep) => Cow::Owned(format!("{lead}{rep}{trail}")),
+    }
 }
 
-fn redact_core(core: &str) -> String {
+fn redact_core(core: &str) -> RedactedCore {
     if let Some(scheme_end) = core.find("://") {
-        return redact_url(core, scheme_end);
+        return RedactedCore::Owned(redact_url(core, scheme_end));
     }
     // key=value, key:value, "key":"value" — keep the key, drop a secret value.
     for sep in ['=', ':'] {
         if let Some(at) = core.find(sep) {
             let key = core[..at].trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '_');
             let value = &core[at + 1..];
-            let lower = key.to_ascii_lowercase();
-            if !value.is_empty() && SECRET_KEYS.iter().any(|k| lower.contains(k)) {
-                return format!("{}{sep}{REDACTED}", &core[..at]);
+            if !value.is_empty() {
+                let lower = key.to_ascii_lowercase();
+                if SECRET_KEYS.iter().any(|k| lower.contains(k)) {
+                    return RedactedCore::Owned(format!("{}{sep}{REDACTED}", &core[..at]));
+                }
             }
         }
     }
     if looks_like_secret(core) {
-        return REDACTED.to_string();
+        return RedactedCore::Static(REDACTED);
     }
     if looks_like_device_code(core) {
-        return "[code]".to_string();
+        return RedactedCore::Static("[code]");
     }
-    core.to_string()
+    RedactedCore::Unchanged
 }
 
 /// A url without its userinfo, query and fragment: the page is kept (it
@@ -798,18 +848,39 @@ fn looks_like_secret(token: &str) -> bool {
 /// `ABCD-1234`, `WXYZ-98765`: two or more dash-joined groups of 4+
 /// uppercase letters/digits, with at least one digit.
 fn looks_like_device_code(token: &str) -> bool {
-    let groups: Vec<&str> = token.split('-').collect();
-    groups.len() >= 2
-        && groups.iter().all(|g| {
-            g.len() >= 4
-                && g.chars()
-                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit())
-        })
-        && token.chars().any(|c| c.is_ascii_digit())
+    if !token.as_bytes().contains(&b'-') {
+        return false;
+    }
+    let mut groups = 0usize;
+    let mut has_digit = false;
+    for g in token.split('-') {
+        if g.len() < 4 {
+            return false;
+        }
+        for &b in g.as_bytes() {
+            if b.is_ascii_digit() {
+                has_digit = true;
+            } else if !b.is_ascii_uppercase() {
+                return false;
+            }
+        }
+        groups += 1;
+    }
+    groups >= 2 && has_digit
+}
+
+fn strip_ansi_cow(text: &str) -> Cow<'_, str> {
+    if !text.as_bytes().contains(&0x1b) {
+        return Cow::Borrowed(text);
+    }
+    Cow::Owned(strip_ansi(text))
 }
 
 /// Terminal escape sequences (colours, cursor moves, OSC hyperlinks) removed.
 pub fn strip_ansi(text: &str) -> String {
+    if !text.as_bytes().contains(&0x1b) {
+        return text.to_owned();
+    }
     let mut out = String::with_capacity(text.len());
     let mut chars = text.chars().peekable();
     while let Some(c) = chars.next() {

@@ -18,6 +18,7 @@ const SAVE_INTERVAL: Duration = Duration::from_secs(1);
 const DELTA_MIN_BUDGET: usize = 1024 * 1024;
 const DELTA_ROW_LIMIT: usize = 512;
 
+#[cfg(not(test))]
 fn delta_budget(snapshot_bytes: usize) -> usize {
     (snapshot_bytes / 4).max(DELTA_MIN_BUDGET)
 }
@@ -78,6 +79,31 @@ pub(crate) struct ChatPersistence {
     /// Runs between a save's version read and its export.
     #[cfg(test)]
     after_version: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+    #[cfg(test)]
+    save_interval: Duration,
+    #[cfg(test)]
+    quiet_for_compaction: Duration,
+    #[cfg(test)]
+    delta_min_budget: usize,
+}
+
+#[cfg(test)]
+#[derive(Clone, Copy)]
+struct SavePolicy {
+    save_interval: Duration,
+    quiet_for_compaction: Duration,
+    delta_min_budget: usize,
+}
+
+#[cfg(test)]
+impl Default for SavePolicy {
+    fn default() -> Self {
+        Self {
+            save_interval: SAVE_INTERVAL,
+            quiet_for_compaction: QUIET_FOR_COMPACTION,
+            delta_min_budget: DELTA_MIN_BUDGET,
+        }
+    }
 }
 
 impl ChatPersistence {
@@ -101,6 +127,36 @@ impl ChatPersistence {
         chat_id: String,
         cursor: u64,
         runtime: Option<&tokio::runtime::Handle>,
+    ) -> Arc<Self> {
+        #[cfg(test)]
+        {
+            Self::new_with_policy(doc, store, chat_id, cursor, runtime, SavePolicy::default())
+        }
+        #[cfg(not(test))]
+        {
+            Self::build(doc, store, chat_id, cursor, runtime)
+        }
+    }
+
+    #[cfg(test)]
+    fn new_with_policy(
+        doc: &Arc<SessionDoc>,
+        store: Arc<DocsStore>,
+        chat_id: String,
+        cursor: u64,
+        runtime: Option<&tokio::runtime::Handle>,
+        policy: SavePolicy,
+    ) -> Arc<Self> {
+        Self::build(doc, store, chat_id, cursor, runtime, policy)
+    }
+
+    fn build(
+        doc: &Arc<SessionDoc>,
+        store: Arc<DocsStore>,
+        chat_id: String,
+        cursor: u64,
+        runtime: Option<&tokio::runtime::Handle>,
+        #[cfg(test)] policy: SavePolicy,
     ) -> Arc<Self> {
         let verified = store.snapshot_cursor_verified(&chat_id).unwrap_or(false);
         // The state a load just found on disk, when it still is the doc's
@@ -153,6 +209,12 @@ impl ChatPersistence {
             after_export: Mutex::new(None),
             #[cfg(test)]
             after_version: Mutex::new(None),
+            #[cfg(test)]
+            save_interval: policy.save_interval,
+            #[cfg(test)]
+            quiet_for_compaction: policy.quiet_for_compaction,
+            #[cfg(test)]
+            delta_min_budget: policy.delta_min_budget,
         });
         if let Some(runtime) = runtime {
             runtime.spawn(Self::run(Arc::downgrade(&this), rx));
@@ -238,16 +300,53 @@ impl ChatPersistence {
         self.flush_with(false, false);
     }
 
+    fn save_interval(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.save_interval
+        }
+        #[cfg(not(test))]
+        {
+            SAVE_INTERVAL
+        }
+    }
+
+    fn quiet_for_compaction(&self) -> Duration {
+        #[cfg(test)]
+        {
+            self.quiet_for_compaction
+        }
+        #[cfg(not(test))]
+        {
+            QUIET_FOR_COMPACTION
+        }
+    }
+
+    fn effective_delta_budget(&self, snapshot_bytes: usize) -> usize {
+        #[cfg(test)]
+        {
+            (snapshot_bytes / 4).max(self.delta_min_budget)
+        }
+        #[cfg(not(test))]
+        {
+            delta_budget(snapshot_bytes)
+        }
+    }
+
     async fn run(weak: Weak<Self>, mut rx: mpsc::Receiver<()>) {
         loop {
-            let compaction_due = match weak.upgrade() {
-                Some(this) => this.compaction_due.load(Ordering::Acquire),
+            let (compaction_due, quiet, save_interval) = match weak.upgrade() {
+                Some(this) => (
+                    this.compaction_due.load(Ordering::Acquire),
+                    this.quiet_for_compaction(),
+                    this.save_interval(),
+                ),
                 None => return,
             };
             if compaction_due {
                 tokio::select! {
                     message = rx.recv() => if message.is_none() { return; },
-                    _ = tokio::time::sleep(QUIET_FOR_COMPACTION) => {
+                    _ = tokio::time::sleep(quiet) => {
                         // Quiet: fold the deltas in now, off the commit path's
                         // busiest moments.
                         let Some(this) = weak.upgrade() else { return };
@@ -267,7 +366,7 @@ impl ChatPersistence {
             } else if rx.recv().await.is_none() {
                 return;
             }
-            let deadline = tokio::time::Instant::now() + SAVE_INTERVAL;
+            let deadline = tokio::time::Instant::now() + save_interval;
             loop {
                 let Some(this) = weak.upgrade() else { return };
                 let urgent = this.urgent.swap(false, Ordering::AcqRel);
@@ -364,7 +463,7 @@ impl ChatPersistence {
             if let Some(hook) = self.after_version.lock().unwrap().take() {
                 hook();
             }
-            let budget = delta_budget(self.snapshot_bytes.load(Ordering::Relaxed));
+            let budget = self.effective_delta_budget(self.snapshot_bytes.load(Ordering::Relaxed));
             // With a worker, past the budget the save stays a delta and the
             // worker folds them in at a quiet moment; the hard cap forces it.
             // Without one (offline tools), the budget saves whole at once.
@@ -1482,47 +1581,61 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = Arc::new(DocsStore::open(dir.path()).unwrap());
         let doc = Arc::new(SessionDoc::init("stream").unwrap());
+        // Scaled-down policy exercising the exact same quiet-compaction and
+        // 4x hard-cap state transitions without 40 s of wall-clock sleeps.
+        let policy = SavePolicy {
+            save_interval: Duration::from_millis(100),
+            quiet_for_compaction: Duration::from_millis(300),
+            delta_min_budget: 16 * 1024,
+        };
         let persistence = {
             let _guard = runtime.enter();
-            ChatPersistence::new(&doc, store.clone(), "stream".into(), 0)
+            ChatPersistence::new_with_policy(
+                &doc,
+                store.clone(),
+                "stream".into(),
+                0,
+                Some(runtime.handle()),
+                policy,
+            )
         };
         let mut cursor = 0u64;
         let mut seed = 0x51_7cc1_b727_220a_95u64;
         let mut tick = |cursor: &mut u64| {
-            // ~32 KB of incompressible text per 100 ms tick: ~320 KB/s.
-            let token: String = (0..2_000)
-                .map(|_| {
-                    seed ^= seed << 13;
-                    seed ^= seed >> 7;
-                    seed ^= seed << 17;
-                    format!("{seed:016x}")
-                })
-                .collect();
+            // ~2 KB of incompressible text per 25 ms tick.
+            let mut token = String::with_capacity(128 * 16);
+            for _ in 0..128 {
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                use std::fmt::Write as _;
+                let _ = write!(&mut token, "{seed:016x}");
+            }
             let text = doc.doc().get_text("t");
             text.insert(text.len_unicode(), &token).unwrap();
             doc.doc().commit();
             *cursor += 1;
             persistence.applied(*cursor, false);
-            std::thread::sleep(Duration::from_millis(100));
+            std::thread::sleep(Duration::from_millis(25));
         };
         let whole = || persistence.writes.load(Ordering::Relaxed);
         // The first save is whole.
         tick(&mut cursor);
-        std::thread::sleep(Duration::from_millis(1_300));
+        std::thread::sleep(Duration::from_millis(350));
         let first = whole();
         assert_eq!(first, 1);
-        // 1. Streaming past the 1 MiB budget, under the 4 MiB cap: no whole save.
-        for _ in 0..80 {
+        // 1. Streaming past the 16 KiB budget, under the 64 KiB cap: no whole save.
+        for _ in 0..18 {
             tick(&mut cursor);
         }
         assert!(persistence.compaction_due.load(Ordering::Acquire), "the fixture never passed the budget");
         assert_eq!(whole(), first, "a whole save landed while commits kept arriving");
         // 2. A pause: folded in within the quiet window.
-        std::thread::sleep(QUIET_FOR_COMPACTION + Duration::from_millis(1_500));
+        std::thread::sleep(policy.quiet_for_compaction + Duration::from_millis(500));
         assert_eq!(whole(), first + 1, "the deltas weren't folded in when the chat went quiet");
         assert_eq!(store.snapshot_delta_stats("stream").unwrap(), (0, 0));
         // 3. Streaming far past the cap: it forces a whole save mid-stream.
-        for _ in 0..320 {
+        for _ in 0..70 {
             tick(&mut cursor);
         }
         assert!(whole() >= first + 2, "the hard cap didn't force a whole save");

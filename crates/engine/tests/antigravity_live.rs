@@ -194,6 +194,11 @@ async fn wait_for<F: FnMut() -> bool>(mut predicate: F, timeout_secs: u64, what:
 #[tokio::test]
 #[ignore = "live end-to-end test against real agy_acp_server 1.5.0 with local OAuth token"]
 async fn antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery() {
+    if !crate::support::in_own_process(
+        "antigravity_live::antigravity_1_5_live_e2e_discovery_steer_stop_and_corrupt_recovery",
+    ) {
+        return;
+    }
     let bin = antigravity_binary();
     assert!(
         bin.exists(),

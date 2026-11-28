@@ -96,7 +96,7 @@ fn relay_probe_every(quiet_ms: i64) -> std::time::Duration {
 /// Per-request timeout for a relay-status probe.
 const RELAY_PROBE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 /// Debounce window for local snapshot saves after a change.
-const SNAPSHOT_DEBOUNCE_MS: u64 = 1_000;
+const SNAPSHOT_DEBOUNCE_MS: u64 = if cfg!(test) { 250 } else { 1_000 };
 /// Snapshot debounce when only the server's rows changed. Those come back
 /// from the room after a restart (the snapshot's server seq backfills them),
 /// so a save per remote frame bought nothing: on a 5-device account the
@@ -286,9 +286,9 @@ const REGISTRY_DELTA_ROWS: usize = 512;
 /// without row deltas (a downgrade after a crash) reads the whole save alone,
 /// so what it can miss stays bounded in time.
 const REGISTRY_COMPACT_WHEN_QUIET: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+    std::time::Duration::from_millis(if cfg!(test) { 600 } else { 30_000 });
 const REGISTRY_COMPACT_AT_MOST_EVERY: std::time::Duration =
-    std::time::Duration::from_secs(if cfg!(test) { 5 } else { 300 });
+    std::time::Duration::from_millis(if cfg!(test) { 1_500 } else { 300_000 });
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 struct PublishedVersions {
@@ -2732,24 +2732,24 @@ mod tests {
             let store = DocsStore::open(dir.path()).unwrap();
             load_registry(&store, "test-device").unwrap().unwrap().read_all().unwrap()
         };
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
 
         // A server change arrives first and starts its long debounce.
         host.inner.bump_changed();
-        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         host.create_space("kept", "test-device", "/project", None, false).unwrap();
         // Server changes keep coming while the local write waits to save.
-        for _ in 0..7 {
+        for _ in 0..6 {
             host.inner.bump_changed();
-            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
         }
         let state = on_disk();
         assert!(
             state.spaces.iter().any(|space| space.id == "kept"),
-            "a local write was missing from disk 1.4 s later"
+            "a local write was missing from disk after the local debounce"
         );
         host.rename_space("kept", Some("Renamed")).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(
             on_disk().spaces.iter().find(|space| space.id == "kept").unwrap().name.as_deref(),
             Some("Renamed")
@@ -2777,21 +2777,21 @@ mod tests {
             },
         )
         .unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         host.create_space("space", "test-device", "/project", None, false).unwrap();
-        // The debounced save (1 s) writes a row delta...
-        tokio::time::sleep(std::time::Duration::from_millis(1_300)).await;
+        // The debounced save writes a row delta...
+        tokio::time::sleep(std::time::Duration::from_millis(450)).await;
         assert!(store.row_delta_stats(REGISTRY_DOC_ID).unwrap().0 > 0, "no row delta was written");
         // ...and a quiet registry folds it into a whole save.
-        tokio::time::sleep(REGISTRY_COMPACT_WHEN_QUIET + std::time::Duration::from_millis(1_000)).await;
+        tokio::time::sleep(REGISTRY_COMPACT_WHEN_QUIET + std::time::Duration::from_millis(500)).await;
         assert_eq!(store.row_delta_stats(REGISTRY_DOC_ID).unwrap(), (0, 0), "row deltas never folded in");
         let loaded = load_registry(&store, "test-device").unwrap().unwrap();
         assert_eq!(loaded.read_spaces().unwrap()[0].id, "space");
         // A busy registry still folds them in at the latest bound.
         let whole = host.inner.whole_saves.load(std::sync::atomic::Ordering::Relaxed);
-        for i in 0..10 {
+        for i in 0..8 {
             host.rename_space("space", Some(&format!("n{i}"))).unwrap();
-            tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            tokio::time::sleep(std::time::Duration::from_millis(350)).await;
         }
         assert!(
             host.inner.whole_saves.load(std::sync::atomic::Ordering::Relaxed) > whole,
@@ -2901,25 +2901,25 @@ mod tests {
         .unwrap();
         let saves = || host.inner.snapshot_saves.load(std::sync::atomic::Ordering::Relaxed);
         // Let boot's own writes settle.
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         host.flush();
         let base = saves();
 
         // A server frame applied (RegistryEvent::Applied): no local write.
         host.inner.bump_changed();
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        assert_eq!(saves(), base, "a server-only change saved within the second");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(saves(), base, "a server-only change saved within the local debounce");
 
-        // A local write: saved on the 1 s debounce, as before.
+        // A local write: saved on the local debounce, as before.
         host.create_space("space", "test-device", "/project", None, false).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
-        assert_eq!(saves(), base + 1, "a local write must save within the second");
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+        assert_eq!(saves(), base + 1, "a local write must save within the local debounce");
 
         // A server change first, then a local write: the local deadline wins.
         host.inner.bump_changed();
-        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
         host.rename_space("space", Some("Renamed")).unwrap();
-        tokio::time::sleep(std::time::Duration::from_millis(1_500)).await;
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
         assert_eq!(saves(), base + 2);
 
         // Shutdown flushes whatever the long debounce still holds.
@@ -3263,11 +3263,14 @@ mod tests {
         // The store opens (and runs its own maintenance) BEFORE the registry
         // shrinks, exactly as at boot.
         let store = Arc::new(DocsStore::open(dir.path()).unwrap());
-        // ~40 MiB of never-acked writes, built as raw snapshot JSON.
+        // ~45 MiB of never-acked writes, built as raw snapshot JSON (fewer
+        // larger batches avoid spending ~18 s constructing/parsing 5,000 tiny
+        // JSON values in debug mode while still exceeding SQLite's 32 MiB
+        // VACUUM threshold).
         let mut snapshot: serde_json::Value =
             serde_json::from_slice(&RegistryDoc::new("test-device").to_bytes().unwrap()).unwrap();
-        let preview = "x".repeat(8 * 1024);
-        snapshot["pending"] = (0..5_000)
+        let preview = "x".repeat(1024 * 1024);
+        snapshot["pending"] = (0..45)
             .map(|i| {
                 serde_json::json!({
                     "batch": format!("b-{i}"),

@@ -4,6 +4,78 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish.workspace = true
+# Pure suites are mounted into `tests/misc/main.rs` so `cargo test` does not
+# link 30 separate binaries. Targets that CI invokes by name or that mutate
+# process-wide environment / re-exec `current_exe()` stay standalone below.
+autotests = false
+
+[[test]]
+name = "misc"
+path = "tests/misc/main.rs"
+
+[[test]]
+name = "acp"
+path = "tests/acp.rs"
+
+[[test]]
+name = "acp_quiet"
+path = "tests/acp_quiet.rs"
+
+[[test]]
+name = "acp_registry"
+path = "tests/acp_registry.rs"
+
+[[test]]
+name = "acp_registry_live"
+path = "tests/acp_registry_live.rs"
+
+[[test]]
+name = "acp_registry_sign_in"
+path = "tests/acp_registry_sign_in.rs"
+
+[[test]]
+name = "acp_stall"
+path = "tests/acp_stall.rs"
+
+[[test]]
+name = "claude_refresh_lock"
+path = "tests/claude_refresh_lock.rs"
+
+[[test]]
+name = "codex"
+path = "tests/codex.rs"
+
+[[test]]
+name = "codex_availability"
+path = "tests/codex_availability.rs"
+
+[[test]]
+name = "cursor_shim"
+path = "tests/cursor_shim.rs"
+
+[[test]]
+name = "managed_install"
+path = "tests/managed_install.rs"
+
+[[test]]
+name = "managed_install_failure"
+path = "tests/managed_install_failure.rs"
+
+[[test]]
+name = "opencode"
+path = "tests/opencode.rs"
+
+[[test]]
+name = "pi_rpc"
+path = "tests/pi_rpc.rs"
+
+[[test]]
+name = "shell_env_resolution"
+path = "tests/shell_env_resolution.rs"
+
+[[test]]
+name = "windows_native"
+path = "tests/windows_native.rs"
 
 [features]
 # Synthetic native protocol peer for subprocess tests; never part of a normal build.

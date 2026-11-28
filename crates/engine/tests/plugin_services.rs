@@ -118,7 +118,7 @@ fn engine(dir: &Path, device: &str, rooms: &str) -> Engine {
         .expect("engine assembles");
     let host = core.start_host_relay(rooms);
     let mut links = LinkCacheConfig::new(rooms.to_string(), Arc::new(StaticToken("test-user".into())));
-    links.probe_timeout = Duration::from_secs(5);
+    links.probe_timeout = Duration::from_millis(500);
     // Each dial says which device it is (the edge verifies the proof).
     let me = device.to_owned();
     links.caller_proof = Some(Arc::new(move |_: &str, _: &str, _: i64| {

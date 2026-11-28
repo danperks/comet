@@ -2,7 +2,7 @@
 //! the bytes reach the edge's store before the message reaches the chat, the
 //! echo shows meanwhile, and a relaunch picks up where it left off.
 
-mod support;
+use crate::support;
 
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};

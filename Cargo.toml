@@ -166,6 +166,14 @@ debug = "line-tables-only"
 opt-level = 2
 debug = false
 
+# Tests skip DWARF debuginfo (matching CI's CARGO_PROFILE_DEV_DEBUG=0):
+# panic locations still report file:line and backtraces keep symbol names,
+# while avoiding macOS split-debuginfo .rcgu.o proliferation (~3k files per
+# incremental rebuild) and trimming test binary size and link time.
+# Override with `CARGO_PROFILE_TEST_DEBUG=line-tables-only` or `--profile dev-debug`.
+[profile.test]
+debug = 0
+
 # `cargo build --profile dev-debug`: dev with full debug info, for lldb.
 # Builds into target/dev-debug.
 [profile.dev-debug]

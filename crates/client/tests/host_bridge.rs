@@ -1,7 +1,7 @@
 //! The untyped host-RPC bridge (`Client::host_call` / `host_watch`) against
 //! the in-process edge's device relay, with the test playing the host engine.
 
-mod support;
+use crate::support;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};

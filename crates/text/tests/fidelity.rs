@@ -2,7 +2,7 @@
 //! scripted fallback measurers (platform independent; tests/coretext.rs checks the same rules
 //! against CoreText itself on macOS).
 
-mod common;
+use crate::common;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};

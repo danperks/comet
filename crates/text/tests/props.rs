@@ -1,7 +1,7 @@
 //! Property tests: random chat-like text, random spans, random widths; every layout invariant
 //! checked at every width. Deterministic (tiny xorshift PRNG), no external dependency.
 
-mod common;
+use crate::common;
 
 use common::*;
 use unicode_segmentation::UnicodeSegmentation;
