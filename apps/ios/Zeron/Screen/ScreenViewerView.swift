@@ -150,6 +150,7 @@ struct ScreenViewerView: View {
             }
         }
         .modifier(ScreenSafeFrameReader(frame: $safeFrame))
+        .modifier(ScreenVerticalBarDisabled())
         .statusBarHidden(true)
         .persistentSystemOverlays(.hidden)
         .onChange(of: session.controlling) { _, controlling in
@@ -232,6 +233,18 @@ private struct ScreenSafeFrameReader: ViewModifier {
             content.onGeometryChange(for: CGRect.self) { proxy in
                 proxy.frame(in: .global)
             } action: { frame = $0 }
+        } else {
+            content
+        }
+    }
+}
+
+/// Keeps SwiftUI in sync with `ScreenViewerHost.preferredVerticalBarBehavior`:
+/// the viewer uses its own floating dock, not iPhone Duo's vertical bar.
+private struct ScreenVerticalBarDisabled: ViewModifier {
+    func body(content: Content) -> some View {
+        if #available(iOS 27.1, *) {
+            content.toolbarVerticalBehavior(.disabled)
         } else {
             content
         }

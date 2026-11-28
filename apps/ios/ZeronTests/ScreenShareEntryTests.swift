@@ -42,6 +42,18 @@ final class ScreenShareEntryTests: XCTestCase {
         XCTAssertEqual(opened, [false, true])
         XCTAssertFalse(button.isShowingLaunchSurface, "no share is launching")
     }
+
+    @MainActor
+    func testTheViewerHostDisablesTheVerticalBar() {
+        let session = ScreenShareSession(deviceId: "mac", model: AppModel(), preview: true)
+        let host = ScreenViewerHost(session: session)
+        XCTAssertEqual(host.modalPresentationStyle, .fullScreen)
+        XCTAssertTrue(host.prefersStatusBarHidden)
+        XCTAssertTrue(host.prefersHomeIndicatorAutoHidden)
+        if #available(iOS 27.1, *) {
+            XCTAssertEqual(host.preferredVerticalBarBehavior, .disabled)
+        }
+    }
 }
 
 private final class SilentListener: ClientListener, @unchecked Sendable {
