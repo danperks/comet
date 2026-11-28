@@ -1662,6 +1662,14 @@ impl Tools {
             // Recorded before it's sent: a turn that ends at once is seen.
             let task =
                 Box::pin(self.delegate(&chat, &message_id, wait, args.wake, args.title.as_deref())).await?;
+            let effective_reply = if task.is_some() || push_reply {
+                Some(zeron_proto::chat_wait::ReplyMode::Push)
+            } else if wait {
+                Some(zeron_proto::chat_wait::ReplyMode::Wait)
+            } else {
+                reply_mode
+            };
+            let prompt = self.attribute(&chat, &prompt, effective_reply).await;
             let delivered = Box::pin(self.deliver_with(
                 &chat,
                 space.as_ref(),
@@ -1788,13 +1796,25 @@ impl Tools {
             mode => (mode, args.wait),
         };
         let wait = wait || reply_mode == Some(zeron_proto::chat_wait::ReplyMode::Wait);
-        let body = self.attribute(&chat, text).await;
+        let child = self.is_delegate(&chat);
+        let effective_reply = if child {
+            Some(zeron_proto::chat_wait::ReplyMode::Push)
+        } else if wait {
+            Some(zeron_proto::chat_wait::ReplyMode::Wait)
+        } else if let Some(mode) = reply_mode {
+            Some(mode)
+        } else if self.zeron.origin().chat_id.is_some() {
+            // Default for send_message from a chat is reply: push (expect_reply).
+            Some(zeron_proto::chat_wait::ReplyMode::Push)
+        } else {
+            None
+        };
+        let body = self.attribute(&chat, text, effective_reply).await;
         let mut result = json!({
             "chatId": chat.id,
             "title": chat.title,
         });
         let message_id = uuid::Uuid::new_v4().to_string();
-        let child = self.is_delegate(&chat);
         // A held message takes its row's id, so it's recorded once it has one.
         let mut task = if child && mode != "queue" {
             self.delegate(&chat, &message_id, wait, args.wake, chat.title.as_deref())
@@ -2032,7 +2052,12 @@ impl Tools {
     /// the receiving agent (and the human reading that transcript) can tell
     /// an agent-to-agent message from a typed one. Reply instructions always
     /// use the full id: display prefixes need not uniquely identify a chat.
-    async fn attribute(&self, target: &Chat, text: &str) -> String {
+    async fn attribute(
+        &self,
+        target: &Chat,
+        text: &str,
+        reply_mode: Option<zeron_proto::chat_wait::ReplyMode>,
+    ) -> String {
         let Some(origin_id) = self.zeron.origin().chat_id.as_deref() else {
             return text.to_owned();
         };
@@ -2049,7 +2074,10 @@ impl Tools {
             }
             _ => short(origin_id).to_owned(),
         };
-        zeron_proto::agent_messages::agent_message(&label, origin_id, text)
+        match reply_mode {
+            Some(mode) => zeron_proto::agent_messages::routed_message(&label, origin_id, mode, text),
+            None => zeron_proto::agent_messages::agent_message(&label, origin_id, text),
+        }
     }
 
     /// Ask the engine to deliver `chat`'s next finished turn into the chat
@@ -3183,6 +3211,14 @@ mod tests {
             "worker defaults to the coordinator's model"
         );
         let prompt = request["prompt"].as_str().unwrap();
+        assert!(
+            prompt.contains(zeron_proto::chat_wait::REPLY_RETURNED),
+            "start_worker prompt must tell worker not to call send_message: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Reply to it with the Zeron `send_message` tool"),
+            "{prompt}"
+        );
         assert!(prompt.contains("Task t-1: Fix the parser"), "{prompt}");
         assert!(prompt.contains("Mind the CRLF case."), "{prompt}");
         assert!(prompt.contains("/store/agents/agent-1/topics/"), "{prompt}");
@@ -3444,10 +3480,91 @@ mod tests {
             "{prompt}"
         );
         assert!(prompt.ends_with("please review"));
-        assert!(prompt.contains("tool, chat chat-beta-2.]"), "{prompt}");
+        assert!(
+            prompt.contains(zeron_proto::chat_wait::REPLY_RETURNED),
+            "default pushed send_message must not ask for send_message reply: {prompt}"
+        );
+        assert!(
+            !prompt.contains("Reply to it with the Zeron `send_message` tool"),
+            "{prompt}"
+        );
+        assert!(prompt.contains(", chat chat-beta-2.]"), "{prompt}");
         assert_eq!(params["command"]["request"]["cwd"], "/repo/comet");
         assert_eq!(params["command"]["request"]["harness"], "claude-code");
         assert_eq!(params["command"]["request"]["model"], "opus");
+    }
+
+    #[tokio::test]
+    async fn push_and_none_reply_modes_set_matching_headers() {
+        let world = Arc::new(World::default());
+        let tools = tools(
+            world.clone(),
+            Origin {
+                chat_id: Some("chat-beta-2".into()),
+                device_id: Some("dev-local".into()),
+                ..Default::default()
+            },
+        );
+        // create_chat with reply: push tells child its final reply is returned automatically.
+        tools
+            .call(
+                "create_chat",
+                json!({
+                    "project": "space-1",
+                    "kind": "side",
+                    "prompt": "check the logs",
+                    "reply": "push",
+                }),
+            )
+            .await
+            .unwrap();
+        let create_prompt = world
+            .writes
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1["command"]["request"]["prompt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            create_prompt.contains(zeron_proto::chat_wait::REPLY_RETURNED),
+            "{create_prompt}"
+        );
+        assert!(
+            !create_prompt.contains("Reply to it with the Zeron `send_message` tool"),
+            "{create_prompt}"
+        );
+
+        // send_message with reply: none says no reply is needed and registers no watch.
+        world.expect_replies.lock().unwrap().clear();
+        tools
+            .call(
+                "send_message",
+                json!({
+                    "chat": "alpha",
+                    "text": "heads up",
+                    "reply": "none",
+                }),
+            )
+            .await
+            .unwrap();
+        let none_prompt = world
+            .writes
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .1["command"]["request"]["prompt"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        assert!(
+            none_prompt.contains(zeron_proto::chat_wait::NO_REPLY_WANTED),
+            "{none_prompt}"
+        );
+        assert!(world.expect_replies.lock().unwrap().is_empty());
     }
 
     #[tokio::test]

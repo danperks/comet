@@ -58,25 +58,110 @@ impl Harness for EchoHarness {
         request: RunRequest,
         _controls: RunControls,
     ) -> Result<BoxStream<'static, Result<AgentEvent, HarnessError>>, HarnessError> {
-        let events: Vec<Result<AgentEvent, HarnessError>> = vec![
-            Ok(AgentEvent::SessionStarted {
+        let mut events: Vec<Result<AgentEvent, HarnessError>> = vec![Ok(
+            AgentEvent::SessionStarted {
                 harness: HarnessId::Mock,
                 model: "mock-1".into(),
                 tools: vec![],
                 cwd: request.cwd.clone(),
                 session_id: "sess-sleep".into(),
                 assistant_message_id: format!("a-{}", request.prompt.len()),
-            }),
-            Ok(AgentEvent::TextDelta {
-                text: format!("echo: {}", request.prompt),
-            }),
-            Ok(AgentEvent::Done {
-                status: DoneStatus::Completed,
-                result: None,
-                error: None,
-                session_id: Some("sess-sleep".into()),
-            }),
-        ];
+            },
+        )];
+        match request.prompt.as_str() {
+            "CLOSING_SEND_TO_PARENT" => {
+                events.push(Ok(AgentEvent::ToolCall {
+                    id: "tc-send".into(),
+                    call: zeron_proto::ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool: "send_message".into(),
+                        input: Some(json!({ "chat": CHAT, "text": "done" })),
+                    },
+                }));
+                events.push(Ok(AgentEvent::ToolResult {
+                    id: "tc-send".into(),
+                    output: Some(json!({ "chatId": CHAT }).to_string()),
+                    exit_code: None,
+                    is_error: false,
+                    diff: None,
+                    image_payloads: Vec::new(),
+                    preview_paths: Vec::new(),
+                }));
+                events.push(Ok(AgentEvent::TextDelta {
+                    text: "Reported.".into(),
+                }));
+            }
+            "INTERIM_SEND_THEN_EXEC" => {
+                events.push(Ok(AgentEvent::ToolCall {
+                    id: "tc-interim".into(),
+                    call: zeron_proto::ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool: "send_message".into(),
+                        input: Some(json!({ "chat": CHAT, "text": "halfway" })),
+                    },
+                }));
+                events.push(Ok(AgentEvent::ToolResult {
+                    id: "tc-interim".into(),
+                    output: Some(json!({ "chatId": CHAT }).to_string()),
+                    exit_code: None,
+                    is_error: false,
+                    diff: None,
+                    image_payloads: Vec::new(),
+                    preview_paths: Vec::new(),
+                }));
+                events.push(Ok(AgentEvent::ToolCall {
+                    id: "tc-exec".into(),
+                    call: zeron_proto::ToolCall::Exec {
+                        command: "cargo test".into(),
+                    },
+                }));
+                events.push(Ok(AgentEvent::ToolResult {
+                    id: "tc-exec".into(),
+                    output: Some("ok".into()),
+                    exit_code: Some(0),
+                    is_error: false,
+                    diff: None,
+                    image_payloads: Vec::new(),
+                    preview_paths: Vec::new(),
+                }));
+                events.push(Ok(AgentEvent::TextDelta {
+                    text: "All green.".into(),
+                }));
+            }
+            "CLOSING_SEND_TO_OTHER" => {
+                events.push(Ok(AgentEvent::ToolCall {
+                    id: "tc-other".into(),
+                    call: zeron_proto::ToolCall::Mcp {
+                        server: "zeron".into(),
+                        tool: "send_message".into(),
+                        input: Some(json!({ "chat": "chat-other", "text": "fyi" })),
+                    },
+                }));
+                events.push(Ok(AgentEvent::ToolResult {
+                    id: "tc-other".into(),
+                    output: Some(json!({ "chatId": "chat-other" }).to_string()),
+                    exit_code: None,
+                    is_error: false,
+                    diff: None,
+                    image_payloads: Vec::new(),
+                    preview_paths: Vec::new(),
+                }));
+                events.push(Ok(AgentEvent::TextDelta {
+                    text: "Done.".into(),
+                }));
+            }
+            _ => {
+                events.push(Ok(AgentEvent::TextDelta {
+                    text: format!("echo: {}", request.prompt),
+                }));
+            }
+        }
+        events.push(Ok(AgentEvent::Done {
+            status: DoneStatus::Completed,
+            result: None,
+            error: None,
+            session_id: Some("sess-sleep".into()),
+        }));
         Ok(futures::stream::iter(events).boxed())
     }
 }
@@ -693,5 +778,82 @@ async fn a_pushed_reply_arrives_in_the_sender() {
         texts_in(&core, WORKER, MessageRole::Assistant),
         vec!["echo: write the tests".to_owned()]
     );
+    core.shutdown().await;
+}
+
+/// Engine-side dedup safety net: a child whose closing action is `send_message`
+/// to the watching parent suppresses the redundant `[Reply from ...]` wake,
+/// while an interim `send_message` followed by more tool work — or a closing
+/// `send_message` to another chat — still delivers `[Reply from ...]`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pushed_reply_dedup_suppresses_closing_send_to_parent_only() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let core = engine(&tmp.path().join("data")).await;
+    add_worker(&core).await;
+    let client = zeron_rpc::memory_client(core.rpc_service());
+
+    // 1. Closing send_message to parent suppresses the redundant pushed reply.
+    client
+        .call(
+            methods::EXPECT_REPLY,
+            json!({ "chatId": CHAT, "from": { "chatId": WORKER, "title": "Worker" } }),
+        )
+        .await
+        .expect("ExpectReply 1");
+    core.doc_host
+        .queue_command(WORKER, run("CLOSING_SEND_TO_PARENT", "msg-w-1"))
+        .expect("queue worker turn 1");
+    wait_for(
+        || texts_in(&core, WORKER, MessageRole::Assistant).len() == 1,
+        "worker turn 1 to finish",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        assistant_replies(&core),
+        1,
+        "parent must not receive a redundant [Reply from ...] wake"
+    );
+
+    // 2. Interim send_message to parent followed by another tool call still delivers.
+    client
+        .call(
+            methods::EXPECT_REPLY,
+            json!({ "chatId": CHAT, "from": { "chatId": WORKER, "title": "Worker" } }),
+        )
+        .await
+        .expect("ExpectReply 2");
+    core.doc_host
+        .queue_command(WORKER, run("INTERIM_SEND_THEN_EXEC", "msg-w-2"))
+        .expect("queue worker turn 2");
+    wait_for(
+        || assistant_replies(&core) == 2,
+        "interim send + work to still deliver final reply",
+    )
+    .await;
+    let delivered = user_text(&core).last().cloned().expect("reply 2");
+    let routed = zeron_proto::chat_wait::parse_routed(&delivered).expect("routed reply 2");
+    assert_eq!(routed.body, "All green.");
+
+    // 3. Closing send_message to a different chat still delivers to parent.
+    client
+        .call(
+            methods::EXPECT_REPLY,
+            json!({ "chatId": CHAT, "from": { "chatId": WORKER, "title": "Worker" } }),
+        )
+        .await
+        .expect("ExpectReply 3");
+    core.doc_host
+        .queue_command(WORKER, run("CLOSING_SEND_TO_OTHER", "msg-w-3"))
+        .expect("queue worker turn 3");
+    wait_for(
+        || assistant_replies(&core) == 3,
+        "send to other chat to still deliver reply to parent",
+    )
+    .await;
+    let delivered = user_text(&core).last().cloned().expect("reply 3");
+    let routed = zeron_proto::chat_wait::parse_routed(&delivered).expect("routed reply 3");
+    assert_eq!(routed.body, "Done.");
+
     core.shutdown().await;
 }

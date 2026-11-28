@@ -467,7 +467,7 @@ pub fn worker_brief(
          When you finish, end your final message with a section \"## Report\": what changed, how \
          you tested it (commands and results), anything left, and anything you learned about the \
          codebase that the coordinator should remember. That message is delivered to the \
-         coordinator automatically.",
+         coordinator automatically; do not call send_message to report completion.",
     ));
     text
 }

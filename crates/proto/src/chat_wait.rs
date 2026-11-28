@@ -284,23 +284,50 @@ pub struct Routed<'a> {
     pub body: &'a str,
 }
 
+/// Parse a routing header (`[Message from Zeron chat ...]`) together with the
+/// [`ReplyMode`] its wording names (`None` for the legacy `send_message` phrase
+/// or anything that isn't a routed message).
+pub fn parse_routed_message(text: &str) -> Option<(Routed<'_>, Option<ReplyMode>)> {
+    let rest = text.strip_prefix(MESSAGE_OPENER)?;
+    let (header, body) = rest.split_once("]\n\n")?;
+    let (label, id, mode) = [
+        (REPLY_RETURNED, Some(ReplyMode::Push)),
+        (NO_REPLY_WANTED, Some(ReplyMode::None)),
+        (LEGACY_REPLY_BY_TOOL, None),
+    ]
+    .into_iter()
+    .find_map(|(phrase, mode)| {
+        header
+            .rsplit_once(&format!(". {phrase}, chat "))
+            .map(|(label, id)| (label, id, mode))
+    })?;
+    let chat_id = id.strip_suffix('.')?;
+    // The label is `Title (short-id)`, or the short id alone when untitled.
+    let title = label
+        .strip_suffix(')')
+        .and_then(|label| label.rsplit_once(" ("))
+        .filter(|(_, short)| !short.is_empty() && chat_id.starts_with(short))
+        .map_or(label, |(title, _)| title);
+    Some((
+        Routed {
+            kind: RoutedKind::Message,
+            title,
+            chat_id,
+            body,
+        },
+        mode,
+    ))
+}
+
 /// Reads a routing or reply header back, or `None` for anything else.
 pub fn parse_routed(text: &str) -> Option<Routed<'_>> {
-    let (kind, rest) = if let Some(rest) = text.strip_prefix(MESSAGE_OPENER) {
-        (RoutedKind::Message, rest)
-    } else {
-        (RoutedKind::Reply, text.strip_prefix(REPLY_OPENER)?)
-    };
+    if let Some((routed, _)) = parse_routed_message(text) {
+        return Some(routed);
+    }
+    let rest = text.strip_prefix(REPLY_OPENER)?;
     let (header, body) = rest.split_once("]\n\n")?;
-    let (label, id) = match kind {
-        RoutedKind::Message => [REPLY_RETURNED, NO_REPLY_WANTED, LEGACY_REPLY_BY_TOOL]
-            .iter()
-            .find_map(|phrase| header.rsplit_once(&format!(". {phrase}, chat ")))?,
-        RoutedKind::Reply => {
-            let (front, id) = header.rsplit_once(", chat ")?;
-            (front.rsplit_once(". Its turn ")?.0, id)
-        }
-    };
+    let (front, id) = header.rsplit_once(", chat ")?;
+    let (label, _) = front.rsplit_once(". Its turn ")?;
     let chat_id = id.strip_suffix('.')?;
     // The label is `Title (short-id)`, or the short id alone when untitled.
     let title = label
@@ -309,7 +336,7 @@ pub fn parse_routed(text: &str) -> Option<Routed<'_>> {
         .filter(|(_, short)| !short.is_empty() && chat_id.starts_with(short))
         .map_or(label, |(title, _)| title);
     Some(Routed {
-        kind,
+        kind: RoutedKind::Reply,
         title,
         chat_id,
         body,

@@ -122,12 +122,17 @@ pub type WakeSink = Arc<dyn Fn(Wake, i64) + Send + Sync>;
 pub enum ReplyRead {
     /// The turn's reply is in the transcript (`None`: it has no text).
     Ready(Option<String>),
+    /// The child already sent a closing `send_message` to the watching parent
+    /// in this turn, so no separate `[Reply from ...]` wake is owed.
+    AlreadySent,
     /// The transcript has not caught up with the session row yet.
     NotYet,
 }
 
-/// Reads a chat's last reply. The engine wires this to the doc host.
-pub type ReplyReader = Arc<dyn Fn(&str) -> ReplyRead + Send + Sync>;
+/// Reads a chat's last reply. `watcher_chat_id` is `Some(parent)` for a
+/// `ReplyWatch` so the reader can report [`ReplyRead::AlreadySent`] when the
+/// child's closing action was already a `send_message` to that parent.
+pub type ReplyReader = Arc<dyn Fn(&str, Option<&str>) -> ReplyRead + Send + Sync>;
 
 /// Builds the merged session-row watch the chat waits follow. Called from
 /// inside the scheduler's own task: the merge spawns a task of its own, which
@@ -194,7 +199,7 @@ impl SleepScheduler {
             }
         }));
         let host = doc_host.clone();
-        sleeps.set_reader(Arc::new(move |chat_id: &str| {
+        sleeps.set_reader(Arc::new(move |chat_id: &str, watcher_chat_id: Option<&str>| {
             let Some(handle) = host.open(chat_id).ok() else {
                 return ReplyRead::NotYet;
             };
@@ -209,7 +214,13 @@ impl SleepScheduler {
                     .ok()
                     .and_then(|commands| rejected_reply(&commands, &joined))
                     .unwrap_or(ReplyRead::NotYet),
-                ready => ready,
+                ready => {
+                    if watcher_chat_id.is_some_and(|parent| closing_sent_to(&joined, parent)) {
+                        ReplyRead::AlreadySent
+                    } else {
+                        ready
+                    }
+                }
             }
         }));
         // Weak: the doc host must not keep the scheduler (and through its
@@ -798,6 +809,124 @@ pub(crate) fn last_turn_reply(entries: &[SessionMessageEntry]) -> ReplyRead {
     ReplyRead::Ready((!reply.is_empty()).then_some(reply))
 }
 
+/// True when the child's last turn ended with a non-error Zeron `send_message`
+/// (or `send_messages`) targeting `target_chat_id`, with no non-`send_message`
+/// tool calls after it. An interim `send_message` followed by more tool work
+/// returns `false` so the final turn reply is still delivered.
+pub(crate) fn closing_sent_to(entries: &[SessionMessageEntry], target_chat_id: &str) -> bool {
+    let target = target_chat_id.trim();
+    if target.is_empty() {
+        return false;
+    }
+    let start = entries
+        .iter()
+        .rposition(|e| e.role == MessageRole::User)
+        .map_or(0, |i| i + 1);
+    let tools: Vec<(&zeron_proto::ToolCall, bool, Option<&str>)> = entries[start..]
+        .iter()
+        .filter(|e| e.role == MessageRole::Assistant)
+        .flat_map(|e| e.parts.iter())
+        .filter_map(|part| match part {
+            MessagePart::Tool {
+                call,
+                is_error,
+                output,
+                ..
+            } => Some((call, *is_error, output.as_deref())),
+            _ => None,
+        })
+        .collect();
+    for (call, is_error, output) in tools.into_iter().rev() {
+        let Some(arg_targets) = send_message_targets(call) else {
+            // Any non-send_message tool call after an earlier send_message
+            // means that send_message was an interim update, not a closing report.
+            break;
+        };
+        if is_error {
+            continue;
+        }
+        if arg_targets.iter().any(|chat| matches_chat_target(chat, target)) {
+            return true;
+        }
+        if let Some(output) = output
+            && zeron_proto::delegation::result_chats(output)
+                .iter()
+                .any(|id| id == target)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn matches_chat_target(arg: &str, target_chat_id: &str) -> bool {
+    let arg = arg.trim();
+    arg == target_chat_id || (arg.len() >= 8 && target_chat_id.starts_with(arg))
+}
+
+/// Target `chat` strings from a Zeron `send_message` or `send_messages` tool
+/// call (raw, sanitized via `delegation::badge`, or Grok `use_tool`-wrapped).
+/// `None` for any other tool call.
+fn send_message_targets(call: &zeron_proto::ToolCall) -> Option<Vec<String>> {
+    let (tool, input) = match call {
+        zeron_proto::ToolCall::Mcp {
+            server,
+            tool,
+            input,
+        } if server == "zeron" && tool != "use_tool" => (tool.as_str(), input.as_ref()),
+        zeron_proto::ToolCall::Mcp { tool, input, .. } if tool == "use_tool" => {
+            unwrap_use_tool(input.as_ref()?)?
+        }
+        zeron_proto::ToolCall::Unknown { name, input } if name == "use_tool" => {
+            unwrap_use_tool(input.as_ref()?)?
+        }
+        zeron_proto::ToolCall::Unknown { name, input } => {
+            let tool = ["mcp__zeron__", "zeron__", "zeron.", "zeron/"]
+                .iter()
+                .find_map(|prefix| name.strip_prefix(prefix))?;
+            (tool, input.as_ref())
+        }
+        _ => return None,
+    };
+    if !matches!(tool, "send_message" | "send_messages") {
+        return None;
+    }
+    let mut targets = Vec::new();
+    if let Some(input) = input {
+        let chat_of = |v: &serde_json::Value| {
+            v.get("chat")
+                .and_then(serde_json::Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        };
+        match tool {
+            "send_message" => {
+                if let Some(chat) = chat_of(input) {
+                    targets.push(chat);
+                }
+            }
+            "send_messages" => {
+                if let Some(requests) = input.get("requests").and_then(serde_json::Value::as_array)
+                {
+                    targets.extend(requests.iter().filter_map(chat_of));
+                }
+            }
+            _ => {}
+        }
+    }
+    Some(targets)
+}
+
+fn unwrap_use_tool(input: &serde_json::Value) -> Option<(&str, Option<&serde_json::Value>)> {
+    let name = input.get("tool_name")?.as_str()?;
+    let (server, tool) = name.split_once("__")?;
+    if server != "zeron" || tool.is_empty() {
+        return None;
+    }
+    Some((tool, input.get("tool_input")))
+}
+
 /// The reply of a turn that never started: the host refused the newest
 /// prompt before its message reached the transcript, so the refusal is all
 /// the sender will get.
@@ -1108,6 +1237,11 @@ fn check_waits_against_rows(inner: &Inner, now: chrono::DateTime<chrono::Utc>) -
     settled
 }
 
+enum ReadOutcome {
+    Reply(Option<String>),
+    Suppressed,
+}
+
 /// Read the finished chats' last messages (giving the transcript a moment to
 /// catch up with the row), then deliver.
 async fn deliver_settled(inner: Arc<Inner>, settled: Settled) {
@@ -1115,13 +1249,27 @@ async fn deliver_settled(inner: Arc<Inner>, settled: Settled) {
         Settled::Sleep(record, ended) => {
             let mut finished = Vec::new();
             for (wait, end) in ended {
-                let reply = read_reply(&inner, &wait.chat_id, end).await;
+                let reply = match read_reply(&inner, &wait.chat_id, None, end).await {
+                    ReadOutcome::Reply(reply) => reply,
+                    ReadOutcome::Suppressed => None,
+                };
                 finished.push(FinishedChat { wait, end, reply });
             }
             Wake::Sleep { record, finished }
         }
         Settled::Reply(watch, end) => {
-            let reply = read_reply(&inner, &watch.from.chat_id, end).await;
+            let watcher = (end == TurnEnd::Completed).then_some(watch.chat_id.as_str());
+            let reply = match read_reply(&inner, &watch.from.chat_id, watcher, end).await {
+                ReadOutcome::Reply(reply) => reply,
+                ReadOutcome::Suppressed => {
+                    tracing::info!(
+                        chat = %watch.chat_id,
+                        from = %watch.from.chat_id,
+                        "pushed reply suppressed; child already sent closing message"
+                    );
+                    return;
+                }
+            };
             let finished = FinishedChat {
                 wait: watch.from.clone(),
                 end,
@@ -1137,23 +1285,34 @@ async fn deliver_settled(inner: Arc<Inner>, settled: Settled) {
     deliver_now(&inner, wake, now_ms());
 }
 
-async fn read_reply(inner: &Inner, chat_id: &str, end: TurnEnd) -> Option<String> {
+async fn read_reply(
+    inner: &Inner,
+    chat_id: &str,
+    watcher_chat_id: Option<&str>,
+    end: TurnEnd,
+) -> ReadOutcome {
     if end == TurnEnd::Archived {
-        return None;
+        return ReadOutcome::Reply(None);
     }
-    let reader = inner.reader.get()?.clone();
+    let Some(reader) = inner.reader.get().cloned() else {
+        return ReadOutcome::Reply(None);
+    };
     let deadline = tokio::time::Instant::now() + REPLY_READ_WINDOW;
     loop {
         let id = chat_id.to_owned();
+        let watcher = watcher_chat_id.map(str::to_owned);
         let read = {
             let reader = reader.clone();
-            tokio::task::spawn_blocking(move || reader(&id))
+            tokio::task::spawn_blocking(move || reader(&id, watcher.as_deref()))
                 .await
                 .unwrap_or(ReplyRead::NotYet)
         };
         match read {
-            ReplyRead::Ready(text) => return text,
-            ReplyRead::NotYet if tokio::time::Instant::now() >= deadline => return None,
+            ReplyRead::Ready(text) => return ReadOutcome::Reply(text),
+            ReplyRead::AlreadySent => return ReadOutcome::Suppressed,
+            ReplyRead::NotYet if tokio::time::Instant::now() >= deadline => {
+                return ReadOutcome::Reply(None);
+            }
             ReplyRead::NotYet => tokio::time::sleep(REPLY_READ_STEP).await,
         }
     }
@@ -1746,7 +1905,7 @@ mod tests {
         let reads = Arc::new(AtomicUsize::new(0));
         let count = reads.clone();
         // The transcript lags the row for one read, then has the reply.
-        scheduler.set_reader(Arc::new(move |_chat: &str| {
+        scheduler.set_reader(Arc::new(move |_chat: &str, _watcher: Option<&str>| {
             if count.fetch_add(1, Ordering::Relaxed) == 0 {
                 ReplyRead::NotYet
             } else {
@@ -1926,5 +2085,160 @@ mod tests {
             rejected_reply(&[rejected, interrupt, wake], &[]),
             Some(ReplyRead::Ready(Some("cmd-1: no such ref".into())))
         );
+    }
+
+    fn send_tool_part(id: &str, chat: &str, is_error: bool, output: Option<&str>) -> serde_json::Value {
+        let mut part = serde_json::json!({
+            "kind": "tool",
+            "id": id,
+            "call": {
+                "kind": "mcp",
+                "server": "zeron",
+                "tool": "send_message",
+                "input": { "chat": chat }
+            },
+            "isError": is_error,
+            "resolved": true,
+        });
+        if let Some(output) = output {
+            part["output"] = serde_json::json!(output);
+        }
+        part
+    }
+
+    fn exec_tool_part(id: &str, cmd: &str) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "tool",
+            "id": id,
+            "call": { "kind": "exec", "command": cmd },
+            "isError": false,
+            "resolved": true,
+        })
+    }
+
+    #[test]
+    fn closing_send_to_parent_is_detected_while_interim_and_other_targets_are_not() {
+        let parent = "c221a803-1a71-4e1a-b8b7-f7882673c7c6";
+        let user = entry(
+            "user",
+            "complete",
+            serde_json::json!([{ "kind": "text", "id": "u", "text": "do task" }]),
+        );
+
+        // 1. Closing send_message to parent (after work + with trailing text).
+        let closing = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([
+                exec_tool_part("t1", "cargo test"),
+                send_tool_part("t2", parent, false, None),
+                { "kind": "text", "id": "txt", "text": "Reported to coordinator." },
+            ]),
+        );
+        assert!(closing_sent_to(&[user.clone(), closing], parent));
+
+        // 2. Short 8-char prefix or resolved chatId in output matches too.
+        let by_prefix = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([send_tool_part("t1", "c221a803", false, None)]),
+        );
+        assert!(closing_sent_to(&[user.clone(), by_prefix], parent));
+        let by_output = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([send_tool_part(
+                "t1",
+                "Zeron",
+                false,
+                Some(r#"{"chatId":"c221a803-1a71-4e1a-b8b7-f7882673c7c6","title":"Zeron"}"#),
+            )]),
+        );
+        assert!(closing_sent_to(&[user.clone(), by_output], parent));
+
+        // 3. Interim send_message to parent followed by another tool call is NOT closing.
+        let interim = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([
+                send_tool_part("t1", parent, false, None),
+                exec_tool_part("t2", "cargo test"),
+                { "kind": "text", "id": "txt", "text": "## Report\nAll green." },
+            ]),
+        );
+        assert!(!closing_sent_to(&[user.clone(), interim], parent));
+
+        // 4. Closing send_message to a different chat does NOT suppress parent's watch.
+        let to_other = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([send_tool_part("t1", "other-chat-9999", false, None)]),
+        );
+        assert!(!closing_sent_to(&[user.clone(), to_other], parent));
+
+        // 5. Failed send_message to parent does NOT suppress parent's watch.
+        let failed_send = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([send_tool_part("t1", parent, true, None)]),
+        );
+        assert!(!closing_sent_to(&[user.clone(), failed_send], parent));
+
+        // 6. Grok use_tool wrapper and send_messages batch are recognized.
+        let wrapped = entry(
+            "assistant",
+            "complete",
+            serde_json::json!([{
+                "kind": "tool",
+                "id": "t1",
+                "call": {
+                    "kind": "unknown",
+                    "name": "use_tool",
+                    "input": {
+                        "tool_name": "zeron__send_messages",
+                        "tool_input": { "requests": [{ "chat": "other" }, { "chat": parent }] }
+                    }
+                },
+                "isError": false,
+                "resolved": true,
+            }]),
+        );
+        assert!(closing_sent_to(&[user, wrapped], parent));
+    }
+
+    #[tokio::test]
+    async fn deliver_settled_suppresses_reply_when_reader_reports_already_sent() {
+        let (scheduler, _dir) = scheduler();
+        let seen = collect(&scheduler);
+        scheduler.set_reader(Arc::new(|_chat: &str, watcher: Option<&str>| {
+            if watcher == Some("lead") {
+                ReplyRead::AlreadySent
+            } else {
+                ReplyRead::Ready(Some("## Report\nDone.".into()))
+            }
+        }));
+        let watch = scheduler
+            .expect_reply("lead", wait_on("worker", None), now_ms())
+            .expect("watch");
+        deliver_settled(
+            scheduler.inner.clone(),
+            Settled::Reply(Box::new(watch), TurnEnd::Completed),
+        )
+        .await;
+        assert!(
+            seen.lock().unwrap().is_empty(),
+            "closing send_message to lead suppresses redundant [Reply from ...]"
+        );
+
+        // Non-completed turn ends still deliver even if reader would suppress Completed.
+        let errored_watch = scheduler
+            .expect_reply("lead", wait_on("worker", None), now_ms())
+            .expect("watch");
+        deliver_settled(
+            scheduler.inner.clone(),
+            Settled::Reply(Box::new(errored_watch), TurnEnd::Errored),
+        )
+        .await;
+        assert_eq!(seen.lock().unwrap().len(), 1);
     }
 }
