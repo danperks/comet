@@ -499,6 +499,7 @@
         "forge_workspace": "工作区",
         "forge_machine": "设备",
         "forge_activity": "上次活动时间",
+        "forge_session_tabs": "会话标签页",
         "forge_status_dot": "状态圆点",
         "activity_settings": "动态设置…"
       },

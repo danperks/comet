@@ -79,6 +79,14 @@ fit.page_holds(function(): number
 	return fit.floor_of(splits.across:get(), splits.GAP)
 end)
 
+-- Forge (sidebar-tabs-toggle): whether the top-bar session tabs strip shows
+-- (the sidebar view menu's "Session tabs", on until turned off).
+local function show_session_tabs(): boolean
+	local sidebar: any = boundary.load("@app/screens/shell/sidebar")
+	local st = sidebar and sidebar.options and sidebar.options.details and sidebar.options.details.forge_session_tabs
+	return if st then st:get() ~= false else true
+end
+
 return function(props: Props): Node
 	local function away(): boolean
 		return props.away ~= nil and props.away()
@@ -432,7 +440,7 @@ return function(props: Props): Node
 			if splits.dragging:get() then
 				return held:get()
 			end
-			return near() and (#splits.members:get() >= 2 or #splits.tabs:get() > 1)
+			return near() and (#splits.members:get() >= 2 or (show_session_tabs() and #splits.tabs:get() > 1))
 		end
 		local face: { [any]: any } = {
 			class = "pane-grip",
@@ -2017,30 +2025,34 @@ return function(props: Props): Node
 		panel_edge,
 		-- The sessions open, along the whole top bar: from just past the sidebar's
 		-- "…" (with it shut, past Back and Forward) to the panel toggle.
-		session_tabs.Strip {
-			window_x = function(): number
-				-- (The row ends at the window's right: where it starts is what its
-				-- width leaves, followed as the sidebar moves.)
-				return props.width() - (row_ref.width or props.width())
-			end,
-			width = props.width,
-			start = function(): number
-				local past = ds.TitleBar.last_control_end() + 8
-				if sidebar_settled() <= 0 then
-					return past
-				end
-				local button = (ui.theme.get("zeron.icon_button.md") :: number?) or 24
-				return past + button + 8
-			end,
-			-- (Clear of the panel toggle, and of Expand while the panel's open.)
-			right = function(): number
-				local toggle = 34 + 8 - 10 + ds.TitleBar.actions_right()
-				local right = if shown:get() then toggle + EXPAND + 8 else toggle
-				-- (And of what there is to update.)
-				local button = updates.width()
-				return if button > 0 then right + button + 8 else right
-			end,
-		},
+		-- Forge (sidebar-tabs-toggle): hidden when "Session tabs" is off, leaving
+		-- the top bar bare and draggable.
+		ui.show(show_session_tabs, function(): Node
+			return session_tabs.Strip {
+				window_x = function(): number
+					-- (The row ends at the window's right: where it starts is what its
+					-- width leaves, followed as the sidebar moves.)
+					return props.width() - (row_ref.width or props.width())
+				end,
+				width = props.width,
+				start = function(): number
+					local past = ds.TitleBar.last_control_end() + 8
+					if sidebar_settled() <= 0 then
+						return past
+					end
+					local button = (ui.theme.get("zeron.icon_button.md") :: number?) or 24
+					return past + button + 8
+				end,
+				-- (Clear of the panel toggle, and of Expand while the panel's open.)
+				right = function(): number
+					local toggle = 34 + 8 - 10 + ds.TitleBar.actions_right()
+					local right = if shown:get() then toggle + EXPAND + 8 else toggle
+					-- (And of what there is to update.)
+					local button = updates.width()
+					return if button > 0 then right + button + 8 else right
+				end,
+			}
+		end),
 		-- What there is to update, beside the panel toggle (and Expand, with the
 		-- panel open): nothing with nothing to say.
 		ui.show(updates.shown, ui.div {

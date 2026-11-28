@@ -385,6 +385,7 @@ return {
 	["ds.sidebar.view.forge_workspace"] = "Workspace",
 	["ds.sidebar.view.forge_machine"] = "Machine",
 	["ds.sidebar.view.forge_activity"] = "Last active",
+	["ds.sidebar.view.forge_session_tabs"] = "Session tabs",
 	["ds.sidebar.view.forge_status_dot"] = "Status dot",
 	["ds.sidebar.view.activity_settings"] = "Activity settings…",
 	["ds.sidebar.forge_buckets.today"] = "Today",

@@ -141,6 +141,9 @@ export type Details = {
 	-- corner ("Last active"), where the caller has it. The rows read it
 	-- through ds/forge_view.
 	forge_activity: State<boolean>?,
+	-- Forge (sidebar-tabs-toggle): the top bar's session tabs strip
+	-- ("Session tabs"), where the caller has it.
+	forge_session_tabs: State<boolean>?,
 	-- Forge (sidebar-status-dot): a row's state as a small mark beside its
 	-- time ("Status dot"), where the caller has it; ds/forge_view again.
 	forge_status_dot: State<boolean>?,
@@ -4868,6 +4871,10 @@ fn layer(input:LayerInput)->vec4<f32> {
 	-- Activity view.)
 	if details.forge_activity then
 		table.insert(SHOW, { key = "forge_activity", label = "ds.sidebar.view.forge_activity", icon = "clock-circle" })
+	end
+	-- Forge (sidebar-tabs-toggle): the top bar's session tabs strip.
+	if details.forge_session_tabs then
+		table.insert(SHOW, { key = "forge_session_tabs", label = "ds.sidebar.view.forge_session_tabs", icon = "split-columns" })
 	end
 	if (details :: any).keep_active then
 		table.insert(SHOW, { key = "keep_active", label = "ds.sidebar.view.keep_active", icon = "bell" })
