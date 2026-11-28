@@ -195,6 +195,70 @@ final class ScreenWireFeedbackTests: XCTestCase {
         XCTAssertEqual(reassembler.accept(recovery)?.frameId, 4)
     }
 
+    func testDeltasWaitBehindAnIncompleteKeyframe() {
+        let reassembler = ScreenWire.Reassembler()
+        func fragment(_ id: UInt64, key: Bool, _ index: UInt16, of count: UInt16)
+            -> ScreenWire.VideoFragment {
+            ScreenWire.VideoFragment(
+                frameId: id, ptsMicros: id, keyframe: key,
+                fragmentIndex: index, fragmentCount: count, payload: Data([UInt8(id)])
+            )
+        }
+        XCTAssertNil(reassembler.accept(fragment(1, key: true, 0, of: 2)))
+        XCTAssertNil(reassembler.accept(fragment(2, key: false, 0, of: 1)))
+        XCTAssertNil(reassembler.accept(fragment(3, key: false, 0, of: 1)))
+        XCTAssertEqual(reassembler.inflightFrames, 3)
+        XCTAssertEqual(reassembler.accept(fragment(1, key: true, 1, of: 2))?.frameId, 1)
+        XCTAssertEqual(reassembler.nextReady()?.frameId, 2)
+        XCTAssertEqual(reassembler.nextReady()?.frameId, 3)
+        XCTAssertNil(reassembler.nextReady())
+        XCTAssertEqual(reassembler.framesComplete, 3)
+        XCTAssertEqual(reassembler.framesDropped, 0)
+    }
+
+    func testKeyframeRequestsArePacedNotRepeatedPerDelta() {
+        let reassembler = ScreenWire.Reassembler()
+        let ms = { (value: Int64) in Duration.milliseconds(value) }
+        // Attach: nothing decodable yet.
+        XCTAssertTrue(reassembler.pollKeyframeRequest(now: ms(0), rtt: nil))
+        for id in UInt64(1)...5 {
+            _ = reassembler.accept(ScreenWire.VideoFragment(
+                frameId: id, ptsMicros: id, keyframe: false,
+                fragmentIndex: 0, fragmentCount: 1, payload: Data([1])
+            ))
+            XCTAssertFalse(reassembler.pollKeyframeRequest(now: ms(Int64(id) * 16), rtt: nil))
+        }
+        XCTAssertEqual(reassembler.framesDiscarded, 5)
+        XCTAssertEqual(reassembler.framesDropped, 0)
+        XCTAssertFalse(reassembler.pollKeyframeRequest(now: ms(300), rtt: nil))
+        XCTAssertTrue(reassembler.pollKeyframeRequest(now: ms(350), rtt: nil))
+        // A slow path waits longer before asking again.
+        XCTAssertFalse(reassembler.pollKeyframeRequest(now: ms(900), rtt: ms(400)))
+        XCTAssertTrue(reassembler.pollKeyframeRequest(now: ms(1_150), rtt: ms(400)))
+    }
+
+    func testMediaMailboxKeepsTheDeltasBehindAPendingKeyframe() async throws {
+        let mailbox = ScreenMediaMailbox()
+        mailbox.yield(.config(VideoConfiguration(
+            width: 100, height: 100, fps: 30, parameterSets: []
+        )))
+        guard case .config = try await mailbox.next() else {
+            return XCTFail("config first")
+        }
+        XCTAssertFalse(mailbox.yield(.frame(VideoFrame(
+            frameId: 1, ptsMicros: 1, keyframe: true, data: Data([1])
+        ))))
+        XCTAssertFalse(mailbox.yield(.frame(VideoFrame(
+            frameId: 2, ptsMicros: 2, keyframe: false, data: Data([2])
+        ))))
+        for expected in UInt64(1)...2 {
+            guard case let .frame(frame) = try await mailbox.next() else {
+                return XCTFail("frame \(expected)")
+            }
+            XCTAssertEqual(frame.frameId, expected)
+        }
+    }
+
     func testMediaMailboxPreservesControlAndCoalescesFrames() async throws {
         let mailbox = ScreenMediaMailbox()
         XCTAssertFalse(mailbox.yield(.frame(VideoFrame(

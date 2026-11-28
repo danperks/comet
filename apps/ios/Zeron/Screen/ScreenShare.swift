@@ -283,12 +283,17 @@ enum ScreenMediaMessage {
     case error(String)
 }
 
-/// One-consumer mailbox with lossless ordered controls and a single
-/// latest-frame slot. Video pressure can never evict config/goodbye/error.
+/// One-consumer mailbox with lossless ordered controls and a latest-frame
+/// slot. Video pressure can never evict config/goodbye/error. The deltas
+/// right behind a pending keyframe queue up instead (the reassembler hands
+/// them out together): replacing the keyframe would strand all of them.
 final class ScreenMediaMailbox: @unchecked Sendable {
+    /// About a quarter second at 60 fps; past it the reader is behind anyway.
+    static let maxChainedFrames = 16
+
     private let lock = NSLock()
     private var controls: [ScreenMediaMessage] = []
-    private var frame: ScreenMediaMessage?
+    private var frames: [ScreenMediaMessage] = []
     private var cursor: ScreenMediaMessage?
     private var waiter: CheckedContinuation<ScreenMediaMessage, Error>?
     private var finished = false
@@ -304,13 +309,18 @@ final class ScreenMediaMailbox: @unchecked Sendable {
         lock.withLock {
             guard !finished else { return }
             switch message {
-            case .frame:
-                droppedFrame = frame != nil
-                frame = message
-                guard configured, let waiter else { return }
-                self.waiter = nil
-                self.frame = nil
-                continuation = waiter
+            case let .frame(incoming):
+                if configured, let waiter {
+                    self.waiter = nil
+                    continuation = waiter
+                } else if !incoming.keyframe,
+                          case let .frame(head)? = frames.first, head.keyframe,
+                          frames.count < Self.maxChainedFrames {
+                    frames.append(message)
+                } else {
+                    droppedFrame = !frames.isEmpty
+                    frames = [message]
+                }
             case .config:
                 configured = true
                 if let waiter {
@@ -341,7 +351,7 @@ final class ScreenMediaMailbox: @unchecked Sendable {
     func beginConfiguration() {
         lock.withLock {
             configured = false
-            frame = nil
+            frames.removeAll()
             cursor = nil
         }
     }
@@ -356,9 +366,8 @@ final class ScreenMediaMailbox: @unchecked Sendable {
                         immediate = .failure(CancellationError())
                     } else if !controls.isEmpty {
                         immediate = .success(controls.removeFirst())
-                    } else if configured, let frame {
-                        self.frame = nil
-                        immediate = .success(frame)
+                    } else if configured, !frames.isEmpty {
+                        immediate = .success(frames.removeFirst())
                     } else if configured, let cursor {
                         self.cursor = nil
                         immediate = .success(cursor)
@@ -397,7 +406,7 @@ final class ScreenMediaMailbox: @unchecked Sendable {
             if controls.isEmpty, let waiter {
                 continuation = waiter
                 self.waiter = nil
-                frame = nil
+                frames.removeAll()
                 cursor = nil
             }
         }
@@ -706,18 +715,34 @@ private final class ReassemblyBox: @unchecked Sendable {
     private var transportQueueDropped: UInt32 = 0
     private var stalledInflightIntervals: UInt8 = 0
 
+    private let clock = ContinuousClock()
+    private lazy var startedAt = clock.now
+    /// Survives the feedback tick, unlike `latestRttMicros`: it paces
+    /// keyframe requests between samples.
+    private var pathRttMicros: UInt32?
+
+    /// Every frame this fragment made ready, oldest first.
     func accept(
         _ fragment: ScreenWire.VideoFragment
-    ) -> (frame: ScreenWire.AssembledFrame?, requestIDR: Bool, keyframeAck: UInt64?) {
+    ) -> (frames: [ScreenWire.AssembledFrame], requestIDR: Bool, keyframeAck: UInt64?) {
         lock.withLock {
-            let frame = reassembler.accept(fragment)
-            if frame?.keyframe == true { keyframes += 1 }
-            return (
-                frame,
-                reassembler.takeKeyframeRequest(),
-                reassembler.takeKeyframeAck()
-            )
+            var frames: [ScreenWire.AssembledFrame] = []
+            var next = reassembler.accept(fragment)
+            while let frame = next {
+                if frame.keyframe { keyframes += 1 }
+                frames.append(frame)
+                next = reassembler.nextReady()
+            }
+            return (frames, pollKeyframeRequest(), reassembler.takeKeyframeAck())
         }
+    }
+
+    /// Caller holds `lock`.
+    private func pollKeyframeRequest() -> Bool {
+        reassembler.pollKeyframeRequest(
+            now: clock.now - startedAt,
+            rtt: pathRttMicros.map { .microseconds(Int64($0)) }
+        )
     }
 
     func accept(_ probe: ScreenWire.Probe) -> ScreenWire.Probe? {
@@ -730,6 +755,7 @@ private final class ReassemblyBox: @unchecked Sendable {
                 let now = DispatchTime.now().uptimeNanoseconds
                 let elapsed = now >= sentAt ? now - sentAt : 0
                 latestRttMicros = UInt32(max(1, min(elapsed / 1_000, UInt64(UInt32.max))))
+                pathRttMicros = latestRttMicros
                 return nil
             case .configAck:
                 return nil
@@ -762,12 +788,11 @@ private final class ReassemblyBox: @unchecked Sendable {
             } else {
                 stalledInflightIntervals = 0
             }
-            let requestIDR =
-                stalledInflightIntervals >= 2 && reassembler.abandonInflight()
-            if requestIDR {
+            if stalledInflightIntervals >= 2, reassembler.abandonInflight() {
                 stalledInflightIntervals = 0
-                _ = reassembler.takeKeyframeRequest()
             }
+            // Also repeats a request the host may have lost or deferred.
+            let requestIDR = pollKeyframeRequest()
             let feedback = ScreenWire.Feedback(
                 intervalMillis: 1000,
                 framesComplete: UInt32(truncatingIfNeeded: completeDelta),
@@ -927,15 +952,16 @@ private final class QuicScreenSession: ScreenSession, @unchecked Sendable {
                                     ScreenWire.Probe.keyframeAck(frameId).encode()
                                 )
                             }
-                            guard let frame = accepted.frame else { continue }
-                            let dropped = mailbox.yield(.frame(VideoFrame(
-                                frameId: frame.frameId,
-                                ptsMicros: frame.ptsMicros,
-                                keyframe: frame.keyframe,
-                                data: frame.data
-                            )))
-                            if dropped {
-                                box.recordTransportQueueDrop()
+                            for frame in accepted.frames {
+                                let dropped = mailbox.yield(.frame(VideoFrame(
+                                    frameId: frame.frameId,
+                                    ptsMicros: frame.ptsMicros,
+                                    keyframe: frame.keyframe,
+                                    data: frame.data
+                                )))
+                                if dropped {
+                                    box.recordTransportQueueDrop()
+                                }
                             }
                         }
                     }

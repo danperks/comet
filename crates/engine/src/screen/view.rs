@@ -666,6 +666,7 @@ async fn run_quic_view(
 
     let mut config: Option<VideoConfig> = None;
     let mut reassembler = Reassembler::new();
+    let started_at = Instant::now();
     let mut reported = ReassemblyStats::default();
     let mut keyframes_seen: u32 = 0;
     let mut feedback = tokio::time::interval(Duration::from_secs(1));
@@ -744,8 +745,10 @@ async fn run_quic_view(
                 Ok(bytes) => {
                     match Datagram::decode(&bytes) {
                         Ok(Datagram::Video(fragment)) => {
-                            let assembled = reassembler.accept(fragment).ok().flatten();
-                            if reassembler.take_keyframe_request() {
+                            let mut assembled = reassembler.accept(fragment).ok().flatten();
+                            let rtt = last_rtt_micros
+                                .map(|micros| Duration::from_micros(u64::from(micros)));
+                            if reassembler.poll_keyframe_request(started_at.elapsed(), rtt) {
                                 let _ = quic::write_control(
                                     &mut send,
                                     &ControlMessage::KeyframeRequest,
@@ -757,17 +760,26 @@ async fn run_quic_view(
                                     Datagram::KeyframeAck(frame_id).encode().into(),
                                 );
                             }
-                            if let Some(assembled) = assembled {
-                                keyframes_seen += u32::from(assembled.keyframe);
+                            // Deltas that waited behind a retransmitted IDR come
+                            // out together. The watch slot keeps only the latest,
+                            // so let its reader take each in turn.
+                            let mut first = true;
+                            while let Some(frame) = assembled.take() {
+                                if !first {
+                                    tokio::task::yield_now().await;
+                                }
+                                first = false;
+                                keyframes_seen += u32::from(frame.keyframe);
                                 let _ = frames.send(Some(ScreenFrame {
                                     config: config.clone(),
                                     frame: EncodedVideoFrame {
-                                        frame_id: assembled.frame_id,
-                                        pts_micros: assembled.pts_micros,
-                                        keyframe: assembled.keyframe,
-                                        data: assembled.data.into(),
+                                        frame_id: frame.frame_id,
+                                        pts_micros: frame.pts_micros,
+                                        keyframe: frame.keyframe,
+                                        data: frame.data.into(),
                                     },
                                 }));
+                                assembled = reassembler.next_ready();
                             }
                         }
                         Ok(Datagram::Pong(nonce)) => {
@@ -811,7 +823,11 @@ async fn run_quic_view(
                 }
                 if stalled_inflight_intervals >= 2 && reassembler.abandon_inflight() {
                     stalled_inflight_intervals = 0;
-                    let _ = reassembler.take_keyframe_request();
+                }
+                // Also repeats a request whose keyframe never arrived, on a
+                // screen too static to send the fragments that would trigger it.
+                let rtt = last_rtt_micros.map(|micros| Duration::from_micros(u64::from(micros)));
+                if reassembler.poll_keyframe_request(started_at.elapsed(), rtt) {
                     let _ = quic::write_control(
                         &mut send,
                         &ControlMessage::KeyframeRequest,

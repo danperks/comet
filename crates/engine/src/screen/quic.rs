@@ -140,13 +140,15 @@ pub async fn connect(
     Ok((endpoint, connection))
 }
 
+const DATAGRAM_SEND_BUFFER: usize = 64 * 1024;
+
 fn transport_config() -> Arc<quinn::TransportConfig> {
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(IDLE_TIMEOUT.try_into().expect("valid idle timeout")));
     transport.keep_alive_interval(Some(KEEP_ALIVE));
-    // Datagrams carry at most one video frame's fragments in flight; a small
-    // send buffer keeps stale fragments from queueing behind fresh ones.
-    transport.datagram_send_buffer_size(512 * 1024);
+    // Everything queued here is latency (64 KB is ~430 ms at 1.2 Mbps); the
+    // host's video send task waits for room rather than overfilling it.
+    transport.datagram_send_buffer_size(DATAGRAM_SEND_BUFFER);
     Arc::new(transport)
 }
 

@@ -26,7 +26,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
-use zeron_screen_wire::{AbrSettings, MAX_DATAGRAM_LEN};
+use zeron_screen_wire::{AbrSettings, MAX_PATH_DATAGRAM_LEN};
 
 use metrics::Summary;
 use net::{Profile, SEC};
@@ -85,14 +85,10 @@ struct Args {
 
 impl Args {
     fn abr(&self) -> AbrSettings {
-        let initial = self.initial_bps;
+        let host = AbrSettings::for_nominal(self.initial_bps);
         AbrSettings {
-            min_bps: self
-                .min_bps
-                .unwrap_or((initial / 4).clamp(500_000, 3_000_000)),
-            max_bps: self
-                .max_bps
-                .unwrap_or(initial.saturating_mul(2).clamp(initial, 30_000_000)),
+            min_bps: self.min_bps.unwrap_or(host.min_bps),
+            max_bps: self.max_bps.unwrap_or(host.max_bps),
         }
     }
 }
@@ -110,7 +106,7 @@ fn parse_args(mut raw: impl Iterator<Item = String>) -> Result<Args, String> {
         initial_bps: DEFAULT_INITIAL_BPS,
         min_bps: None,
         max_bps: None,
-        datagram_len: MAX_DATAGRAM_LEN,
+        datagram_len: MAX_PATH_DATAGRAM_LEN,
         micro: true,
     };
     fn number<T: std::str::FromStr>(flag: &str, value: Option<String>) -> Result<T, String> {
@@ -325,11 +321,13 @@ fn render_table(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Stri
         let r = &run.rec;
         let _ = writeln!(
             out,
-            "{:<10}   keyframes {} sent / {} requested, {} slot-skipped, {} suppressed, {} send-dropped, {} retransmits{}",
+            "{:<10}   keyframes {} sent / {} requested ({} coalesced), {} slot-skipped, {} chain-held, {} suppressed, {} send-dropped, {} retransmits{}",
             "",
             r.keyframes_sent,
             r.keyframe_requests,
+            r.keyframe_requests_coalesced,
             r.slot_overwritten,
+            r.chain_skipped,
             r.suppressed_deltas,
             r.send_dropped_frames,
             r.retransmits,
@@ -356,18 +354,17 @@ fn render_table(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Stri
     if !micro.is_empty() {
         let _ = writeln!(
             out,
-            "wire micro-benchmark (fragment -> encode -> decode -> accept, datagram={} B)",
+            "wire micro-benchmark (fragment+encode into one buffer -> decode -> accept, datagram={} B)",
             args.datagram_len
         );
         let header = format!(
-            "{:<13} {:>8} {:>7} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10}",
+            "{:<13} {:>8} {:>7} {:>10} {:>8} {:>8} {:>8} {:>8} {:>8} {:>10}",
             "case",
             "bytes",
             "frag/f",
             "frames/s",
             "ns/pkt",
-            "frag",
-            "encode",
+            "host",
             "decode",
             "accept",
             "allocs/f",
@@ -377,7 +374,7 @@ fn render_table(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Stri
         for m in micro {
             let _ = writeln!(
                 out,
-                "{:<13} {:>8} {:>7.1} {:>10.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.1} {:>10.2}",
+                "{:<13} {:>8} {:>7.1} {:>10.0} {:>8.0} {:>8.0} {:>8.0} {:>8.0} {:>8.1} {:>10.2}",
                 m.label,
                 m.frame_bytes,
                 m.fragments_per_frame,
@@ -386,14 +383,13 @@ fn render_table(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Stri
                 m.phase_ns_per_packet[0],
                 m.phase_ns_per_packet[1],
                 m.phase_ns_per_packet[2],
-                m.phase_ns_per_packet[3],
                 m.allocs_per_frame,
                 m.alloc_bytes_per_payload_byte,
             );
         }
         let _ = writeln!(
             out,
-            "alloc B/B = heap bytes allocated per payload byte (includes the bench's two per-frame collection Vecs)."
+            "alloc B/B = heap bytes allocated per payload byte (includes the bench's per-frame decoded-fragment Vec)."
         );
     }
     out
@@ -469,6 +465,11 @@ fn render_json(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Strin
             ("dropped_pct", json_f64(s.dropped_pct)),
             ("keyframes_sent", r.keyframes_sent.to_string()),
             ("keyframe_requests", r.keyframe_requests.to_string()),
+            (
+                "keyframe_requests_coalesced",
+                r.keyframe_requests_coalesced.to_string(),
+            ),
+            ("chain_skipped", r.chain_skipped.to_string()),
             ("slot_overwritten", r.slot_overwritten.to_string()),
             ("suppressed_deltas", r.suppressed_deltas.to_string()),
             ("send_dropped_frames", r.send_dropped_frames.to_string()),
@@ -500,7 +501,7 @@ fn render_json(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Strin
         }
         let _ = write!(
             out,
-            "{{\"case\":\"{}\",\"frame_bytes\":{},\"fragments_per_frame\":{},\"frames_per_sec\":{},\"ns_per_packet\":{},\"fragment_ns_per_packet\":{},\"encode_ns_per_packet\":{},\"decode_ns_per_packet\":{},\"accept_ns_per_packet\":{},\"allocs_per_frame\":{},\"alloc_bytes_per_payload_byte\":{}}}",
+            "{{\"case\":\"{}\",\"frame_bytes\":{},\"fragments_per_frame\":{},\"frames_per_sec\":{},\"ns_per_packet\":{},\"host_ns_per_packet\":{},\"decode_ns_per_packet\":{},\"accept_ns_per_packet\":{},\"allocs_per_frame\":{},\"alloc_bytes_per_payload_byte\":{}}}",
             m.label,
             m.frame_bytes,
             json_f64(m.fragments_per_frame),
@@ -509,7 +510,6 @@ fn render_json(args: &Args, runs: &[Run], micro: &[micro::MicroResult]) -> Strin
             json_f64(m.phase_ns_per_packet[0]),
             json_f64(m.phase_ns_per_packet[1]),
             json_f64(m.phase_ns_per_packet[2]),
-            json_f64(m.phase_ns_per_packet[3]),
             json_f64(m.allocs_per_frame),
             json_f64(m.alloc_bytes_per_payload_byte),
         );
@@ -531,7 +531,7 @@ mod tests {
         let args = parse(&[]).unwrap();
         assert_eq!(args.initial_bps, 12_441_600);
         let abr = args.abr();
-        assert_eq!(abr.min_bps, 3_000_000);
+        assert_eq!(abr.min_bps, 350_000);
         assert_eq!(abr.max_bps, 24_883_200);
     }
 

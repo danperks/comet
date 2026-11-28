@@ -8,8 +8,9 @@ import Foundation
 /// 1 Hz feedback. Control messages (reliable stream): config, keyframe
 /// requests, goodbye/error. All integers big-endian.
 enum ScreenWire {
-    /// Whole-datagram budget, header included, so fragments never exceed the
-    /// QUIC minimum MTU.
+    /// Whole-datagram budget, header included, for datagrams this viewer
+    /// sends: within the QUIC minimum MTU. The host may fragment video up to
+    /// 1350 bytes once the path allows it.
     static let maxDatagramLength = 1150
     /// Upper bound for one reassembled access unit; anything larger is corrupt.
     static let maxFrameLength = 8 * 1024 * 1024
@@ -111,9 +112,21 @@ enum ScreenWire {
         var data: Data
     }
 
-    /// Latest-wins reassembly: holds at most one partial frame. A fragment
-    /// for a newer frame abandons the partial one — over lossy datagrams the
-    /// next complete picture matters, never the backlog.
+    /// Frames that may wait behind an incomplete keyframe (about a second at
+    /// 60 fps) before it is given up on.
+    static let maxPendingFrames = 64
+    /// Floor for repeating an unanswered keyframe request; see
+    /// `Reassembler.pollKeyframeRequest`.
+    static let keyframeRequestInterval: Duration = .milliseconds(350)
+
+    /// In-order reassembly, mirroring `Reassembler` in `video.rs`. Frames are
+    /// handed out in `frameId` order and only when the decoder can use them:
+    /// a keyframe, or the delta right after the last frame handed out.
+    ///
+    /// An incomplete delta is given up on as soon as a newer frame completes.
+    /// An incomplete keyframe is kept (with the deltas that follow it) until
+    /// it completes or a newer keyframe does: the host retransmits it until
+    /// acked.
     final class Reassembler {
         private struct Partial {
             var frameId: UInt64
@@ -121,33 +134,72 @@ enum ScreenWire {
             var keyframe: Bool
             var slots: [Data?]
             var filled = 0
+            var complete: Bool { filled == slots.count }
         }
 
-        private var partial: Partial?
-        /// Newest frameId ever completed or abandoned; older fragments are stale.
+        private enum Fate {
+            case delivered, lost, discarded
+        }
+
+        /// Sorted by `frameId`.
+        private var pending: [Partial] = []
+        private var ready: [AssembledFrame] = []
+        /// Newest frameId ever handed out or given up on; older fragments are stale.
         private var horizon: UInt64?
         private(set) var framesComplete: UInt64 = 0
+        /// Frames lost in transit: never seen, or given up on incomplete.
         private(set) var framesDropped: UInt64 = 0
         private(set) var staleFragments: UInt64 = 0
-        private var awaitingKeyframe = true
+        /// Deltas without a reference (the cost of an earlier loss, not more
+        /// of it), kept out of `framesDropped`.
+        private(set) var framesDiscarded: UInt64 = 0
+        private(set) var awaitingKeyframe = true
         private var keyframeRequestPending = false
+        private var lastKeyframeRequestAt: Duration?
         private var lastCompletedKeyframeId: UInt64?
         private var keyframeAckPending: UInt64?
-        var inflightFrames: UInt32 { partial == nil ? 0 : 1 }
 
+        var inflightFrames: UInt32 { UInt32(clamping: pending.count) }
+
+        /// Abandon every aged partial frame and advance the horizon so their
+        /// late fragments cannot poison the next recovery keyframe.
         func abandonInflight() -> Bool {
-            guard let partial else { return false }
-            self.partial = nil
-            horizon = max(horizon ?? partial.frameId, partial.frameId)
-            framesDropped &+= 1
+            guard !pending.isEmpty else { return false }
+            for partial in pending {
+                retire(partial.frameId, keyframe: partial.keyframe, fate: .lost)
+            }
+            pending.removeAll()
             awaitingKeyframe = true
             keyframeRequestPending = true
             return true
         }
 
+        /// Whether the decoder just lost its reference; once per loss.
         func takeKeyframeRequest() -> Bool {
             defer { keyframeRequestPending = false }
             return keyframeRequestPending
+        }
+
+        /// Whether to send a keyframe request now: at once when the decoder
+        /// loses its reference, then at most every `max(2 × rtt, 350 ms)`
+        /// while it still waits and no keyframe is arriving. `now` is any
+        /// monotonic clock.
+        func pollKeyframeRequest(now: Duration, rtt: Duration?) -> Bool {
+            let due: Bool
+            if keyframeRequestPending {
+                keyframeRequestPending = false
+                due = true
+            } else if awaitingKeyframe, !pending.contains(where: \.keyframe) {
+                let interval = max(
+                    (rtt ?? .zero) * 2,
+                    ScreenWire.keyframeRequestInterval
+                )
+                due = lastKeyframeRequestAt.map { now - $0 >= interval } ?? true
+            } else {
+                due = false
+            }
+            if due { lastKeyframeRequestAt = now }
+            return due
         }
 
         func takeKeyframeAck() -> UInt64? {
@@ -155,89 +207,126 @@ enum ScreenWire {
             return keyframeAckPending
         }
 
+        /// Frames that became ready together with the one `accept` returned
+        /// (deltas that were waiting behind a keyframe), oldest first.
+        func nextReady() -> AssembledFrame? {
+            ready.isEmpty ? nil : ready.removeFirst()
+        }
+
+        /// Feed one fragment; returns the oldest frame that is ready to
+        /// decode. Drain the rest with `nextReady`.
         func accept(_ fragment: VideoFragment) -> AssembledFrame? {
             let worstCase = Int(fragment.fragmentCount) * ScreenWire.maxDatagramLength
             guard worstCase <= ScreenWire.maxFrameLength else { return nil }
-            if let horizon, fragment.frameId <= horizon {
-                if fragment.keyframe, lastCompletedKeyframeId == fragment.frameId {
-                    keyframeAckPending = fragment.frameId
+            let frameId = fragment.frameId
+            if let horizon, frameId <= horizon {
+                if fragment.keyframe, lastCompletedKeyframeId == frameId {
+                    keyframeAckPending = frameId
                 }
                 staleFragments += 1
-                return nil
+                return nextReady()
             }
-            let startNew: Bool
-            if let current = partial {
-                if current.frameId == fragment.frameId {
-                    startNew = false
-                } else if current.frameId > fragment.frameId {
-                    staleFragments += 1
-                    return nil
-                } else {
-                    framesDropped &+= 1
-                    horizon = max(horizon ?? current.frameId, current.frameId)
-                    partial = nil
-                    awaitingKeyframe = true
-                    keyframeRequestPending = true
-                    startNew = true
+            let count = Int(fragment.fragmentCount)
+            let at = pending.firstIndex { $0.frameId >= frameId } ?? pending.endIndex
+            if at == pending.endIndex || pending[at].frameId != frameId {
+                if !fragment.keyframe, awaitingKeyframe,
+                   !pending[..<at].contains(where: \.keyframe) {
+                    if pending.isEmpty {
+                        retire(frameId, keyframe: false, fate: .discarded)
+                    } else {
+                        // A newer keyframe is on its way and supersedes it.
+                        staleFragments += 1
+                    }
+                    return nextReady()
                 }
-            } else {
-                startNew = true
-            }
-            if startNew {
-                if let horizon,
-                   fragment.frameId > horizon,
-                   fragment.frameId - horizon > 1 {
-                    framesDropped &+= fragment.frameId - horizon - 1
-                    awaitingKeyframe = true
-                    keyframeRequestPending = true
-                }
-                if awaitingKeyframe, !fragment.keyframe {
-                    horizon = fragment.frameId
-                    framesDropped &+= 1
-                    keyframeRequestPending = true
-                    return nil
-                }
-                if fragment.keyframe {
-                    awaitingKeyframe = false
-                    keyframeRequestPending = false
-                }
-                partial = Partial(
-                    frameId: fragment.frameId,
+                pending.insert(Partial(
+                    frameId: frameId,
                     ptsMicros: fragment.ptsMicros,
                     keyframe: fragment.keyframe,
-                    slots: Array(repeating: nil, count: Int(fragment.fragmentCount))
-                )
+                    slots: Array(repeating: nil, count: count)
+                ), at: at)
             }
-            guard var current = partial,
-                  current.slots.count == Int(fragment.fragmentCount)
-            else {
-                partial = nil
-                return nil
+            guard pending[at].slots.count == count else {
+                pending.remove(at: at)
+                return nextReady()
             }
             let index = Int(fragment.fragmentIndex)
-            if current.slots[index] == nil {
-                current.slots[index] = fragment.payload
-                current.filled += 1
+            if pending[at].slots[index] == nil {
+                pending[at].slots[index] = fragment.payload
+                pending[at].filled += 1
             }
-            partial = current
-            guard current.filled == current.slots.count else { return nil }
-            partial = nil
-            horizon = current.frameId
+            drain()
+            return nextReady()
+        }
+
+        /// Hand out, hold, or give up on frames from the oldest pending one.
+        private func drain() {
+            while let head = pending.first {
+                if head.complete {
+                    let chained = !awaitingKeyframe
+                        && horizon.map { $0 &+ 1 == head.frameId } == true
+                    pending.removeFirst()
+                    if head.keyframe || chained {
+                        deliver(head)
+                    } else {
+                        retire(head.frameId, keyframe: false, fate: .discarded)
+                        loseReference()
+                    }
+                    continue
+                }
+                let newer = pending.dropFirst()
+                let superseded = head.keyframe
+                    ? newer.contains { $0.keyframe && $0.complete }
+                    : newer.contains { $0.complete }
+                guard superseded || pending.count > ScreenWire.maxPendingFrames else { break }
+                pending.removeFirst()
+                retire(head.frameId, keyframe: head.keyframe, fate: .lost)
+                loseReference()
+            }
+        }
+
+        private func deliver(_ done: Partial) {
+            retire(done.frameId, keyframe: done.keyframe, fate: .delivered)
             framesComplete += 1
-            if current.keyframe {
-                lastCompletedKeyframeId = current.frameId
-                keyframeAckPending = current.frameId
+            if done.keyframe {
+                awaitingKeyframe = false
+                keyframeRequestPending = false
+                lastCompletedKeyframeId = done.frameId
+                keyframeAckPending = done.frameId
             }
-            var data = Data(capacity: current.slots.reduce(0) { $0 + ($1?.count ?? 0) })
-            for slot in current.slots {
+            var data = Data(capacity: done.slots.reduce(0) { $0 + ($1?.count ?? 0) })
+            for slot in done.slots {
                 data.append(slot ?? Data())
             }
-            return AssembledFrame(
-                frameId: current.frameId,
-                ptsMicros: current.ptsMicros,
-                keyframe: current.keyframe,
+            ready.append(AssembledFrame(
+                frameId: done.frameId,
+                ptsMicros: done.ptsMicros,
+                keyframe: done.keyframe,
                 data: data
-            )
+            ))
+        }
+
+        /// Advance the horizon to `frameId`. Ids skipped on the way count as
+        /// lost only when they cut a decodable stream: not while already
+        /// waiting for a keyframe, and not when a keyframe follows them (the
+        /// host skips deltas it knows are undecodable).
+        private func retire(_ frameId: UInt64, keyframe: Bool, fate: Fate) {
+            if !awaitingKeyframe, !keyframe, let horizon, frameId > horizon {
+                framesDropped &+= frameId - horizon - 1
+            }
+            switch fate {
+            case .delivered: break
+            case .lost: framesDropped &+= 1
+            case .discarded: framesDiscarded &+= 1
+            }
+            horizon = max(horizon ?? frameId, frameId)
+        }
+
+        private func loseReference() {
+            if !awaitingKeyframe {
+                awaitingKeyframe = true
+                keyframeRequestPending = true
+            }
         }
     }
 
