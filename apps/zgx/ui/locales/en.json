@@ -499,6 +499,7 @@
         "forge_workspace": "Workspace",
         "forge_machine": "Machine",
         "forge_activity": "Last active",
+        "forge_session_tabs": "Session tabs",
         "forge_status_dot": "Status dot",
         "activity_settings": "Activity settings…"
       },

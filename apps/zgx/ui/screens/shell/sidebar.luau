@@ -95,6 +95,9 @@ local shared = {
 		-- Forge (sidebar-activity): how long ago a session moved, in its
 		-- row's corner (the menu's "Last active"): shown until turned off.
 		forge_activity = ui.persist("forge_sidebar_show_activity", true),
+		-- Forge (sidebar-tabs-toggle): the top bar's session tabs strip
+		-- (the menu's "Session tabs"): shown until turned off.
+		forge_session_tabs = ui.persist("forge_sidebar_show_session_tabs", true),
 		-- Forge (sidebar-status-dot): a row's state as a small mark beside
 		-- its time, not its glyph in the time's place: off until chosen.
 		forge_status_dot = ui.persist("forge_sidebar_status_dot", false),
