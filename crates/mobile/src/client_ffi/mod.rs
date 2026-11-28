@@ -478,6 +478,13 @@ impl CoreClient {
         .await
     }
 
+    /// The current edge bearer, for connections Swift opens itself (the
+    /// screen-share relay's WebSocket).
+    pub async fn edge_bearer(&self) -> CoreResult<String> {
+        let client = self.client.clone();
+        on_runtime(async move { client.edge_bearer().await }).await
+    }
+
     /// Stop session notifications to this device.
     pub async fn unregister_push_target(&self) -> CoreResult<()> {
         let client = self.client.clone();

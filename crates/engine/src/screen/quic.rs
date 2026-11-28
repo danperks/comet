@@ -6,7 +6,7 @@
 //! were offered without any CA.
 
 use std::io::{self, ErrorKind};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::{Ipv4Addr, SocketAddr, SocketAddrV4};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,11 +31,23 @@ pub struct HostQuic {
     pub endpoint: quinn::Endpoint,
     pub port: u16,
     pub cert_sha256_hex: String,
+    /// The endpoint's own socket as a public STUN server saw it, when one
+    /// answered in time ([`super::stun::SOCKET_PROBE_BUDGET`]).
+    pub srflx: Option<SocketAddrV4>,
 }
 
 /// Start the host endpoint, preferring the TCP listener's port number so the
-/// SDP stays symmetric; any port works since the offer carries it.
-pub fn start_host(preferred_port: u16) -> Result<HostQuic, String> {
+/// SDP stays symmetric; any port works since the offer carries it. The
+/// endpoint's socket asks the public STUN server for its mapping first.
+pub async fn start_host(preferred_port: u16) -> Result<HostQuic, String> {
+    start_host_probing(preferred_port, Some(zeron_proto::screen::STUN_SERVER)).await
+}
+
+/// [`start_host`] asking `stun` (or nobody) for the socket's mapping.
+pub async fn start_host_probing(
+    preferred_port: u16,
+    stun: Option<&str>,
+) -> Result<HostQuic, String> {
     let issued = rcgen::generate_simple_self_signed(vec![SERVER_NAME.to_string()])
         .map_err(|e| format!("mint screen certificate: {e}"))?;
     let cert_der = CertificateDer::from(issued.cert);
@@ -56,30 +68,39 @@ pub fn start_host(preferred_port: u16) -> Result<HostQuic, String> {
     let mut server = quinn::ServerConfig::with_crypto(Arc::new(quic_tls));
     server.transport_config(transport_config());
 
-    let endpoint = bind_server(server, preferred_port)?;
-    let port = endpoint
+    // The socket is bound before the endpoint exists so STUN asks about the
+    // very port viewers will dial: a NAT maps each socket on its own.
+    let socket = bind_socket(preferred_port)?;
+    let srflx = match stun {
+        Some(stun) => {
+            super::stun::mapped_address_of(&socket, stun, super::stun::SOCKET_PROBE_BUDGET).await
+        }
+        None => None,
+    };
+    let port = socket
         .local_addr()
         .map_err(|e| format!("screen quic addr: {e}"))?
         .port();
+    let endpoint = quinn::Endpoint::new(
+        quinn::EndpointConfig::default(),
+        Some(server),
+        socket,
+        Arc::new(quinn::TokioRuntime),
+    )
+    .map_err(|e| format!("screen quic endpoint: {e}"))?;
     Ok(HostQuic {
         endpoint,
         port,
         cert_sha256_hex,
+        srflx,
     })
 }
 
-fn bind_server(
-    server: quinn::ServerConfig,
-    preferred_port: u16,
-) -> Result<quinn::Endpoint, String> {
+fn bind_socket(preferred_port: u16) -> Result<std::net::UdpSocket, String> {
     let preferred = SocketAddr::from((Ipv4Addr::UNSPECIFIED, preferred_port));
-    match quinn::Endpoint::server(server.clone(), preferred) {
-        Ok(endpoint) => Ok(endpoint),
-        Err(_) => {
-            let any = SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0));
-            quinn::Endpoint::server(server, any).map_err(|e| format!("screen quic bind: {e}"))
-        }
-    }
+    std::net::UdpSocket::bind(preferred)
+        .or_else(|_| std::net::UdpSocket::bind(SocketAddr::from((Ipv4Addr::UNSPECIFIED, 0))))
+        .map_err(|e| format!("screen quic bind: {e}"))
 }
 
 /// Dial `addr` and require the certificate whose SHA-256 the SDP pinned.
@@ -304,7 +325,7 @@ mod tests {
     /// Full loopback: pinned TLS handshake, control stream, and datagrams.
     #[tokio::test]
     async fn host_and_viewer_speak_quic() {
-        let host = start_host(0).expect("host endpoint");
+        let host = start_host_probing(0, None).await.expect("host endpoint");
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port));
         let accept = tokio::spawn({
             let endpoint = host.endpoint.clone();
@@ -349,10 +370,12 @@ mod tests {
     #[tokio::test]
     #[ignore = "timing probe, not a correctness gate"]
     async fn loopback_and_lan_datagram_rtt() {
-        let host = start_host(0).expect("host endpoint");
+        let host = start_host_probing(0, None).await.expect("host endpoint");
         let payload = vec![0u8; 256];
         let loopback = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port));
-        let loop_us = ping_rtt(&host, loopback, &payload, 40).await.expect("loopback");
+        let loop_us = ping_rtt(&host, loopback, &payload, 40)
+            .await
+            .expect("loopback");
         eprintln!(
             "path=loopback ice=host/127.0.0.1 samples={} p50_us={} p95_us={}",
             loop_us.len(),
@@ -360,17 +383,15 @@ mod tests {
             pct(&loop_us, 95)
         );
 
-        let lan = std::net::UdpSocket::bind("0.0.0.0:0")
-            .ok()
-            .and_then(|s| {
-                s.connect("8.8.8.8:80").ok()?;
-                match s.local_addr().ok()?.ip() {
-                    std::net::IpAddr::V4(ip) if !ip.is_loopback() => {
-                        Some(SocketAddr::from((ip, host.port)))
-                    }
-                    _ => None,
+        let lan = std::net::UdpSocket::bind("0.0.0.0:0").ok().and_then(|s| {
+            s.connect("8.8.8.8:80").ok()?;
+            match s.local_addr().ok()?.ip() {
+                std::net::IpAddr::V4(ip) if !ip.is_loopback() => {
+                    Some(SocketAddr::from((ip, host.port)))
                 }
-            });
+                _ => None,
+            }
+        });
         if let Some(addr) = lan {
             match tokio::time::timeout(Duration::from_secs(3), ping_rtt(&host, addr, &payload, 40))
                 .await
@@ -451,10 +472,47 @@ mod tests {
         sorted[i]
     }
 
+    /// STUN runs on the endpoint's own socket, so the mapping it reports is
+    /// the QUIC port itself, and the endpoint still serves on it afterwards.
+    #[tokio::test]
+    async fn host_learns_its_own_sockets_mapping() {
+        let stun = crate::screen::stun::tests::loopback_stun_server().await;
+        let host = start_host_probing(0, Some(&stun.to_string()))
+            .await
+            .expect("host endpoint");
+        let srflx = host.srflx.expect("loopback stun answers");
+        assert_eq!(srflx.port(), host.port);
+        assert_eq!(*srflx.ip(), Ipv4Addr::LOCALHOST);
+
+        tokio::spawn({
+            let endpoint = host.endpoint.clone();
+            async move {
+                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                let (mut send, mut recv) = connection.accept_bi().await.unwrap();
+                let _ = read_control(&mut recv).await;
+                write_control(&mut send, &ControlMessage::Goodbye)
+                    .await
+                    .unwrap();
+                let _ = recv.read_to_end(16).await;
+            }
+        });
+        let (_endpoint, connection) = connect(SocketAddr::V4(srflx), &host.cert_sha256_hex)
+            .await
+            .expect("dial the mapping");
+        let (mut send, mut recv) = connection.open_bi().await.unwrap();
+        write_control(&mut send, &ControlMessage::KeyframeRequest)
+            .await
+            .unwrap();
+        assert_eq!(
+            read_control(&mut recv).await.unwrap(),
+            ControlMessage::Goodbye
+        );
+    }
+
     /// A viewer pinning a different hash must fail the handshake.
     #[tokio::test]
     async fn wrong_pin_is_rejected() {
-        let host = start_host(0).expect("host endpoint");
+        let host = start_host_probing(0, None).await.expect("host endpoint");
         let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, host.port));
         tokio::spawn({
             let endpoint = host.endpoint.clone();

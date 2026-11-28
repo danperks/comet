@@ -1,6 +1,6 @@
 // Screen-share signalling over the host bridge (`HostRelay`, through the Rust
-// core's relay links). Media never rides the relay: the offer's SDP points the
-// viewer at the host directly.
+// core's relay links). Media never rides these links: the offer's SDP points
+// the viewer at the host directly, or at the edge's screen relay room.
 
 import Foundation
 

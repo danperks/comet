@@ -1224,6 +1224,12 @@ impl Engine {
             )?,
         };
         core.set_auth(auth.clone());
+        if edge_enabled {
+            core.screen.set_relay(Some(screen::RelayConfig::new(
+                config.edge_url.clone(),
+                Arc::new(auth.clone()),
+            )));
+        }
         // Agents' commits credit Zeron (always on Cloud, else per the
         // device's setting).
         core.registry

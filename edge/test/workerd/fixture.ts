@@ -17,6 +17,7 @@ import { deviceParam, forward } from "../../src/forward";
 import { runnerChatGate, runnerDeviceGate } from "../../src/runner-access";
 import type { RunnerDrop } from "../../src/runner-revocation";
 import { previewRoute } from "../../src/preview-route";
+import { screenRelayRoute } from "../../src/screen-relay-room";
 import { releaseRoute } from "../../src/releases";
 import { modelListRoute } from "../../src/model-list";
 import { runnerRefusal } from "../../src/runner-policy";
@@ -27,6 +28,7 @@ import { handlePluginKeyRoute } from "../../src/plugin-keys";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
 export { PreviewRoom } from "../../src/preview-room";
+export { ScreenRelayRoom } from "../../src/screen-relay-room";
 export { RegistryRoom } from "../../src/registry-room";
 export { CloudAccount } from "../../src/cloud/cloud-account";
 export { CloudIndex } from "../../src/cloud/cloud-index";
@@ -163,6 +165,8 @@ export default {
     if (vault) return vault;
     const preview = previewRoute(request, env, auth);
     if (preview) return preview;
+    const screenRelay = screenRelayRoute(request, env, auth, url);
+    if (screenRelay) return screenRelay;
     const parts = url.pathname.split("/").filter(Boolean);
     const id = /^[A-Za-z0-9_-]{1,128}$/;
     if (parts[0] === "device" && parts[1] && id.test(parts[1])) {

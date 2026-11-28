@@ -109,6 +109,7 @@ fn sdp_keeps_the_ios_dialect() {
         Some(&zeron_proto::screen::QuicOffer {
             port: 49153,
             cert_sha256_hex: "ab".repeat(32),
+            srflx: None,
         }),
         &[SocketCandidate {
             ip: "192.168.1.20".into(),

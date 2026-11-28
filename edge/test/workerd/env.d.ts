@@ -6,6 +6,7 @@ declare module "cloudflare:test" {
     TEST_LOG: DurableObjectNamespace;
     CHAT_ROOMS: DurableObjectNamespace;
     PREVIEW_ROOMS: DurableObjectNamespace;
+    SCREEN_RELAY: DurableObjectNamespace;
     REGISTRY_ROOMS: DurableObjectNamespace;
     CLOUD_ACCOUNTS: DurableObjectNamespace<import("../../src/cloud/cloud-account").CloudAccount>;
     CLOUD_INDEX: DurableObjectNamespace<import("../../src/cloud/cloud-index").CloudIndex>;

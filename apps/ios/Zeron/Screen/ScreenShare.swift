@@ -1,9 +1,11 @@
 // Screen-share signaling + P2P client.
 // DeviceRoom carries SDP only; video rides a direct QUIC connection —
 // fragments on unreliable datagrams, control on one reliable stream, TLS
-// pinned to the certificate hash from the SDP. Hosts that don't offer QUIC
-// get the legacy length-prefixed COMETSCR TCP protocol, also over
-// NetworkConnection (no CFStream, no poll loops). The `comet-*` SDP lines,
+// pinned to the certificate hash from the SDP. When no direct path answers
+// (a NAT in the way), media goes through the edge's authenticated WebSocket
+// relay room the SDP names. Hosts that don't offer QUIC get the legacy
+// length-prefixed COMETSCR TCP protocol, also over NetworkConnection (no
+// CFStream, no poll loops). The `comet-*` SDP lines,
 // ALPN and COMETSCR magic are the engine's wire contract, not branding.
 
 import CryptoKit
@@ -103,6 +105,10 @@ struct OkReply: Decodable {
 struct QuicOffer: Equatable {
     var port: UInt16
     var certSHA256: Data
+    /// The QUIC socket's own public mapping (`a=comet-quic-srflx:`): behind a
+    /// NAT the public port differs from `port`.
+    var srflxIP: String?
+    var srflxPort: UInt16?
 }
 
 struct ScreenEndpoint {
@@ -111,6 +117,8 @@ struct ScreenEndpoint {
     var port: UInt16
     var candidates: [SocketCandidate]
     var quic: QuicOffer?
+    /// The edge relay room (`a=comet-relay:`), for when no direct path works.
+    var relayURL: URL?
 }
 
 struct SocketCandidate {
@@ -126,6 +134,8 @@ enum ScreenSDP {
         var port: UInt16 = 0
         var quicPort: UInt16?
         var certHex: String?
+        var srflx: (ip: String, port: UInt16)?
+        var relayURL: URL?
         var candidates: [SocketCandidate] = []
         for raw in sdp.split(whereSeparator: \.isNewline) {
             let line = raw.trimmingCharacters(in: .whitespaces)
@@ -137,6 +147,18 @@ enum ScreenSDP {
                 let rest = line.dropFirst("m=application ".count)
                 if let first = rest.split(separator: " ").first, let parsed = UInt16(first) {
                     port = parsed
+                }
+            } else if line.hasPrefix("a=comet-quic-srflx:") {
+                let value = line.dropFirst("a=comet-quic-srflx:".count)
+                if let colon = value.lastIndex(of: ":"),
+                   IPv4Address(String(value[..<colon])) != nil,
+                   let mapped = UInt16(value[value.index(after: colon)...]), mapped > 0 {
+                    srflx = (String(value[..<colon]), mapped)
+                }
+            } else if line.hasPrefix("a=comet-relay:") {
+                let value = String(line.dropFirst("a=comet-relay:".count))
+                if let url = URL(string: value), ["ws", "wss"].contains(url.scheme?.lowercased()) {
+                    relayURL = url
                 }
             } else if line.hasPrefix("a=comet-quic:") {
                 quicPort = UInt16(line.dropFirst("a=comet-quic:".count))
@@ -153,10 +175,17 @@ enum ScreenSDP {
         var quic: QuicOffer?
         if let quicPort, quicPort > 0,
            let certHex, let pin = Data(hexEncoded: certHex), pin.count == 32 {
-            quic = QuicOffer(port: quicPort, certSHA256: pin)
+            quic = QuicOffer(
+                port: quicPort, certSHA256: pin, srflxIP: srflx?.ip, srflxPort: srflx?.port
+            )
         }
         return ScreenEndpoint(
-            sessionId: sessionId, token: token, port: port, candidates: candidates, quic: quic
+            sessionId: sessionId,
+            token: token,
+            port: port,
+            candidates: candidates,
+            quic: quic,
+            relayURL: relayURL
         )
     }
 
@@ -398,50 +427,97 @@ enum ScreenP2PError: LocalizedError {
 }
 
 /// The viewer's side of the screen transport. Prefers the host's QUIC offer
-/// (frames as datagrams, control on a reliable stream); falls back to the
-/// legacy TCP protocol when the host predates QUIC.
+/// (frames as datagrams, control on a reliable stream); when that doesn't
+/// answer, the edge relay room the offer names, then the legacy TCP protocol
+/// (private networks only).
 actor ScreenP2PClient {
     private var session: (any ScreenSession)?
     private let pressureProvider: @Sendable () -> ScreenWire.ViewerPressure
+    private let bearerProvider: @Sendable () async -> String?
 
+    /// How long direct QUIC gets before an offer with a relay room goes there.
+    static let relayFallbackAfter: Duration = .seconds(2)
+
+    /// `bearerProvider` authenticates the relay's WebSocket as this account;
+    /// nil (or no bearer) keeps the share direct-only.
     init(
+        bearerProvider: @escaping @Sendable () async -> String? = { nil },
         pressureProvider: @escaping @Sendable () -> ScreenWire.ViewerPressure = {
             ScreenWire.ViewerPressure()
         }
     ) {
+        self.bearerProvider = bearerProvider
         self.pressureProvider = pressureProvider
     }
 
     func connect(sdp: String) async throws {
         guard let endpoint = ScreenSDP.parse(sdp) else { throw ScreenP2PError.invalidOffer }
         let ordered = endpoint.candidates.sorted { !$0.isSrflx && $1.isSrflx }
+        let token = endpoint.token
+        let pressureProvider = self.pressureProvider
         if let quic = endpoint.quic {
-            let token = endpoint.token
-            let pressureProvider = self.pressureProvider
+            let targets = Self.quicTargets(ordered, quic)
             do {
-                adopt(try await Self.raceCandidates(ordered) { candidate in
-                    try await QuicScreenSession.connect(
-                        host: candidate.ip,
-                        port: quic.port,
-                        pinnedCertSHA256: quic.certSHA256,
-                        token: token,
-                        pressureProvider: pressureProvider
-                    )
+                let budget = endpoint.relayURL == nil
+                    ? ScreenTransport.connectTimeout + .milliseconds(250 * targets.count)
+                    : Self.relayFallbackAfter
+                adopt(try await withConnectTimeout(budget) {
+                    try await Self.raceCandidates(targets) { candidate in
+                        try await QuicScreenSession.connect(
+                            host: candidate.ip,
+                            port: candidate.port,
+                            pinnedCertSHA256: quic.certSHA256,
+                            token: token,
+                            pressureProvider: pressureProvider
+                        )
+                    }
                 })
                 return
             } catch {
-                // Host offered QUIC but nothing answered; the TCP listener
-                // may still be reachable.
+                // Host offered QUIC but nothing answered; the relay or the
+                // TCP listener may still be reachable.
             }
         }
-        let token = endpoint.token
+        var relayFailure: Error?
+        if let room = endpoint.relayURL, let bearer = await bearerProvider() {
+            do {
+                adopt(try await RelayScreenSession.connect(
+                    room: room, bearer: bearer, token: token, pressureProvider: pressureProvider
+                ))
+                return
+            } catch {
+                relayFailure = error
+            }
+        }
         let plaintext = ordered.filter { ScreenTCPFallback.allowed($0.ip) }
-        guard !plaintext.isEmpty else { throw ScreenP2PError.noPrivateRoute }
+        guard !plaintext.isEmpty else { throw relayFailure ?? ScreenP2PError.noPrivateRoute }
         adopt(try await Self.raceCandidates(plaintext) { candidate in
             try await TcpScreenSession.connect(
                 host: candidate.ip, port: candidate.port, token: token
             )
         })
+    }
+
+    /// Where the QUIC listener can be reached: every candidate at the offered
+    /// port, except the host's public address, which goes to the port its
+    /// QUIC socket's own STUN probe saw (what the NAT really mapped); that
+    /// mapping is dialed even when no candidate named it. Mirrors the engine's
+    /// `quic_targets`.
+    static func quicTargets(_ ordered: [SocketCandidate], _ quic: QuicOffer) -> [SocketCandidate] {
+        var targets = ordered.map { candidate in
+            var target = candidate
+            if let ip = quic.srflxIP, let port = quic.srflxPort, candidate.ip == ip {
+                target.port = port
+            } else {
+                target.port = quic.port
+            }
+            return target
+        }
+        if let ip = quic.srflxIP, let port = quic.srflxPort {
+            targets.append(SocketCandidate(ip: ip, port: port, isSrflx: true))
+        }
+        var seen = Set<String>()
+        return targets.filter { seen.insert("\($0.ip) \($0.port)").inserted }
     }
 
     /// Dials every candidate concurrently, staggered by preference
@@ -512,7 +588,7 @@ actor ScreenP2PClient {
 // MARK: - Transport shared bits
 
 private protocol ScreenSession: Sendable {
-    /// Whether the transport carries viewer→host input (QUIC datagrams only;
+    /// Whether the transport carries viewer→host input (QUIC and the relay;
     /// the legacy TCP protocol has no input path).
     var supportsInput: Bool { get }
     func readMessage() async throws -> ScreenMediaMessage
@@ -562,12 +638,13 @@ private enum ScreenTransport {
 }
 
 private func withConnectTimeout<T: Sendable>(
+    _ timeout: Duration = ScreenTransport.connectTimeout,
     _ operation: @escaping @Sendable () async throws -> T
 ) async throws -> T {
     try await withThrowingTaskGroup(of: T.self) { group in
         group.addTask { try await operation() }
         group.addTask {
-            try await Task.sleep(for: ScreenTransport.connectTimeout)
+            try await Task.sleep(for: timeout)
             throw ScreenP2PError.directConnectFailed
         }
         guard let value = try await group.next() else {
@@ -945,8 +1022,252 @@ private final class QuicScreenSession: ScreenSession, @unchecked Sendable {
             case let .error(text):
                 mailbox.yield(.error(text))
                 return
-            case .keyframeRequest:
+            case .keyframeRequest, .hello:
                 break
+            }
+        }
+    }
+}
+
+// MARK: - Relay session
+
+/// Per-interval feedback for the relay, which delivers whole frames: there is
+/// no reassembly to account for, only frames, keyframes and the round trip.
+private final class RelayStatsBox: @unchecked Sendable {
+    private let lock = NSLock()
+    private var framesComplete: UInt32 = 0
+    private var keyframes: UInt32 = 0
+    private var transportQueueDropped: UInt32 = 0
+    private var reportId: UInt64 = 0
+    private var pendingPings: [UInt64: UInt64] = [:]
+    private var latestRttMicros: UInt32?
+    private var configured = false
+
+    var isConfigured: Bool { lock.withLock { configured } }
+
+    func markConfigured() {
+        lock.withLock { configured = true }
+    }
+
+    func record(keyframe: Bool, replacedPending: Bool) {
+        lock.withLock {
+            framesComplete &+= 1
+            if keyframe { keyframes &+= 1 }
+            if replacedPending { transportQueueDropped &+= 1 }
+        }
+    }
+
+    func accept(_ probe: ScreenWire.Probe) -> ScreenWire.Probe? {
+        lock.withLock {
+            switch probe {
+            case let .ping(nonce):
+                return .pong(nonce)
+            case let .pong(nonce):
+                guard let sentAt = pendingPings.removeValue(forKey: nonce) else { return nil }
+                let now = DispatchTime.now().uptimeNanoseconds
+                let elapsed = now >= sentAt ? now - sentAt : 0
+                latestRttMicros = UInt32(max(1, min(elapsed / 1_000, UInt64(UInt32.max))))
+                return nil
+            case .configAck, .inputAck, .keyframeAck:
+                return nil
+            }
+        }
+    }
+
+    func drainFeedback(
+        pressure: ScreenWire.ViewerPressure
+    ) -> (ping: ScreenWire.Probe, feedback: ScreenWire.Feedback) {
+        lock.withLock {
+            let queueDropped = pressure.queueDropped.addingReportingOverflow(transportQueueDropped)
+            let feedback = ScreenWire.Feedback(
+                intervalMillis: 1000,
+                framesComplete: framesComplete,
+                framesDropped: 0,
+                staleFragments: 0,
+                keyframesSeen: keyframes,
+                reportId: reportId,
+                decodeDropped: pressure.decodeDropped,
+                renderDropped: pressure.renderDropped,
+                queueDropped: queueDropped.overflow ? UInt32.max : queueDropped.partialValue,
+                decodeLatencyMicros: pressure.decodeLatencyMicros,
+                rttMicros: latestRttMicros
+            )
+            framesComplete = 0
+            keyframes = 0
+            transportQueueDropped = 0
+            latestRttMicros = nil
+            let ping = ScreenWire.Probe.ping(reportId)
+            let now = DispatchTime.now().uptimeNanoseconds
+            pendingPings = pendingPings.filter { now - $0.value < 10_000_000_000 }
+            pendingPings[reportId] = now
+            reportId &+= 1
+            return (ping, feedback)
+        }
+    }
+}
+
+/// The edge's relay room (`GET /screen/:sessionId/ws?role=viewer`), for when
+/// no direct path reaches the host. The WebSocket is authenticated as this
+/// account; the session token rides a `hello` instead of COMETSCR. Messages
+/// use the relay framing (`ScreenWire.RelayFrame`): control, datagrams, and
+/// whole frames, so nothing is reassembled. The host may join after us, so
+/// the hello repeats until its config arrives.
+private final class RelayScreenSession: ScreenSession, @unchecked Sendable {
+    let supportsInput = true
+    private let session: URLSession
+    private let socket: URLSessionWebSocketTask
+    private let mailbox = ScreenMediaMailbox()
+    private let pump: Task<Void, Never>
+
+    func readMessage() async throws -> ScreenMediaMessage {
+        try await mailbox.next()
+    }
+
+    func sendInput(_ batch: ScreenWire.InputBatch) async throws {
+        try await Self.send(.datagram(batch.encode()), on: socket)
+    }
+
+    func requestKeyframe() async throws {
+        try await Self.send(.control(.keyframeRequest), on: socket)
+    }
+
+    static func connect(
+        room: URL,
+        bearer: String,
+        token: String,
+        pressureProvider: @escaping @Sendable () -> ScreenWire.ViewerPressure
+    ) async throws -> RelayScreenSession {
+        guard var components = URLComponents(url: room, resolvingAgainstBaseURL: false) else {
+            throw ScreenP2PError.invalidOffer
+        }
+        components.queryItems = [URLQueryItem(name: "role", value: "viewer")]
+        guard let url = components.url else { throw ScreenP2PError.invalidOffer }
+        var request = URLRequest(url: url)
+        request.setValue("Bearer \(bearer)", forHTTPHeaderField: "Authorization")
+        let session = URLSession(configuration: .ephemeral)
+        let socket = session.webSocketTask(with: request)
+        socket.maximumMessageSize = ScreenWire.relayVideoHeaderLength + ScreenWire.maxFrameLength
+        socket.resume()
+        do {
+            // The first send completes once the upgrade does; a refused
+            // bearer fails it.
+            try await withConnectTimeout {
+                try await Self.send(.control(.hello(token: token)), on: socket)
+            }
+        } catch {
+            socket.cancel(with: .goingAway, reason: nil)
+            session.invalidateAndCancel()
+            throw error
+        }
+        return RelayScreenSession(
+            session: session, socket: socket, token: token, pressureProvider: pressureProvider
+        )
+    }
+
+    private init(
+        session: URLSession,
+        socket: URLSessionWebSocketTask,
+        token: String,
+        pressureProvider: @escaping @Sendable () -> ScreenWire.ViewerPressure
+    ) {
+        self.session = session
+        self.socket = socket
+        let mailbox = self.mailbox
+        pump = Task {
+            let stats = RelayStatsBox()
+            do {
+                try await withThrowingTaskGroup(of: Void.self) { group in
+                    group.addTask {
+                        try await Self.receive(from: socket, into: mailbox, stats: stats)
+                    }
+                    group.addTask {
+                        while true {
+                            try await Task.sleep(for: .seconds(1))
+                            if !stats.isConfigured {
+                                try await Self.send(.control(.hello(token: token)), on: socket)
+                            }
+                            let report = stats.drainFeedback(pressure: pressureProvider())
+                            try await Self.send(.datagram(report.ping.encode()), on: socket)
+                            try await Self.send(.datagram(report.feedback.encode()), on: socket)
+                        }
+                    }
+                    try await group.next()
+                    group.cancelAll()
+                }
+                mailbox.finish()
+            } catch {
+                mailbox.finish(throwing: Task.isCancelled ? nil : error)
+            }
+        }
+    }
+
+    func stop() {
+        pump.cancel()
+        socket.cancel(with: .normalClosure, reason: nil)
+        session.invalidateAndCancel()
+        mailbox.finish()
+    }
+
+    deinit {
+        pump.cancel()
+        socket.cancel(with: .normalClosure, reason: nil)
+        session.invalidateAndCancel()
+        mailbox.finish()
+    }
+
+    private static func send(
+        _ frame: ScreenWire.RelayFrame,
+        on socket: URLSessionWebSocketTask
+    ) async throws {
+        try await socket.send(.data(frame.encode()))
+    }
+
+    /// Reads relay messages until goodbye/error ends the session. Returning
+    /// normally (not throwing) means a clean end.
+    private static func receive(
+        from socket: URLSessionWebSocketTask,
+        into mailbox: ScreenMediaMailbox,
+        stats: RelayStatsBox
+    ) async throws {
+        while true {
+            // Text is the room's keepalive ("pong"); only binary carries media.
+            guard case let .data(data) = try await socket.receive(),
+                  let frame = ScreenWire.RelayFrame.decode(data)
+            else { continue }
+            switch frame {
+            case let .control(.config(config)):
+                stats.markConfigured()
+                mailbox.beginConfiguration()
+                mailbox.yield(.config(VideoConfiguration(
+                    width: config.width,
+                    height: config.height,
+                    fps: config.fps,
+                    parameterSets: config.parameterSets,
+                    codec: config.codec
+                )))
+            case .control(.goodbye):
+                mailbox.yield(.goodbye)
+                return
+            case let .control(.error(text)):
+                mailbox.yield(.error(text))
+                return
+            case .control(.keyframeRequest), .control(.hello), .presence:
+                break
+            case let .video(frame):
+                let replaced = mailbox.yield(.frame(VideoFrame(
+                    frameId: frame.frameId,
+                    ptsMicros: frame.ptsMicros,
+                    keyframe: frame.keyframe,
+                    data: frame.data
+                )))
+                stats.record(keyframe: frame.keyframe, replacedPending: replaced)
+            case let .datagram(datagram):
+                if let cursor = ScreenWire.CursorPosition.decode(datagram) {
+                    mailbox.yield(.cursorPosition(x: cursor.x, y: cursor.y, visible: cursor.visible))
+                } else if let probe = ScreenWire.Probe.decode(datagram),
+                          let response = stats.accept(probe) {
+                    try await send(.datagram(response.encode()), on: socket)
+                }
             }
         }
     }

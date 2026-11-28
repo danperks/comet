@@ -44,6 +44,40 @@ final class ScreenShareTests: XCTestCase {
         XCTAssertEqual(parsed?.quic?.certSHA256, Data(repeating: 0xAB, count: 32))
     }
 
+    func testSdpParsesRelayAndQuicMapping() {
+        let hex = String(repeating: "ab", count: 32)
+        let sdp = """
+        a=ice-ufrag:sess-4
+        a=ice-pwd:tok
+        m=application 49152 TCP/COMET 0
+        a=comet-quic:49153
+        a=comet-cert-sha256:\(hex)
+        a=comet-quic-srflx:203.0.113.7:61001
+        a=comet-relay:wss://edge.example/screen/sess-4/ws
+        a=candidate:1 1 TCP 2130706431 192.168.1.20 49152 typ host tcptype passive
+        a=candidate:2 1 TCP 1694498815 203.0.113.7 49152 typ srflx raddr 0.0.0.0 rport 0
+        """
+        let parsed = ScreenSDP.parse(sdp)
+        XCTAssertEqual(parsed?.relayURL?.absoluteString, "wss://edge.example/screen/sess-4/ws")
+        XCTAssertEqual(parsed?.quic?.port, 49153)
+        XCTAssertEqual(parsed?.quic?.srflxIP, "203.0.113.7")
+        XCTAssertEqual(parsed?.quic?.srflxPort, 61001)
+        let targets = ScreenP2PClient.quicTargets(parsed!.candidates, parsed!.quic!)
+        XCTAssertEqual(targets.map { "\($0.ip):\($0.port)" }, [
+            "192.168.1.20:49153", "203.0.113.7:61001",
+        ])
+    }
+
+    func testSdpIgnoresRelayThatIsNotAWebSocket() {
+        let sdp = """
+        a=ice-ufrag:sess-5
+        a=ice-pwd:tok
+        a=comet-relay:https://edge.example/screen/sess-5/ws
+        a=candidate:1 1 TCP 2130706431 192.168.1.20 49152 typ host tcptype passive
+        """
+        XCTAssertNil(ScreenSDP.parse(sdp)?.relayURL)
+    }
+
     func testSdpIgnoresMalformedQuicOffer() {
         let sdp = """
         a=ice-ufrag:sess-3

@@ -8,6 +8,7 @@ const KIND_CONFIG: u8 = 1;
 const KIND_GOODBYE: u8 = 2;
 const KIND_ERROR: u8 = 3;
 const KIND_KEYFRAME_REQUEST: u8 = 4;
+const KIND_HELLO: u8 = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum WireCodec {
@@ -16,14 +17,14 @@ pub enum WireCodec {
 }
 
 impl WireCodec {
-    fn to_wire(self) -> u8 {
+    pub(crate) fn to_wire(self) -> u8 {
         match self {
             Self::H264 => 1,
             Self::Hevc => 2,
         }
     }
 
-    fn from_wire(value: u8) -> Result<Self, WireError> {
+    pub(crate) fn from_wire(value: u8) -> Result<Self, WireError> {
         match value {
             1 => Ok(Self::H264),
             2 => Ok(Self::Hevc),
@@ -51,6 +52,13 @@ pub enum ControlMessage {
     /// Viewer asks the host to force an IDR — sent on attach and after a
     /// stretch of undecodable frames.
     KeyframeRequest,
+    /// Viewer → host over the edge relay, first thing: the session token from
+    /// the SDP. The relay room only checks the edge bearer; the host checks
+    /// this before it sends a byte of video. Direct links authenticate in
+    /// their own handshake instead.
+    Hello {
+        token: String,
+    },
 }
 
 impl ControlMessage {
@@ -80,6 +88,12 @@ impl ControlMessage {
                 out
             }
             Self::KeyframeRequest => vec![KIND_KEYFRAME_REQUEST],
+            Self::Hello { token } => {
+                let mut out = Vec::with_capacity(1 + token.len());
+                out.push(KIND_HELLO);
+                out.extend_from_slice(token.as_bytes());
+                out
+            }
         }
     }
 
@@ -111,6 +125,10 @@ impl ControlMessage {
             KIND_GOODBYE => Ok(Self::Goodbye),
             KIND_ERROR => Ok(Self::Error(String::from_utf8_lossy(r.rest()).into_owned())),
             KIND_KEYFRAME_REQUEST => Ok(Self::KeyframeRequest),
+            KIND_HELLO => Ok(Self::Hello {
+                token: String::from_utf8(r.rest().to_vec())
+                    .map_err(|_| WireError::Invalid("hello token is not utf-8"))?,
+            }),
             _ => Err(WireError::Invalid("unknown control kind")),
         }
     }
@@ -138,6 +156,9 @@ mod tests {
             ControlMessage::Goodbye,
             ControlMessage::KeyframeRequest,
             ControlMessage::Error("unauthorized".into()),
+            ControlMessage::Hello {
+                token: "tok-secret".into(),
+            },
         ] {
             assert_eq!(ControlMessage::decode(&message.encode()).unwrap(), message);
         }
