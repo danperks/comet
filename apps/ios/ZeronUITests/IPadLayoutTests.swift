@@ -43,8 +43,8 @@ final class IPadLayoutTests: XCTestCase {
         XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Wrangler deploy hygiene'")).firstMatch.waitForExistence(timeout: 5))
     }
 
-    /// The sidebar closes from its header; while it's away the main column
-    /// brings it back and offers New Session.
+    /// The main column's leading toggle hides and shows the sidebar; while
+    /// it's away New Session joins it there.
     func testSidebarHidesAndComesBack() {
         XCUIDevice.shared.orientation = .portrait
         let app = launch(["-route", "chat:chat-deploy"])
@@ -52,6 +52,7 @@ final class IPadLayoutTests: XCTestCase {
         let row = app.cells["session-chat-deploy"]
         XCTAssertTrue(row.waitForExistence(timeout: 5))
         XCTAssertFalse(app.buttons["sidebar-show"].exists, "nothing to bring back while the sidebar shows")
+        XCTAssertFalse(app.buttons["detail-new-session"].exists, "sidebar already offers New Session")
         app.buttons["sidebar-hide"].tap()
         let show = app.buttons["sidebar-show"]
         XCTAssertTrue(show.waitForExistence(timeout: 5))
@@ -63,6 +64,7 @@ final class IPadLayoutTests: XCTestCase {
         show.tap()
         XCTAssertTrue(row.waitForExistence(timeout: 5), "the sidebar is back")
         XCTAssertTrue(show.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["sidebar-hide"].waitForExistence(timeout: 5))
     }
 
     func testNewSessionFromSidebarAndSearch() {
@@ -81,7 +83,13 @@ final class IPadLayoutTests: XCTestCase {
         XCTAssertTrue(app.cells["session-chat-deploy"].waitForExistence(timeout: 5))
         snapshot(app, "ipad-search")
         search.typeText("\n")
-        app.buttons["sidebar-settings"].tap()
+        XCTAssertFalse(app.buttons["sidebar-settings"].exists, "Settings moved into the sidebar options menu")
+        let options = app.buttons["sessions-options"].firstMatch
+        XCTAssertTrue(options.waitForExistence(timeout: 5))
+        options.tap()
+        let settings = app.buttons["Settings"].firstMatch
+        XCTAssertTrue(settings.waitForExistence(timeout: 5))
+        settings.tap()
         XCTAssertTrue(app.navigationBars["Settings"].waitForExistence(timeout: 5))
         snapshot(app, "ipad-settings")
         // Regression: action sheets on iPad need an anchor (popover) or UIKit throws.

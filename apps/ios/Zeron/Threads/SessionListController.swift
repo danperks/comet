@@ -713,6 +713,10 @@ class SessionsViewController: SessionListController {
     /// Search from the iPad sidebar: non-empty shows matches instead of sections.
     var query = "" { didSet { if query != oldValue { reload(animated: true) } } }
 
+    /// Optional Settings entry in `optionsMenu()` (used by the iPad sidebar,
+    /// where Settings is not a standalone bar button).
+    var onOpenSettings: (() -> Void)?
+
     /// The chat wallpaper behind the top of the front page. Fixed behind the
     /// list, fading out as the list scrolls up over it.
     private let wallpaper = WallpaperView()
@@ -938,6 +942,14 @@ class SessionsViewController: SessionListController {
             UIAction(title: "Archived", image: UIImage(systemName: "archivebox")) { [weak self] _ in
                 guard let self else { return }
                 self.navigationController?.pushViewController(FolderViewController(app: self.app, folder: FolderRowVM(id: "archived", name: "Archived", count: 0, symbol: "archivebox")), animated: true)
+            },
+            UIDeferredMenuElement.uncached { [weak self] done in
+                guard let self, let openSettings = self.onOpenSettings else { return done([]) }
+                done([UIMenu(options: .displayInline, children: [
+                    UIAction(title: "Settings", image: UIImage(systemName: "gearshape")) { _ in
+                        openSettings()
+                    },
+                ])])
             },
         ])
     }

@@ -50,9 +50,9 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
         minimumPrimaryColumnWidth = 320
         maximumPrimaryColumnWidth = 400
         primaryBackgroundStyle = .none
-        // Our own toggles instead of the system's: the sidebar's is in its
-        // header (the split's bar above it is hidden), and while it's hidden
-        // the main column offers it back beside New Session. ⌘B also works.
+        // Our own toggle instead of the system's: it stays on the leading edge
+        // of the main column's header, and while the sidebar is hidden New
+        // Session joins it there. ⌘B also works.
         displayModeButtonVisibility = .never
         setViewController(sidebar, for: .primary)
         detail.navigationBar.titleTextAttributes = [.font: Fonts.ui(.sansSemibold, 17), .foregroundColor: Palette.text]
@@ -216,9 +216,9 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
         return DuoPaneGesture.zone(x: localX, width: column.width)
     }
 
-    /// The sidebar in or out, by the user's hand (its header button, the
-    /// main column's, ⌘B). Their choice outlasts the companions panel's
-    /// stepping it aside.
+    /// The sidebar in or out, by the user's hand (the main column's toggle
+    /// button, ⌘B). Their choice outlasts the companions panel's stepping it
+    /// aside.
     func setSidebarShown(_ shown: Bool) {
         modeBeforeInspector = nil
         UIView.animate(withDuration: 0.3) {
@@ -228,24 +228,25 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
 
     // MARK: Main column chrome
 
-    /// With the sidebar hidden the main column carries what it would have
-    /// offered: a button to bring it back, and New Session (but not on the
-    /// new-session page itself).
+    /// The main column always carries the sidebar toggle on its leading edge
+    /// while split; when the sidebar is hidden, New Session joins it (except
+    /// on the new-session page itself).
     private func syncDetailChrome(mode: UISplitViewController.DisplayMode? = nil, animated: Bool = false) {
         guard let root = detail.viewControllers.first else { return }
-        let hidden = !isCollapsed && (mode ?? displayMode) == .secondaryOnly
         var items: [UIBarButtonItem] = []
-        if hidden {
-            let show = UIBarButtonItem(image: UIImage(systemName: "sidebar.left"), primaryAction: UIAction { [weak self] _ in
-                self?.setSidebarShown(true)
+        if !isCollapsed {
+            let hidden = (mode ?? displayMode) == .secondaryOnly
+            let title = hidden ? "Show Sidebar" : "Hide Sidebar"
+            let toggle = UIBarButtonItem(image: UIImage(systemName: "sidebar.left"), primaryAction: UIAction { [weak self] _ in
+                self?.setSidebarShown(hidden)
             })
-            show.accessibilityLabel = "Show Sidebar"
-            show.accessibilityIdentifier = "sidebar-show"
-            show.menuRepresentation = UIAction(title: "Show Sidebar", image: UIImage(systemName: "sidebar.left")) { [weak self] _ in
-                self?.setSidebarShown(true)
+            toggle.accessibilityLabel = title
+            toggle.accessibilityIdentifier = hidden ? "sidebar-show" : "sidebar-hide"
+            toggle.menuRepresentation = UIAction(title: title, image: UIImage(systemName: "sidebar.left")) { [weak self] _ in
+                self?.setSidebarShown(hidden)
             }
-            items.append(show)
-            if !(root is NewSessionViewController) {
+            items.append(toggle)
+            if hidden, !(root is NewSessionViewController) {
                 let compose = UIBarButtonItem(image: UIImage(systemName: "square.and.pencil"), primaryAction: UIAction { [weak self] _ in
                     self?.presentNewSession(prompt: nil)
                 })
@@ -602,9 +603,9 @@ private extension UIView {
 }
 
 /// The iPad sidebar: the phone's session list in its own navigation stack
-/// (sections, folders, Archived push inside it), search in the bar, Settings
-/// and the list menu on the trailing edge of that bar, and new session in
-/// the toolbar.
+/// (sections, folders, Archived push inside it), search in the bar, devices
+/// and the list menu (including Settings) on the trailing edge of that bar,
+/// and new session in the toolbar.
 final class SidebarViewController: UIViewController, UISearchResultsUpdating {
     private let app: AppModel
     private let list: SessionsViewController
@@ -648,6 +649,9 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         view.addSubview(nav.view)
         nav.didMove(toParent: self)
 
+        list.onOpenSettings = { [weak self] in
+            self?.router?.showSettings()
+        }
         _ = list.view
         search.searchResultsUpdater = self
         search.obscuresBackgroundDuringPresentation = false
@@ -657,11 +661,6 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         list.navigationItem.searchController = search
         list.navigationItem.hidesSearchBarWhenScrolling = false
         list.navigationItem.preferredSearchBarPlacement = .stacked
-        let settings = UIBarButtonItem(image: UIImage(systemName: "gearshape"), primaryAction: UIAction { [weak self] _ in
-            self?.router?.showSettings()
-        })
-        settings.accessibilityLabel = "Settings"
-        settings.accessibilityIdentifier = "sidebar-settings"
         let compose = UIBarButtonItem(image: UIImage(systemName: "plus"), primaryAction: UIAction { [weak self] _ in
             self?.router?.presentNewSession(prompt: nil)
         })
@@ -669,17 +668,6 @@ final class SidebarViewController: UIViewController, UISearchResultsUpdating {
         compose.tintColor = Palette.accent
         compose.accessibilityLabel = "New session"
         compose.accessibilityIdentifier = "new-session"
-        // The list installs the menu. Settings joins it, trailingmost, so
-        // the title shares that row.
-        var trailing = [settings]
-        trailing += list.navigationItem.rightBarButtonItems ?? []
-        list.navigationItem.rightBarButtonItems = trailing
-        let hide = UIBarButtonItem(image: UIImage(systemName: "sidebar.left"), primaryAction: UIAction { [weak self] _ in
-            (self?.splitViewController as? SplitRootController)?.setSidebarShown(false)
-        })
-        hide.accessibilityLabel = "Hide Sidebar"
-        hide.accessibilityIdentifier = "sidebar-hide"
-        list.navigationItem.leftBarButtonItem = hide
         toolbarProbe.isUserInteractionEnabled = false
         let probe = UIBarButtonItem(customView: toolbarProbe)
         probe.hidesSharedBackground = true
