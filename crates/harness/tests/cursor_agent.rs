@@ -28,8 +28,10 @@ fn cursor_fixture(dir: &Path) -> PathBuf {
     std::fs::write(
         &path,
         r#"#!/usr/bin/env python3
-import json, pathlib, sys
+import json, os, pathlib, sys
 root = pathlib.Path(__file__).parent
+with (root / 'api_keys').open('a') as env_log:
+    env_log.write(json.dumps(os.environ.get('CURSOR_API_KEY')) + '\n')
 
 def sel(id, category, values, current):
     return {'id': id, 'name': id.title(), 'category': category, 'type': 'select',
@@ -149,6 +151,20 @@ fn prompted(dir: &Path) -> Vec<Value> {
         .lines()
         .map(|l| serde_json::from_str(l).unwrap())
         .collect()
+}
+
+fn seen_api_keys(dir: &Path) -> Vec<Option<String>> {
+    std::fs::read_to_string(dir.join("api_keys"))
+        .unwrap_or_default()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect()
+}
+
+fn write_sdk_auth(home: &Path, contents: &str) {
+    let path = home.join(".cursor").join("sdk").join("auth.json");
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, contents).unwrap();
 }
 
 fn request(model: &str) -> RunRequest {
@@ -415,5 +431,122 @@ async fn cursor_model_switch_on_the_live_session_selects_the_model_first() {
             json!({"model": "composer-2.5", "fast": "false"}),
             json!({"model": "gemini-4-neon", "context": "300k", "reasoning_effort": "xhigh"}),
         ]
+    );
+}
+
+#[tokio::test]
+async fn cursor_run_injects_api_key_from_sdk_auth_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    write_sdk_auth(
+        home.path(),
+        r#"{"version":1,"apiKey":"sdk-key-from-auth-json","apiKeyExpiresAtMs":99999999999999}"#,
+    );
+    let mut req = request("composer-2.5");
+    req.env.insert(
+        "HOME".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    run(&harness(dir.path()), req, Vec::new()).await;
+    assert_eq!(
+        seen_api_keys(dir.path()),
+        [Some("sdk-key-from-auth-json".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn cursor_run_preserves_explicit_api_key_over_sdk_auth_json() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    write_sdk_auth(
+        home.path(),
+        r#"{"version":1,"apiKey":"sdk-key-from-auth-json","apiKeyExpiresAtMs":99999999999999}"#,
+    );
+    let mut req = request("composer-2.5");
+    req.env.insert(
+        "HOME".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    req.env
+        .insert("CURSOR_API_KEY".into(), "explicit-run-key".into());
+    run(&harness(dir.path()), req, Vec::new()).await;
+    assert_eq!(
+        seen_api_keys(dir.path()),
+        [Some("explicit-run-key".to_owned())]
+    );
+}
+
+#[tokio::test]
+async fn cursor_run_falls_back_cleanly_when_sdk_auth_is_missing_malformed_or_expired() {
+    // Missing auth.json
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    let mut req = request("composer-2.5");
+    req.env.insert(
+        "HOME".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    run(&harness(dir.path()), req.clone(), Vec::new()).await;
+    assert_eq!(seen_api_keys(dir.path()), [None]);
+
+    // Malformed auth.json
+    let dir = tempfile::tempdir().unwrap();
+    write_sdk_auth(home.path(), "{not valid json");
+    run(&harness(dir.path()), req.clone(), Vec::new()).await;
+    assert_eq!(seen_api_keys(dir.path()), [None]);
+
+    // Expired auth.json
+    let dir = tempfile::tempdir().unwrap();
+    write_sdk_auth(
+        home.path(),
+        r#"{"version":1,"apiKey":"expired-key","apiKeyExpiresAtMs":1000}"#,
+    );
+    run(&harness(dir.path()), req, Vec::new()).await;
+    assert_eq!(seen_api_keys(dir.path()), [None]);
+}
+
+#[tokio::test]
+async fn cursor_prewarm_retires_stale_process_when_sdk_auth_changes() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = tempfile::tempdir().unwrap();
+    write_sdk_auth(
+        home.path(),
+        r#"{"version":1,"apiKey":"account-a-key","apiKeyExpiresAtMs":99999999999999}"#,
+    );
+    let harness = harness(dir.path());
+    let mut req = request("composer-2.5");
+    req.env.insert(
+        "HOME".into(),
+        home.path().to_string_lossy().into_owned(),
+    );
+    harness.prewarm("chat-1", req.clone()).await.unwrap();
+
+    // Switch account in ~/.cursor/sdk/auth.json before the first message lands.
+    write_sdk_auth(
+        home.path(),
+        r#"{"version":1,"apiKey":"account-b-key","apiKeyExpiresAtMs":99999999999999}"#,
+    );
+
+    let (controls, _steer, _token) = controls();
+    let mut stream = harness
+        .run_warm("chat-1", req, controls)
+        .await
+        .expect("run_warm starts");
+    loop {
+        let event = tokio::time::timeout(Duration::from_secs(10), stream.next())
+            .await
+            .expect("event in time")
+            .expect("stream open")
+            .expect("stream event");
+        if let AgentEvent::Done { status, error, .. } = event {
+            assert_eq!(status, DoneStatus::Completed, "{error:?}");
+            break;
+        }
+    }
+    let keys = seen_api_keys(dir.path());
+    assert_eq!(
+        keys.last().cloned().flatten().as_deref(),
+        Some("account-b-key"),
+        "expected fresh process with account-b-key, saw {keys:?}"
     );
 }

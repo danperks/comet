@@ -67,6 +67,69 @@ pub(super) const MODE: &str = "mode";
 const AGENT_MODE: &str = "agent";
 const PLAN_MODE: &str = "plan";
 
+/// Environment variable `cursor-agent` accepts in place of its Keychain login.
+pub(super) const API_KEY_ENV: &str = "CURSOR_API_KEY";
+
+/// Resolve the Cursor SDK `apiKey` to inject into a `cursor-agent` child when
+/// `CURSOR_API_KEY` is not already set in the child's explicit or inherited
+/// environment. Respects any non-empty `HOME` override on `cmd`.
+fn sdk_api_key_for_command(cmd: &std::process::Command) -> Option<String> {
+    let mut explicit_key: Option<Option<&std::ffi::OsStr>> = None;
+    let mut explicit_home: Option<Option<&std::ffi::OsStr>> = None;
+    for (key, value) in cmd.get_envs() {
+        if key == API_KEY_ENV {
+            explicit_key = Some(value);
+        } else if key == "HOME" {
+            explicit_home = Some(value);
+        }
+    }
+    let has_api_key = match explicit_key {
+        Some(Some(val)) => !val.is_empty(),
+        Some(None) => false,
+        None => std::env::var_os(API_KEY_ENV).is_some_and(|val| !val.is_empty()),
+    };
+    if has_api_key {
+        return None;
+    }
+    let home = explicit_home
+        .flatten()
+        .filter(|val| !val.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::executable::home_or_current_dir);
+    crate::cursor::catalog::read_sdk_api_key_in(&home)
+}
+
+/// Inject `CURSOR_API_KEY` from `$HOME/.cursor/sdk/auth.json` into a
+/// `cursor-agent` child command unless `CURSOR_API_KEY` is already set in the
+/// child's explicit or inherited environment. Never logs the key.
+pub(super) fn inject_sdk_api_key(cmd: &mut crate::process::Command) {
+    if let Some(key) = sdk_api_key_for_command(cmd.as_std()) {
+        cmd.env(API_KEY_ENV, key);
+    }
+}
+
+/// SHA-256 fingerprint of the Cursor SDK key that would be injected for
+/// `run_env`, used to invalidate prewarmed `cursor-agent` processes when
+/// `~/.cursor/sdk/auth.json` changes (sign-in or account switch).
+pub(super) fn sdk_auth_fingerprint(
+    run_env: &std::collections::BTreeMap<String, String>,
+) -> Option<[u8; 32]> {
+    use sha2::{Digest, Sha256};
+
+    if run_env.get(API_KEY_ENV).is_some_and(|v| !v.is_empty())
+        || std::env::var_os(API_KEY_ENV).is_some_and(|v| !v.is_empty())
+    {
+        return None;
+    }
+    let home = run_env
+        .get("HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(crate::executable::home_or_current_dir);
+    let key = crate::cursor::catalog::read_sdk_api_key_in(&home)?;
+    Some(Sha256::digest(key.as_bytes()).into())
+}
+
 /// The session mode `request` runs in when the session (its normalized
 /// `session/new` or `session/load` answer) is in another: `plan` for a plan
 /// run, else `agent`. A mode the chat carries (`model_options["mode"]`, the
@@ -614,6 +677,76 @@ mod tests {
             AcpHarness::cursor_agent().model_discovery_timeout,
             Duration::from_secs(30)
         );
+    }
+
+    #[test]
+    fn sdk_api_key_injection_reads_auth_json_respects_overrides_and_falls_back() {
+        let home = tempfile::tempdir().unwrap();
+        let auth_path = home.path().join(".cursor").join("sdk").join("auth.json");
+        std::fs::create_dir_all(auth_path.parent().unwrap()).unwrap();
+
+        let injected = |cmd: &crate::process::Command| -> Option<String> {
+            cmd.as_std()
+                .get_envs()
+                .find(|(k, _)| *k == API_KEY_ENV)
+                .and_then(|(_, v)| v.map(|s| s.to_string_lossy().into_owned()))
+        };
+
+        // Missing auth.json falls back cleanly without setting CURSOR_API_KEY.
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path()).env_remove(API_KEY_ENV);
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd), None);
+
+        // Malformed auth.json falls back cleanly.
+        std::fs::write(&auth_path, "{not-json").unwrap();
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path()).env_remove(API_KEY_ENV);
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd), None);
+
+        // Empty apiKey falls back cleanly.
+        std::fs::write(&auth_path, r#"{"apiKey":"   "}"#).unwrap();
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path()).env_remove(API_KEY_ENV);
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd), None);
+
+        // Expired apiKey is ignored.
+        std::fs::write(
+            &auth_path,
+            r#"{"apiKey":"expired-key","apiKeyExpiresAtMs":1000}"#,
+        )
+        .unwrap();
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path()).env_remove(API_KEY_ENV);
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd), None);
+
+        // Valid unexpired apiKey is injected.
+        std::fs::write(
+            &auth_path,
+            r#"{"version":1,"apiKey":"sdk-live-key","apiKeyExpiresAtMs":99999999999999}"#,
+        )
+        .unwrap();
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path()).env_remove(API_KEY_ENV);
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd).as_deref(), Some("sdk-live-key"));
+
+        // Explicit CURSOR_API_KEY on cmd takes precedence and is not overwritten.
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path())
+            .env(API_KEY_ENV, "explicit-override-key");
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd).as_deref(), Some("explicit-override-key"));
+
+        // Key without apiKeyExpiresAtMs is treated as usable.
+        std::fs::write(&auth_path, r#"{"apiKey":"no-expiry-key"}"#).unwrap();
+        let mut cmd = crate::process::Command::new("cursor-agent");
+        cmd.env("HOME", home.path()).env_remove(API_KEY_ENV);
+        inject_sdk_api_key(&mut cmd);
+        assert_eq!(injected(&cmd).as_deref(), Some("no-expiry-key"));
     }
 
     #[cfg(unix)]

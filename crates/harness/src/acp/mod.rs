@@ -1952,6 +1952,7 @@ struct WarmAgent {
     cwd: String,
     mcp: Option<zeron_proto::McpServer>,
     env: std::collections::BTreeMap<String, String>,
+    cursor_auth: Option<[u8; 32]>,
     spawned: Spawned,
 }
 
@@ -2993,6 +2994,9 @@ impl AcpHarness {
             None
         };
         crate::apply_run_env(&mut cmd, run_env);
+        if self.spec.id == HarnessId::Cursor {
+            cursor_agent::inject_sdk_api_key(&mut cmd);
+        }
         if let Some(proxy) = &thoughts_proxy {
             cmd.env(ccpa_thoughts::CCPA_BASE_URL_ENV, proxy.base_url());
         }
@@ -3888,6 +3892,9 @@ impl Harness for AcpHarness {
 
     async fn prewarm(&self, key: &str, request: RunRequest) -> Result<(), HarnessError> {
         self.discard_warm(key).await;
+        let cursor_auth = (self.spec.id == HarnessId::Cursor)
+            .then(|| cursor_agent::sdk_auth_fingerprint(&request.env))
+            .flatten();
         // (Never an install on the way: a warm start only uses what's there.)
         let spawned = self
             .spawn_agent(
@@ -3903,6 +3910,7 @@ impl Harness for AcpHarness {
             cwd: request.cwd.clone(),
             mcp: request.mcp.clone(),
             env: request.env.clone(),
+            cursor_auth,
             spawned,
         };
         if let Some(old) = lock_warm(&self.warm).insert(key.to_owned(), warm) {
@@ -3921,8 +3929,17 @@ impl Harness for AcpHarness {
         let alive = warm
             .as_mut()
             .is_some_and(|w| matches!(w.spawned.1.try_wait(), Ok(None)));
+        let cursor_auth = (self.spec.id == HarnessId::Cursor)
+            .then(|| cursor_agent::sdk_auth_fingerprint(&request.env))
+            .flatten();
         let spawned = match warm {
-            Some(w) if alive && w.cwd == request.cwd && w.mcp == request.mcp && w.env == request.env => {
+            Some(w)
+                if alive
+                    && w.cwd == request.cwd
+                    && w.mcp == request.mcp
+                    && w.env == request.env
+                    && w.cursor_auth == cursor_auth =>
+            {
                 Some(w.spawned)
             }
             Some(w) => {
