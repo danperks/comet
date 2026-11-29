@@ -40,6 +40,7 @@ pub fn build_id() -> &'static str {
 }
 pub mod auth;
 pub mod browser_proxy;
+pub mod ora_cookies;
 mod change_request_store;
 pub mod change_requests;
 mod chat2_checkpoint;
@@ -478,6 +479,10 @@ impl EngineCore {
         previews.serve_streams(
             browser_proxy::SERVICE_PREFIX,
             Arc::new(browser_proxy::Service::new()),
+        );
+        previews.serve_streams(
+            ora_cookies::SERVICE_PREFIX,
+            Arc::new(ora_cookies::Service::new()),
         );
         let uploads = Uploads::from_root_with_fallback(
             profile.uploads_root(),

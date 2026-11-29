@@ -6,7 +6,10 @@ use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio_util::sync::CancellationToken;
-use zeron_client::browser_proxy::{StreamOpener, start_with_opener};
+use zeron_client::browser_proxy::{
+    BrowserCookie, MAX_COOKIE_RESPONSE_BYTES, StreamOpener, fetch_cookies_with_opener,
+    start_with_opener,
+};
 use zeron_preview::mux::{BoxIo, Connector, Mux, PeerScoped, SocketTransport};
 
 const SOCKS_VERSION: u8 = 0x05;
@@ -529,4 +532,184 @@ async fn socks5_browser_proxy_falls_back_to_wss_relay_when_webrtc_unavailable() 
     forward_h.abort();
     relay_server.abort();
     echo_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn proxy_cookies_roundtrip_over_mux() {
+    use std::io;
+    use std::pin::Pin;
+    use std::task::{Context, Poll};
+    use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
+    use zeron_client::ClientError;
+
+    struct VecStream {
+        data: Vec<u8>,
+        pos: usize,
+    }
+    impl AsyncRead for VecStream {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            if self.pos < self.data.len() {
+                let n = (self.data.len() - self.pos).min(buf.remaining());
+                buf.put_slice(&self.data[self.pos..self.pos + n]);
+                self.pos += n;
+            }
+            Poll::Ready(Ok(()))
+        }
+    }
+    impl AsyncWrite for VecStream {
+        fn poll_write(
+            self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            Poll::Ready(Ok(buf.len()))
+        }
+        fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+        fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Poll::Ready(Ok(()))
+        }
+    }
+
+    struct HostCookiesConnector {
+        seen: Arc<Mutex<Vec<(Option<String>, String)>>>,
+        cookies: Vec<BrowserCookie>,
+    }
+
+    #[async_trait::async_trait]
+    impl Connector for HostCookiesConnector {
+        async fn connect(&self, service: &str) -> anyhow::Result<BoxIo> {
+            self.connect_from(None, service).await
+        }
+
+        async fn connect_from(&self, peer: Option<&str>, service: &str) -> anyhow::Result<BoxIo> {
+            let peer = peer
+                .filter(|p| !p.is_empty())
+                .ok_or_else(|| anyhow::anyhow!("unauthenticated"))?;
+            self.seen
+                .lock()
+                .unwrap()
+                .push((Some(peer.to_owned()), service.to_owned()));
+            let host = service
+                .strip_prefix("proxy-cookies:")
+                .ok_or_else(|| anyhow::anyhow!("bad prefix"))?;
+            if host == "oversize.test" {
+                return Ok(Box::new(VecStream {
+                    data: vec![b'x'; MAX_COOKIE_RESPONSE_BYTES + 128],
+                    pos: 0,
+                }));
+            }
+            let payload = serde_json::to_vec(&self.cookies)?;
+            Ok(Box::new(VecStream {
+                data: payload,
+                pos: 0,
+            }))
+        }
+    }
+
+    let expected = vec![
+        BrowserCookie {
+            name: "session_id".into(),
+            value: "secret-cookie-value".into(),
+            domain: ".github.com".into(),
+            path: "/".into(),
+            expires_unix: Some(1_900_000_000.0),
+            secure: true,
+            http_only: true,
+        },
+        BrowserCookie {
+            name: "prefs".into(),
+            value: "dark".into(),
+            domain: "api.github.com".into(),
+            path: "/v3".into(),
+            expires_unix: None,
+            secure: false,
+            http_only: false,
+        },
+    ];
+
+    let (a, b) = tokio::io::duplex(64 * 1024);
+    let (ar, aw) = tokio::io::split(a);
+    let (br, bw) = tokio::io::split(b);
+    let stop = CancellationToken::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let host_connector = Arc::new(PeerScoped::new(
+        "iphone-1",
+        Arc::new(HostCookiesConnector {
+            seen: seen.clone(),
+            cookies: expected.clone(),
+        }),
+    ));
+    let _host_mux = Mux::start(
+        Arc::new(SocketTransport::new(br, bw)),
+        host_connector,
+        false,
+        stop.child_token(),
+    );
+    let client_mux = Mux::start(
+        Arc::new(SocketTransport::new(ar, aw)),
+        Arc::new(RefuseConnector),
+        true,
+        stop.child_token(),
+    );
+
+    let opener = MuxOpener {
+        mux: client_mux,
+        warmed: Arc::new(Mutex::new(Vec::new())),
+        opened_devices: Arc::new(Mutex::new(Vec::new())),
+    };
+
+    // 1. Valid host round-trips JSON cookies over Mux.
+    let fetched = fetch_cookies_with_opener(&opener, "mac-1", "api.github.com")
+        .await
+        .unwrap();
+    assert_eq!(fetched, expected);
+
+    // 2. Invalid hosts and empty device_id are rejected locally without opening a stream.
+    for (dev, host) in [
+        ("", "github.com"),
+        ("mac-1", ""),
+        ("mac-1", "*"),
+        ("mac-1", "github.com:443"),
+        ("mac-1", "github.com/path"),
+        ("mac-1", "bad host"),
+    ] {
+        let err = fetch_cookies_with_opener(&opener, dev, host)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, ClientError::InvalidArgument(_)),
+            "expected InvalidArgument for ({dev:?}, {host:?}), got {err:?}"
+        );
+    }
+
+    // 3. Responses over 2 MiB are rejected with HostError.
+    let err = fetch_cookies_with_opener(&opener, "mac-1", "oversize.test")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err, ClientError::HostError(_)),
+        "expected HostError for oversize response, got {err:?}"
+    );
+
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![
+            (
+                Some("iphone-1".into()),
+                "proxy-cookies:api.github.com".into()
+            ),
+            (
+                Some("iphone-1".into()),
+                "proxy-cookies:oversize.test".into()
+            ),
+        ]
+    );
+
+    stop.cancel();
 }

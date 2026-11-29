@@ -43,12 +43,36 @@ const REP_ATYP_NOT_SUPPORTED: u8 = 0x08;
 /// Maximum time allowed for the local SOCKS5 negotiation + auth + request.
 const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// Stream service id prefix for host-side cookie sync.
+pub const COOKIE_SERVICE_PREFIX: &str = "proxy-cookies:";
+
+/// Maximum JSON payload accepted from `"proxy-cookies:<host>"` (2 MiB).
+pub const MAX_COOKIE_RESPONSE_BYTES: usize = 2 * 1024 * 1024;
+
+/// End-to-end timeout for opening and reading `"proxy-cookies:<host>"`.
+pub const COOKIE_FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Maximum service id length accepted by [`zeron_preview::mux::Mux`].
+const MAX_SERVICE_ID_BYTES: usize = 128;
+
 /// Loopback SOCKS5 endpoint and per-session credentials.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BrowserProxyInfo {
     pub port: u16,
     pub username: String,
     pub password: String,
+}
+
+/// A browser cookie synced from a host device's Ora browser for proxied browsing.
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
+pub struct BrowserCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub expires_unix: Option<f64>,
+    pub secure: bool,
+    pub http_only: bool,
 }
 
 #[async_trait::async_trait]
@@ -373,7 +397,94 @@ async fn handle_connection(
     }
 }
 
+fn cookie_service_id(host: &str) -> Result<String> {
+    if host.is_empty()
+        || host.trim_end_matches('.').is_empty()
+        || host
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control() || matches!(c, '*' | '/' | ':'))
+    {
+        return Err(ClientError::InvalidArgument(
+            "invalid host for cookie fetch".into(),
+        ));
+    }
+    let service = format!("{COOKIE_SERVICE_PREFIX}{host}");
+    if service.len() > MAX_SERVICE_ID_BYTES {
+        return Err(ClientError::InvalidArgument(
+            "host exceeds maximum cookie service id length".into(),
+        ));
+    }
+    Ok(service)
+}
+
+#[doc(hidden)]
+pub async fn fetch_cookies_with_opener(
+    opener: &dyn StreamOpener,
+    device_id: &str,
+    host: &str,
+) -> Result<Vec<BrowserCookie>> {
+    if device_id.is_empty() {
+        return Err(ClientError::InvalidArgument(
+            "device_id must not be empty".into(),
+        ));
+    }
+    let service = cookie_service_id(host)?;
+
+    tokio::time::timeout(COOKIE_FETCH_TIMEOUT, async move {
+        let mut stream = opener
+            .open(device_id, &service)
+            .await
+            .map_err(|err| ClientError::HostUnavailable(err.to_string()))?;
+
+        let mut buf = Vec::new();
+        (&mut stream)
+            .take((MAX_COOKIE_RESPONSE_BYTES + 1) as u64)
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|err| ClientError::Network(format!("cookie stream read failed: {err}")))?;
+        let _ = stream.shutdown().await;
+
+        if buf.len() > MAX_COOKIE_RESPONSE_BYTES {
+            return Err(ClientError::HostError(
+                "cookie response exceeded 2 MiB limit".into(),
+            ));
+        }
+        serde_json::from_slice::<Vec<BrowserCookie>>(&buf)
+            .map_err(|err| ClientError::HostError(format!("invalid cookie response: {err}")))
+    })
+    .await
+    .map_err(|_| ClientError::HostUnavailable(format!("timed out fetching cookies for {host}")))?
+}
+
 impl Client {
+    async fn ensure_direct_peers(&self) -> Result<ViewerPeers> {
+        let live = self.inner.live().ok_or_else(|| {
+            ClientError::Unsupported("browser proxy is not available in demo mode".into())
+        })?;
+
+        // Ensure direct peers have started once a network path is available.
+        match live.direct() {
+            Some(peers) => Ok(peers.clone()),
+            None => {
+                if live.direct.get().is_none() {
+                    let path = self.inner.path_gate();
+                    tokio::select! {
+                        _ = self.inner.cancel.cancelled() => return Err(ClientError::Closed),
+                        _ = path.ready() => {}
+                    }
+                    let _ = live
+                        .direct
+                        .get_or_init(|| crate::live::direct::start(&self.inner));
+                }
+                live.direct().cloned().ok_or_else(|| {
+                    ClientError::HostUnavailable(
+                        "Direct connections to other devices aren't available".into(),
+                    )
+                })
+            }
+        }
+    }
+
     /// Start (or retarget) the loopback SOCKS5 proxy for proxied browsing
     /// through `device_id`.
     ///
@@ -392,31 +503,7 @@ impl Client {
             return Ok(handle.info.clone());
         }
 
-        let live = self.inner.live().ok_or_else(|| {
-            ClientError::Unsupported("browser proxy is not available in demo mode".into())
-        })?;
-
-        // Ensure direct peers have started once a network path is available.
-        let peers = match live.direct() {
-            Some(peers) => peers.clone(),
-            None => {
-                if live.direct.get().is_none() {
-                    let path = self.inner.path_gate();
-                    tokio::select! {
-                        _ = self.inner.cancel.cancelled() => return Err(ClientError::Closed),
-                        _ = path.ready() => {}
-                    }
-                    let _ = live
-                        .direct
-                        .get_or_init(|| crate::live::direct::start(&self.inner));
-                }
-                live.direct().cloned().ok_or_else(|| {
-                    ClientError::HostUnavailable(
-                        "Direct connections to other devices aren't available".into(),
-                    )
-                })?
-            }
-        };
+        let peers = self.ensure_direct_peers().await?;
 
         let lease = peers.lease();
         let opener: Arc<dyn StreamOpener> = Arc::new(ViewerOpener(peers));
@@ -456,6 +543,27 @@ impl Client {
     /// [`DirectLease`].
     pub fn stop_browser_proxy(&self) {
         lock(&self.inner.browser_proxy).take();
+    }
+
+    /// Fetch matching, non-expired cookies for `host` from `device_id`'s Ora
+    /// browser over `"proxy-cookies:<host>"` (works over WebRTC direct and WSS
+    /// relay fallback).
+    pub async fn fetch_browser_cookies(
+        &self,
+        device_id: String,
+        host: String,
+    ) -> Result<Vec<BrowserCookie>> {
+        if device_id.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "device_id must not be empty".into(),
+            ));
+        }
+        let _ = cookie_service_id(&host)?;
+
+        let peers = self.ensure_direct_peers().await?;
+        let _lease = peers.lease();
+        let opener = ViewerOpener(peers);
+        fetch_cookies_with_opener(&opener, &device_id, &host).await
     }
 }
 

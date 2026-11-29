@@ -55,7 +55,7 @@ pub mod terminal;
 pub mod turn_recovery;
 pub mod workspace;
 
-pub use browser_proxy::BrowserProxyInfo;
+pub use browser_proxy::{BrowserCookie, BrowserProxyInfo};
 pub use client::agent_notify;
 pub use client::host_bridge;
 pub use client::{Client, NewSession, PRELOAD_CAP, PushPrefs, SessionTarget, WARM_SESSION_CAP};

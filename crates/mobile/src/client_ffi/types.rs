@@ -1189,3 +1189,29 @@ impl From<zc::BrowserProxyInfo> for BrowserProxyInfo {
         }
     }
 }
+
+/// A browser cookie synced from a host device's Ora browser for proxied browsing.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct BrowserCookie {
+    pub name: String,
+    pub value: String,
+    pub domain: String,
+    pub path: String,
+    pub expires_unix: Option<f64>,
+    pub secure: bool,
+    pub http_only: bool,
+}
+
+impl From<zc::BrowserCookie> for BrowserCookie {
+    fn from(cookie: zc::BrowserCookie) -> Self {
+        Self {
+            name: cookie.name,
+            value: cookie.value,
+            domain: cookie.domain,
+            path: cookie.path,
+            expires_unix: cookie.expires_unix,
+            secure: cookie.secure,
+            http_only: cookie.http_only,
+        }
+    }
+}

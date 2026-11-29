@@ -1675,6 +1675,12 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func executionDevices()  -> [DeviceView]
     
     /**
+     * Fetch matching, non-expired cookies for `host` from `device_id`'s Ora
+     * browser over the `"proxy-cookies:<host>"` stream service.
+     */
+    func fetchBrowserCookies(deviceId: String, host: String) async throws  -> [BrowserCookie]
+    
+    /**
      * Threads page: pinned, sections, recent.
      */
     func frontPage()  -> FrontPage
@@ -2480,6 +2486,26 @@ open func executionDevices() -> [DeviceView]  {
             self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
+}
+    
+    /**
+     * Fetch matching, non-expired cookies for `host` from `device_id`'s Ora
+     * browser over the `"proxy-cookies:<host>"` stream service.
+     */
+open func fetchBrowserCookies(deviceId: String, host: String)async throws  -> [BrowserCookie]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_fetch_browser_cookies(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(deviceId),FfiConverterString.lower(host)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeBrowserCookie.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
 }
     
     /**
@@ -10729,6 +10755,83 @@ public func FfiConverterTypeBoxPrim_lift(_ buf: RustBuffer) throws -> BoxPrim {
 #endif
 public func FfiConverterTypeBoxPrim_lower(_ value: BoxPrim) -> RustBuffer {
     return FfiConverterTypeBoxPrim.lower(value)
+}
+
+
+/**
+ * A browser cookie synced from a host device's Ora browser for proxied browsing.
+ */
+public struct BrowserCookie: Equatable, Hashable {
+    public var name: String
+    public var value: String
+    public var domain: String
+    public var path: String
+    public var expiresUnix: Double?
+    public var secure: Bool
+    public var httpOnly: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(name: String, value: String, domain: String, path: String, expiresUnix: Double?, secure: Bool, httpOnly: Bool) {
+        self.name = name
+        self.value = value
+        self.domain = domain
+        self.path = path
+        self.expiresUnix = expiresUnix
+        self.secure = secure
+        self.httpOnly = httpOnly
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension BrowserCookie: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBrowserCookie: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BrowserCookie {
+        return
+            try BrowserCookie(
+                name: FfiConverterString.read(from: &buf), 
+                value: FfiConverterString.read(from: &buf), 
+                domain: FfiConverterString.read(from: &buf), 
+                path: FfiConverterString.read(from: &buf), 
+                expiresUnix: FfiConverterOptionDouble.read(from: &buf), 
+                secure: FfiConverterBool.read(from: &buf), 
+                httpOnly: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: BrowserCookie, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterString.write(value.value, into: &buf)
+        FfiConverterString.write(value.domain, into: &buf)
+        FfiConverterString.write(value.path, into: &buf)
+        FfiConverterOptionDouble.write(value.expiresUnix, into: &buf)
+        FfiConverterBool.write(value.secure, into: &buf)
+        FfiConverterBool.write(value.httpOnly, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBrowserCookie_lift(_ buf: RustBuffer) throws -> BrowserCookie {
+    return try FfiConverterTypeBrowserCookie.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBrowserCookie_lower(_ value: BrowserCookie) -> RustBuffer {
+    return FfiConverterTypeBrowserCookie.lower(value)
 }
 
 
@@ -27272,6 +27375,31 @@ fileprivate struct FfiConverterSequenceTypeBoxPrim: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeBrowserCookie: FfiConverterRustBuffer {
+    typealias SwiftType = [BrowserCookie]
+
+    public static func write(_ value: [BrowserCookie], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeBrowserCookie.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [BrowserCookie] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [BrowserCookie]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeBrowserCookie.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeCaptionSpan: FfiConverterRustBuffer {
     typealias SwiftType = [CaptionSpan]
 
@@ -29370,6 +29498,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_execution_devices() != 15578) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_fetch_browser_cookies() != 36680) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_front_page() != 3792) {

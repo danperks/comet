@@ -645,6 +645,19 @@ impl CoreClient {
     pub fn stop_browser_proxy(&self) {
         self.client.stop_browser_proxy();
     }
+
+    /// Fetch matching, non-expired cookies for `host` from `device_id`'s Ora
+    /// browser over the `"proxy-cookies:<host>"` stream service.
+    pub async fn fetch_browser_cookies(
+        &self,
+        device_id: String,
+        host: String,
+    ) -> CoreResult<Vec<BrowserCookie>> {
+        let client = self.client.clone();
+        let cookies =
+            on_runtime(async move { client.fetch_browser_cookies(device_id, host).await }).await?;
+        Ok(cookies.into_iter().map(Into::into).collect())
+    }
 }
 
 // ── static helpers ─────────────────────────────────────────────────────────
