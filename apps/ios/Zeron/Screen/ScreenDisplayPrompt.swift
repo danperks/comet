@@ -217,14 +217,6 @@ struct ScreenDisplayPrompt: View {
 }
 
 private extension ScreenDisplayChoice {
-    var title: String {
-        switch self {
-        case .mirror: "Mirror"
-        case .mirrorFitted: "Mirror to fit"
-        case .newDisplay: "New display"
-        }
-    }
-
     /// "Its" is the host's, named in the header.
     var detail: String {
         switch self {

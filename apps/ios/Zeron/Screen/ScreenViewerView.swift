@@ -12,7 +12,9 @@ struct ScreenViewerView: View {
 
     /// The mirrored monitor's number, when the host has another to show.
     private var mirroredDisplay: (number: Int, count: Int)? {
-        guard session.virtualDisplay == nil, session.displays.count > 1 else { return nil }
+        guard session.displayChoice == .mirror, session.virtualDisplay == nil, session.displays.count > 1 else {
+            return nil
+        }
         let index = session.displays.firstIndex { $0.id == session.requestedDisplayId } ?? 0
         return (index + 1, session.displays.count)
     }
@@ -139,11 +141,14 @@ struct ScreenViewerView: View {
                     keyboardVisible: keyboardVisible,
                     controlling: session.controlling,
                     inputMode: session.input.mode,
+                    displayMode: session.displayChoice,
+                    displayModes: session.displayChoices,
                     display: mirroredDisplay,
                     rowWhenShort: fold != nil,
                     onClose: close,
                     onToggleKeyboard: { keyboardVisible.toggle() },
                     onToggleInputMode: { session.input.mode = session.input.mode.other },
+                    onSelectDisplayMode: session.switchDisplayMode,
                     onNextDisplay: session.showNextDisplay
                 )
                 .screenPane(dockArea)

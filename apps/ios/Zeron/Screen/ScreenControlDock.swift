@@ -50,6 +50,12 @@ struct ScreenDockLayout {
     static let gap: CGFloat = 6
     static let padding: CGFloat = 4
 
+    /// How many buttons the dock panel holds: close, keyboard and input mode,
+    /// plus the display-mode menu and the monitor switcher when they apply.
+    static func buttonCount(hasDisplayModes: Bool, hasMonitorSwitcher: Bool) -> Int {
+        3 + (hasDisplayModes ? 1 : 0) + (hasMonitorSwitcher ? 1 : 0)
+    }
+
     var container: CGSize
     var placement: ScreenDockPlacement
     var buttons: Int
@@ -150,6 +156,10 @@ struct ScreenControlDock: View {
     /// Keyboard and input mode only mean something while controlling.
     var controlling: Bool
     var inputMode: ScreenInputMode
+    /// The active display mode, when the session has chosen one.
+    var displayMode: ScreenDisplayChoice?
+    /// Display modes the host supports; the switcher shows when more than one.
+    var displayModes: [ScreenDisplayChoice] = []
     /// The mirrored monitor's number and how many the host has, when there is
     /// another to switch to.
     var display: (number: Int, count: Int)?
@@ -158,6 +168,7 @@ struct ScreenControlDock: View {
     var onClose: () -> Void
     var onToggleKeyboard: () -> Void
     var onToggleInputMode: () -> Void
+    var onSelectDisplayMode: (ScreenDisplayChoice) -> Void = { _ in }
     var onNextDisplay: () -> Void
 
     @State private var placement = ScreenDockPreferences.placement()
@@ -168,12 +179,17 @@ struct ScreenControlDock: View {
 
     private static let space = "screen-control-dock"
 
+    private var showsDisplayModeMenu: Bool { displayModes.count > 1 }
+
     var body: some View {
         GeometryReader { proxy in
             let layout = ScreenDockLayout(
                 container: proxy.size,
                 placement: placement,
-                buttons: display == nil ? 3 : 4,
+                buttons: ScreenDockLayout.buttonCount(
+                    hasDisplayModes: showsDisplayModeMenu,
+                    hasMonitorSwitcher: display != nil
+                ),
                 rowWhenShort: rowWhenShort
             )
             let handleAt = dragLocation.map(layout.clamp) ?? layout.handleCenter
@@ -234,6 +250,25 @@ struct ScreenControlDock: View {
                     : "Switches to Trackpad: drag to move the cursor, tap to click."
             )
             .accessibilityIdentifier("screen-input-mode")
+
+            if showsDisplayModeMenu {
+                Menu {
+                    Picker("Display Mode", selection: Binding(
+                        get: { displayMode },
+                        set: { if let mode = $0 { onSelectDisplayMode(mode) } }
+                    )) {
+                        ForEach(displayModes, id: \.self) { mode in
+                            Label(mode.title, systemImage: mode.symbolName)
+                                .tag(Optional(mode))
+                        }
+                    }
+                } label: {
+                    icon("rectangle.on.rectangle")
+                        .foregroundStyle(.white)
+                }
+                .accessibilityLabel("Display Mode")
+                .accessibilityIdentifier("screen-display-mode")
+            }
 
             if let display {
                 Button(action: onNextDisplay) {

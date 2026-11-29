@@ -15,6 +15,22 @@ enum ScreenDisplayChoice: String, Equatable, CaseIterable {
     case mirrorFitted
     /// A display made for the share, the shape of the viewer's view.
     case newDisplay
+
+    var title: String {
+        switch self {
+        case .mirror: "Mirror"
+        case .mirrorFitted: "Mirror to fit"
+        case .newDisplay: "New display"
+        }
+    }
+
+    var symbolName: String {
+        switch self {
+        case .mirror: "display"
+        case .mirrorFitted: "aspectratio"
+        case .newDisplay: "plus.rectangle.on.rectangle"
+        }
+    }
 }
 
 /// What opening a share does about the choice.
@@ -40,10 +56,14 @@ enum ScreenDisplayPlan: Equatable {
         return canAsk ? .ask : .use(.mirror)
     }
 
-    /// What the prompt offers this host, in order. A fitted mirror only where
-    /// the host says it can point a monitor at a share's display.
+    /// What this host can do, in order. Hosts without virtual displays can only
+    /// mirror; headless hosts with virtual displays can only make a new display;
+    /// a fitted mirror is offered only where the host says it can point a
+    /// monitor at a share's display.
     static func choices(for listed: ListDisplaysResult?) -> [ScreenDisplayChoice] {
-        ScreenDisplayChoice.allCases.filter { $0 != .mirrorFitted || listed?.fittedMirror == true }
+        guard let listed, listed.virtualDisplays == true else { return [.mirror] }
+        guard listed.displays.contains(where: { $0.isVirtual != true }) else { return [.newDisplay] }
+        return ScreenDisplayChoice.allCases.filter { $0 != .mirrorFitted || listed.fittedMirror == true }
     }
 }
 

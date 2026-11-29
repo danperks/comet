@@ -73,8 +73,11 @@ final class ScreenShareSession: Identifiable {
     /// Waiting on the user to pick mirror, mirror fitted or new display; the
     /// viewer shows `ScreenDisplayPrompt` and answers with `chooseDisplay`.
     private(set) var choosingDisplay = false
-    /// What the prompt offers for this host (`ScreenDisplayPlan.choices`).
-    private(set) var displayChoices = ScreenDisplayChoice.allCases
+    /// What this host can do (`ScreenDisplayPlan.choices`).
+    private(set) var displayChoices: [ScreenDisplayChoice] = []
+    /// Decided once per share (or changed via `switchDisplayMode`), so a
+    /// reconnect or a display switch doesn't ask again.
+    private(set) var displayChoice: ScreenDisplayChoice?
     /// The display the host made for this share, while it is on one.
     private(set) var virtualDisplay: ScreenVirtualDisplay?
     private(set) var streamStats: ScreenStreamStats?
@@ -93,8 +96,6 @@ final class ScreenShareSession: Identifiable {
     @ObservationIgnored private var runTask: Task<Void, Never>?
     @ObservationIgnored private var activeRunID: UUID?
     @ObservationIgnored private var sessionId: String?
-    /// Decided once per share, so a reconnect or a display switch doesn't ask again.
-    @ObservationIgnored private var displayChoice: ScreenDisplayChoice?
     @ObservationIgnored private var displayAnswer: CheckedContinuation<ScreenDisplayChoice?, Never>?
     /// The view the picture has to fill, as the viewer last laid it out.
     @ObservationIgnored private var viewport: CGSize?
@@ -186,6 +187,35 @@ final class ScreenShareSession: Identifiable {
             status = "Switching screen…"
             await stop()
             requestedDisplayId = next
+            statsAccumulator.reset()
+            streamStats = nil
+            start()
+        }
+    }
+
+    static func canSwitchDisplayMode(
+        to mode: ScreenDisplayChoice,
+        from current: ScreenDisplayChoice?,
+        available: [ScreenDisplayChoice],
+        preview: Bool
+    ) -> Bool {
+        !preview && mode != current && available.contains(mode)
+    }
+
+    /// Switch between available display modes (`.mirror`, `.mirrorFitted`,
+    /// `.newDisplay`) on the fly during an active share.
+    func switchDisplayMode(_ mode: ScreenDisplayChoice) {
+        guard Self.canSwitchDisplayMode(
+            to: mode,
+            from: displayChoice,
+            available: displayChoices,
+            preview: preview
+        ) else { return }
+        displayChoice = mode
+        status = "Switching display…"
+        Task {
+            await stop()
+            sentViewport = nil
             statsAccumulator.reset()
             streamStats = nil
             start()

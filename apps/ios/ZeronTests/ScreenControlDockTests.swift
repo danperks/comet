@@ -143,4 +143,33 @@ final class ScreenControlDockTests: XCTestCase {
         XCTAssertEqual(ScreenDockPreferences.placement(in: defaults), placed)
         XCTAssertFalse(ScreenDockPreferences.expanded(in: defaults))
     }
+
+    func testButtonCountAccountsForDisplayModeAndMonitorSwitcher() {
+        XCTAssertEqual(ScreenDockLayout.buttonCount(hasDisplayModes: false, hasMonitorSwitcher: false), 3)
+        XCTAssertEqual(ScreenDockLayout.buttonCount(hasDisplayModes: true, hasMonitorSwitcher: false), 4)
+        XCTAssertEqual(ScreenDockLayout.buttonCount(hasDisplayModes: false, hasMonitorSwitcher: true), 4)
+        XCTAssertEqual(ScreenDockLayout.buttonCount(hasDisplayModes: true, hasMonitorSwitcher: true), 5)
+
+        let five = layout(.right, 0.5, buttons: 5)
+        let expectedLength = 5 * ScreenDockLayout.button + 2 * ScreenDockLayout.padding
+        XCTAssertEqual(five.panelSize.height, expectedLength)
+
+        // Five buttons still stay inside the safe area near every corner.
+        for (edge, fraction) in [(.left, 0), (.right, 1), (.top, 0), (.bottom, 1)] as [(ScreenDockEdge, CGFloat)] {
+            let dock = layout(edge, fraction, buttons: 5)
+            let panel = CGRect(
+                x: dock.panelCenter.x - dock.panelSize.width / 2,
+                y: dock.panelCenter.y - dock.panelSize.height / 2,
+                width: dock.panelSize.width,
+                height: dock.panelSize.height
+            )
+            XCTAssertTrue(CGRect(origin: .zero, size: portrait).contains(panel), "\(edge) \(fraction): \(panel)")
+        }
+
+        // On a short Duo trackpad strip, five buttons also fall back to a row.
+        var stripDock = layout(.right, 0.5, in: CGSize(width: 669, height: 113), buttons: 5)
+        stripDock.rowWhenShort = true
+        XCTAssertFalse(stripDock.stacksVertically)
+        XCTAssertEqual(stripDock.panelSize.width, expectedLength)
+    }
 }

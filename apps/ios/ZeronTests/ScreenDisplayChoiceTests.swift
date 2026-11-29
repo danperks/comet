@@ -147,4 +147,45 @@ final class ScreenDisplayChoiceTests: XCTestCase {
         XCTAssertEqual(params["width"] as? Int, 402)
         XCTAssertEqual(params["height"] as? Int, 781)
     }
+
+    func testChoicesReflectWhatTheHostCanActuallyDo() throws {
+        // No virtual displays or unknown host: mirror only.
+        let legacy = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted)}"#)
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: legacy), [.mirror])
+        let unsupported = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted),"virtualDisplays":false}"#)
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: unsupported), [.mirror])
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: nil), [.mirror])
+
+        // Headless or virtual-only host: new display only.
+        let none = try listed(#"{"displays":[],"capability":\#(headless),"virtualDisplays":true,"fittedMirror":true}"#)
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: none), [.newDisplay])
+        let onlyVirtual = try listed(#"{"displays":[\#(shareMade)],"capability":\#(granted),"virtualDisplays":true}"#)
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: onlyVirtual), [.newDisplay])
+    }
+
+    @MainActor
+    func testCanSwitchDisplayModeGuards() {
+        let all: [ScreenDisplayChoice] = [.mirror, .mirrorFitted, .newDisplay]
+        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: .mirror, available: all, preview: false))
+        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .mirrorFitted, from: .newDisplay, available: all, preview: false))
+        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .mirror, from: .mirrorFitted, available: all, preview: false))
+
+        // Same mode is a no-op.
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .mirror, from: .mirror, available: all, preview: false))
+        // Preview never switches.
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: .mirror, available: all, preview: true))
+        // Unavailable mode is rejected.
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .mirrorFitted, from: .mirror, available: [.mirror, .newDisplay], preview: false))
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: .mirror, available: [.mirror], preview: false))
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: nil, available: [], preview: false))
+    }
+
+    func testDisplayChoiceLabelsAndSymbols() {
+        XCTAssertEqual(ScreenDisplayChoice.mirror.title, "Mirror")
+        XCTAssertEqual(ScreenDisplayChoice.mirrorFitted.title, "Mirror to fit")
+        XCTAssertEqual(ScreenDisplayChoice.newDisplay.title, "New display")
+        let symbols = ScreenDisplayChoice.allCases.map(\.symbolName)
+        XCTAssertEqual(Set(symbols).count, ScreenDisplayChoice.allCases.count)
+        XCTAssertTrue(symbols.allSatisfy { !$0.isEmpty })
+    }
 }
