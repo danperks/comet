@@ -5,7 +5,7 @@
 use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, Mutex as StdMutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -15,14 +15,16 @@ use tokio::sync::{Mutex, broadcast, mpsc, watch};
 use tokio::task::JoinHandle;
 use zeron_capture::{
     CaptureConfig, CaptureError, CaptureEvent, CaptureStream, DisplayBounds, DisplayInfo,
-    EncodedVideoFrame, PixelFrame, RemoteDesktopCapture, ScreenCapturePermission, VideoConfig,
-    VirtualDisplay, VirtualDisplaySpec, available_displays, available_displays_blocking,
-    preflight_screen_capture_permission, provoke_permission_entry,
-    request_screen_capture_permission, virtual_displays_supported, wake_displays,
+    EncodedVideoFrame, PixelFrame, RemoteDesktopCapture, RunningAppsSnapshot,
+    ScreenCapturePermission, StagedWindow, VideoConfig, VirtualDisplay, VirtualDisplaySpec,
+    available_displays, available_displays_blocking, preflight_screen_capture_permission,
+    provoke_permission_entry, request_screen_capture_permission, virtual_displays_supported,
+    wake_displays,
 };
 use zeron_computer::{ComputerError, RemoteInput, RemoteModifiers};
 use zeron_proto::screen::{
-    CandidateKind, ListDisplaysResult, QuicOffer, ScreenCapability, ScreenDisplay,
+    CandidateKind, FocusScreenAppParams, FocusScreenAppResult, ListDisplaysResult,
+    ListScreenAppsResult, QuicOffer, ScreenApp, ScreenAppWindow, ScreenCapability, ScreenDisplay,
     ScreenPermission, ScreenRole, ScreenSnapshot, ScreenStart, ScreenViewport,
     ScreenVirtualDisplay, SessionDescription, SocketCandidate, encode_screen_sdp_relayed,
 };
@@ -49,6 +51,8 @@ pub struct ScreenHub {
     virtual_display_slot: Arc<Mutex<()>>,
     /// Where shares' displays come from, and how a monitor is pointed at one.
     displays: Arc<dyn DisplaySystem>,
+    /// Running-app discovery and single-window staging onto a virtual display.
+    stager: Arc<dyn WindowStager>,
     /// This engine's edge: when set, every share also waits in a relay room
     /// for viewers that cannot reach it directly.
     relay: RelaySlot,
@@ -91,6 +95,9 @@ struct LiveSession {
     _worker: JoinHandle<()>,
 }
 
+/// Saved original window state while staged onto a virtual display.
+pub(crate) type StagedWindowState = StagedWindow;
+
 /// The hub's end of a share's own display. The worker owns the display itself
 /// ([`VirtualScreen`]), so it is removed whichever way the session ends.
 struct VirtualShare {
@@ -100,6 +107,11 @@ struct VirtualShare {
     display_id: Arc<AtomicU32>,
     /// A host monitor mirrors the display ([`FittedMirror`]).
     fitted: bool,
+    /// Currently staged app window, shared with [`VirtualScreen`] so resizes
+    /// refit it and teardown restores it before the virtual display goes away.
+    staged: Arc<StdMutex<Option<StagedWindowState>>>,
+    /// Serializes stage/unstage/refit operations on this virtual display.
+    stage_lock: Arc<Mutex<()>>,
 }
 
 impl LiveSession {
@@ -675,6 +687,7 @@ impl ScreenHub {
             input_allowed,
             virtual_display_slot: Arc::default(),
             displays: Arc::new(SystemDisplays),
+            stager: Arc::new(SystemWindowStager),
             relay,
         }
     }
@@ -785,6 +798,185 @@ impl ScreenHub {
         Ok(wire_virtual_display(spec))
     }
 
+    /// Running GUI apps on this host, with whichever window is currently
+    /// staged onto `session_id` (or the active share) marked `staged: true`.
+    pub async fn list_apps(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<ListScreenAppsResult, CaptureError> {
+        let staged_target = {
+            let gate = self.inner.lock().await;
+            let live = match session_id {
+                Some(id) => gate.live().find(|live| live.session_id == id),
+                None => gate.share.as_ref().filter(|live| !live.ended()),
+            };
+            live.and_then(|live| live.virtual_display.as_ref())
+                .and_then(|share| {
+                    share
+                        .staged
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .as_ref()
+                        .map(|s| (s.pid, s.window_id))
+                })
+        };
+
+        let stager = self.stager.clone();
+        let snapshot = tokio::task::spawn_blocking(move || stager.list_apps())
+            .await
+            .map_err(|error| CaptureError::Worker(error.to_string()))??;
+
+        let apps = snapshot
+            .apps
+            .into_iter()
+            .map(|app| {
+                let app_matches = staged_target.is_some_and(|(spid, _)| spid == app.pid);
+                let staged_wid = staged_target.and_then(|(_, wid)| wid);
+                let windows = app
+                    .windows
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, win)| {
+                        let staged = app_matches
+                            && match staged_wid {
+                                Some(wid) => win.window_id == wid,
+                                None => idx == 0,
+                            };
+                        ScreenAppWindow {
+                            window_id: win.window_id,
+                            title: win.title,
+                            width: win.width,
+                            height: win.height,
+                            minimized: win.minimized,
+                            staged,
+                        }
+                    })
+                    .collect();
+                ScreenApp {
+                    pid: app.pid,
+                    bundle_id: app.bundle_id,
+                    name: app.name,
+                    active: app.active,
+                    icon_png: app.icon_png,
+                    windows,
+                }
+            })
+            .collect();
+
+        Ok(ListScreenAppsResult {
+            apps,
+            accessibility_granted: snapshot.accessibility_granted,
+        })
+    }
+
+    /// Stage one application window onto the live virtual-display share named
+    /// by `params.session_id`, or restore the currently staged window when
+    /// `params.pid` is `None`.
+    pub async fn focus_app(
+        &self,
+        params: FocusScreenAppParams,
+    ) -> Result<FocusScreenAppResult, CaptureError> {
+        let (display_id, staged_slot, stage_lock) = {
+            let gate = self.inner.lock().await;
+            let live = gate
+                .live()
+                .find(|live| live.session_id == params.session_id)
+                .ok_or_else(|| CaptureError::Capture("unknown screen session".into()))?;
+            let share = live.virtual_display.as_ref().ok_or_else(|| {
+                CaptureError::Capture("app mode requires a virtual-display screen share".into())
+            })?;
+            (
+                share.display_id.clone(),
+                share.staged.clone(),
+                share.stage_lock.clone(),
+            )
+        };
+
+        let _stage_guard = stage_lock.lock().await;
+
+        let Some(pid) = params.pid else {
+            let previous = staged_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(prev) = previous {
+                let stager = self.stager.clone();
+                tokio::task::spawn_blocking(move || stager.restore_window(&prev))
+                    .await
+                    .map_err(|error| CaptureError::Worker(error.to_string()))??;
+            }
+            return Ok(FocusScreenAppResult {
+                staged: false,
+                pid: None,
+                window_id: None,
+                title: None,
+                app_name: None,
+            });
+        };
+
+        let existing = staged_slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let is_same_request = existing.as_ref().is_some_and(|prev| {
+            prev.pid == pid && (params.window_id.is_none() || params.window_id == prev.window_id)
+        });
+
+        let preserved_original = if is_same_request {
+            existing
+        } else {
+            let previous = staged_slot
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            if let Some(prev) = previous {
+                let stager = self.stager.clone();
+                tokio::task::spawn_blocking(move || stager.restore_window(&prev))
+                    .await
+                    .map_err(|error| CaptureError::Worker(error.to_string()))??;
+            }
+            None
+        };
+
+        let target_display = display_id.load(Ordering::Acquire);
+        let stager = self.stager.clone();
+        let requested_wid = params.window_id;
+        let mut next = tokio::task::spawn_blocking(move || {
+            stager.stage_window(pid, requested_wid, target_display)
+        })
+        .await
+        .map_err(|error| CaptureError::Worker(error.to_string()))??;
+
+        if let Some(prev) = preserved_original {
+            let same_window = prev.window_id.is_none()
+                || next.window_id.is_none()
+                || prev.window_id == next.window_id;
+            if same_window {
+                // Preserve the original pre-staging Mac frame and minimized state.
+                next.original_x = prev.original_x;
+                next.original_y = prev.original_y;
+                next.original_width = prev.original_width;
+                next.original_height = prev.original_height;
+                next.was_minimized = prev.was_minimized;
+            } else {
+                // `window_id: None` resolved to a different window of the same app;
+                // restore the old window so it is not left on the virtual display.
+                let stager = self.stager.clone();
+                let _ = tokio::task::spawn_blocking(move || stager.restore_window(&prev)).await;
+            }
+        }
+
+        let result = FocusScreenAppResult {
+            staged: true,
+            pid: Some(next.pid),
+            window_id: next.window_id,
+            title: next.title.clone(),
+            app_name: next.app_name.clone(),
+        };
+        *staged_slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(next);
+        Ok(result)
+    }
+
     /// Starts (or joins) the role's session. With a `viewport`, a share gets a
     /// display made to fit that view instead of mirroring `display_id`; hosts
     /// that cannot make one mirror as if it had not been asked, and the reply
@@ -830,6 +1022,7 @@ impl ScreenHub {
                         spec,
                         physical,
                         self.displays.clone(),
+                        self.stager.clone(),
                         self.virtual_display_slot.clone(),
                     )
                     .await?,
@@ -1116,6 +1309,52 @@ impl VirtualShare {
             changed
         });
     }
+
+    #[allow(dead_code)]
+    fn display_id(&self) -> u32 {
+        self.display_id.load(Ordering::Acquire)
+    }
+}
+
+/// Host running-app inspection and single-window staging onto a virtual
+/// display. Every call may block (AppKit / Accessibility IPC); callers run
+/// them off the async executor.
+pub(crate) trait WindowStager: Send + Sync + 'static {
+    fn list_apps(&self) -> Result<RunningAppsSnapshot, CaptureError>;
+    fn stage_window(
+        &self,
+        pid: i32,
+        window_id: Option<u32>,
+        display_id: u32,
+    ) -> Result<StagedWindow, CaptureError>;
+    fn refit_window(&self, staged: &StagedWindow, display_id: u32) -> Result<(), CaptureError>;
+    fn restore_window(&self, staged: &StagedWindow) -> Result<(), CaptureError>;
+}
+
+/// This machine's `zeron_capture` app-window backend.
+struct SystemWindowStager;
+
+impl WindowStager for SystemWindowStager {
+    fn list_apps(&self) -> Result<RunningAppsSnapshot, CaptureError> {
+        zeron_capture::list_running_apps()
+    }
+
+    fn stage_window(
+        &self,
+        pid: i32,
+        window_id: Option<u32>,
+        display_id: u32,
+    ) -> Result<StagedWindow, CaptureError> {
+        zeron_capture::stage_window_on_display(pid, window_id, display_id)
+    }
+
+    fn refit_window(&self, staged: &StagedWindow, display_id: u32) -> Result<(), CaptureError> {
+        zeron_capture::refit_staged_window(staged, display_id)
+    }
+
+    fn restore_window(&self, staged: &StagedWindow) -> Result<(), CaptureError> {
+        zeron_capture::restore_staged_window(staged)
+    }
 }
 
 /// How long a new display may take to reach `ScreenCaptureKit`'s list after
@@ -1261,6 +1500,9 @@ struct VirtualScreen {
     wanted_tx: watch::Sender<VirtualDisplaySpec>,
     display_id: Arc<AtomicU32>,
     displays: Arc<dyn DisplaySystem>,
+    stager: Arc<dyn WindowStager>,
+    staged: Arc<StdMutex<Option<StagedWindowState>>>,
+    stage_lock: Arc<Mutex<()>>,
     /// Declared last: released only once `display` has been dropped.
     _slot: tokio::sync::OwnedMutexGuard<()>,
 }
@@ -1272,6 +1514,7 @@ impl VirtualScreen {
         spec: VirtualDisplaySpec,
         physical: Option<u32>,
         displays: Arc<dyn DisplaySystem>,
+        stager: Arc<dyn WindowStager>,
         slot: Arc<Mutex<()>>,
     ) -> Result<Self, CaptureError> {
         let slot = slot.lock_owned().await;
@@ -1289,6 +1532,9 @@ impl VirtualScreen {
             wanted,
             wanted_tx,
             displays,
+            stager,
+            staged: Arc::new(StdMutex::new(None)),
+            stage_lock: Arc::new(Mutex::new(())),
             _slot: slot,
         };
         if let Err(err) = screen.attach_mirror().await {
@@ -1303,6 +1549,8 @@ impl VirtualScreen {
             wanted: self.wanted_tx.clone(),
             display_id: self.display_id.clone(),
             fitted: self.mirror.is_some(),
+            staged: self.staged.clone(),
+            stage_lock: self.stage_lock.clone(),
         }
     }
 
@@ -1317,15 +1565,48 @@ impl VirtualScreen {
     /// Swaps the display for one of `spec`. There is no resizing a virtual
     /// display in place, so the old one goes first and the new one has a new
     /// id; a monitor mirroring the old one is reverted first and pointed at
-    /// the new one after. On failure the session must end.
+    /// the new one after, and any staged window is refitted onto the new
+    /// display. On failure the session must end.
     async fn replace(&mut self, spec: VirtualDisplaySpec) -> Result<(), CaptureError> {
         self.detach_mirror().await;
         let display = make_virtual_display(&self.displays, self.display.take(), spec).await?;
-        self.display_id
-            .store(display.display_id(), Ordering::Release);
+        let new_id = display.display_id();
+        self.display_id.store(new_id, Ordering::Release);
         self.display = Some(display);
         self.spec = spec;
-        self.attach_mirror().await
+        self.attach_mirror().await?;
+        self.refit_staged(new_id).await;
+        Ok(())
+    }
+
+    async fn refit_staged(&mut self, display_id: u32) {
+        let _guard = self.stage_lock.lock().await;
+        let staged = self
+            .staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        let Some(staged) = staged else {
+            return;
+        };
+        let stager = self.stager.clone();
+        match tokio::task::spawn_blocking(move || stager.refit_window(&staged, display_id)).await {
+            Ok(Ok(())) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    display_id,
+                    error = %err,
+                    "screen share: failed to refit staged window onto resized display"
+                );
+            }
+            Err(err) => {
+                tracing::warn!(
+                    display_id,
+                    error = %err,
+                    "screen share: staged window refit worker failed"
+                );
+            }
+        }
     }
 
     /// Points the monitor, if this share has one, at the current display.
@@ -1358,16 +1639,50 @@ impl VirtualScreen {
         }
     }
 
-    /// Reverts the monitor, then removes the display, without parking an
-    /// executor thread on either.
+    /// Restores any staged window, reverts the monitor, then removes the
+    /// display, without parking an executor thread on any of them.
     async fn remove(mut self) {
+        let staged = self
+            .staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        let stager = self.stager.clone();
         let mirror = self.mirror.take();
         let display = self.display.take();
         let _ = tokio::task::spawn_blocking(move || {
+            if let Some(staged) = staged
+                && let Err(err) = stager.restore_window(&staged)
+            {
+                tracing::warn!(
+                    pid = staged.pid,
+                    error = %err,
+                    "screen share: failed to restore staged window on stop"
+                );
+            }
             drop(mirror);
             drop(display);
         })
         .await;
+    }
+}
+
+impl Drop for VirtualScreen {
+    fn drop(&mut self) {
+        let staged = self
+            .staged
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .take();
+        if let Some(staged) = staged
+            && let Err(err) = self.stager.restore_window(&staged)
+        {
+            tracing::warn!(
+                pid = staged.pid,
+                error = %err,
+                "screen share: failed to restore staged window on drop"
+            );
+        }
     }
 }
 
@@ -2729,6 +3044,8 @@ mod tests {
             wanted,
             display_id: Arc::new(AtomicU32::new(display_id)),
             fitted: false,
+            staged: Arc::new(StdMutex::new(None)),
+            stage_lock: Arc::new(Mutex::new(())),
         });
         wanted_rx
     }
@@ -2830,15 +3147,512 @@ mod tests {
         (fake.clone(), Arc::new(FakeHandle(fake)))
     }
 
+    #[derive(Clone, Debug, PartialEq)]
+    enum StageStep {
+        Stage {
+            pid: i32,
+            window_id: Option<u32>,
+            display_id: u32,
+        },
+        Refit {
+            pid: i32,
+            window_id: Option<u32>,
+            display_id: u32,
+        },
+        Restore {
+            pid: i32,
+            window_id: Option<u32>,
+            x: f64,
+            y: f64,
+            width: f64,
+            height: f64,
+            was_minimized: bool,
+        },
+    }
+
+    struct FakeStager {
+        steps: StdMutex<Vec<StageStep>>,
+        /// Optional shared event log with [`FakeDisplays`] to assert cross-system ordering.
+        shared_log: Option<Arc<StdMutex<Vec<String>>>>,
+        /// Per-(pid, requested_wid) frame returned on each stage call; a second
+        /// stage on the same window simulates reading the virtual-display frame.
+        stage_count: StdMutex<HashMap<i32, usize>>,
+        apps: StdMutex<RunningAppsSnapshot>,
+    }
+
+    impl FakeStager {
+        fn new(shared_log: Option<Arc<StdMutex<Vec<String>>>>) -> Self {
+            Self {
+                steps: StdMutex::new(Vec::new()),
+                shared_log,
+                stage_count: StdMutex::new(HashMap::new()),
+                apps: StdMutex::new(RunningAppsSnapshot {
+                    accessibility_granted: true,
+                    apps: vec![
+                        zeron_capture::RunningApp {
+                            pid: 10,
+                            bundle_id: Some("com.apple.Safari".into()),
+                            name: "Safari".into(),
+                            active: true,
+                            icon_png: Some("cG5n".into()),
+                            windows: vec![
+                                zeron_capture::AppWindow {
+                                    window_id: 101,
+                                    title: "Docs".into(),
+                                    width: 1200.0,
+                                    height: 800.0,
+                                    minimized: false,
+                                },
+                                zeron_capture::AppWindow {
+                                    window_id: 102,
+                                    title: "Settings".into(),
+                                    width: 600.0,
+                                    height: 500.0,
+                                    minimized: true,
+                                },
+                            ],
+                        },
+                        zeron_capture::RunningApp {
+                            pid: 20,
+                            bundle_id: Some("com.apple.Terminal".into()),
+                            name: "Terminal".into(),
+                            active: false,
+                            icon_png: None,
+                            windows: vec![zeron_capture::AppWindow {
+                                window_id: 201,
+                                title: "zsh".into(),
+                                width: 900.0,
+                                height: 600.0,
+                                minimized: false,
+                            }],
+                        },
+                    ],
+                }),
+            }
+        }
+
+        fn steps(&self) -> Vec<StageStep> {
+            self.steps.lock().unwrap().clone()
+        }
+    }
+
+    struct FakeStagerHandle(Arc<FakeStager>);
+
+    impl WindowStager for FakeStagerHandle {
+        fn list_apps(&self) -> Result<RunningAppsSnapshot, CaptureError> {
+            Ok(self.0.apps.lock().unwrap().clone())
+        }
+
+        fn stage_window(
+            &self,
+            pid: i32,
+            window_id: Option<u32>,
+            display_id: u32,
+        ) -> Result<StagedWindow, CaptureError> {
+            self.0.steps.lock().unwrap().push(StageStep::Stage {
+                pid,
+                window_id,
+                display_id,
+            });
+            let mut counts = self.0.stage_count.lock().unwrap();
+            let count = counts.entry(pid).or_insert(0);
+            *count += 1;
+            let seen_before = *count > 1;
+            let resolved_wid = window_id.unwrap_or((pid as u32) * 10 + 1);
+            // First time staged: original Mac monitor frame. Subsequent times:
+            // simulates the window already sitting on the virtual display, so
+            // re-focus must preserve the original Mac frame instead of this one!
+            let (x, y, w, h, was_minimized) = if seen_before {
+                (2000.0, 28.0, 640.0, 1216.0, false)
+            } else {
+                (
+                    f64::from(pid) * 10.0,
+                    50.0,
+                    1200.0,
+                    800.0,
+                    resolved_wid == 102,
+                )
+            };
+            Ok(StagedWindow {
+                pid,
+                window_id: Some(resolved_wid),
+                title: Some(format!("Win-{resolved_wid}")),
+                app_name: Some(format!("App-{pid}")),
+                original_x: x,
+                original_y: y,
+                original_width: w,
+                original_height: h,
+                was_minimized,
+            })
+        }
+
+        fn refit_window(
+            &self,
+            staged: &StagedWindow,
+            display_id: u32,
+        ) -> Result<(), CaptureError> {
+            self.0.steps.lock().unwrap().push(StageStep::Refit {
+                pid: staged.pid,
+                window_id: staged.window_id,
+                display_id,
+            });
+            if let Some(log) = &self.0.shared_log {
+                log.lock()
+                    .unwrap()
+                    .push(format!("refit:{}:{display_id}", staged.pid));
+            }
+            Ok(())
+        }
+
+        fn restore_window(&self, staged: &StagedWindow) -> Result<(), CaptureError> {
+            self.0.steps.lock().unwrap().push(StageStep::Restore {
+                pid: staged.pid,
+                window_id: staged.window_id,
+                x: staged.original_x,
+                y: staged.original_y,
+                width: staged.original_width,
+                height: staged.original_height,
+                was_minimized: staged.was_minimized,
+            });
+            if let Some(log) = &self.0.shared_log {
+                log.lock().unwrap().push(format!("restore:{}", staged.pid));
+            }
+            Ok(())
+        }
+    }
+
+    fn fake_stager(
+        shared_log: Option<Arc<StdMutex<Vec<String>>>>,
+    ) -> (Arc<FakeStager>, Arc<dyn WindowStager>) {
+        let fake = Arc::new(FakeStager::new(shared_log));
+        (fake.clone(), Arc::new(FakeStagerHandle(fake)))
+    }
+
+    fn hub_with_stager(stager: Arc<dyn WindowStager>) -> ScreenHub {
+        let mut hub = ScreenHub::new();
+        hub.stager = stager;
+        hub
+    }
+
+    #[tokio::test]
+    async fn app_mode_switch_restores_previous_and_marks_staged_window() {
+        let (fake, stager) = fake_stager(None);
+        let hub = hub_with_stager(stager);
+        let (_stop, _pixels) = park_session(&hub, ScreenRole::Share, "s1").await;
+        let _wanted = park_virtual_display(&hub, VirtualDisplaySpec::for_view(402, 781), 77).await;
+
+        // Stage Safari window 101.
+        let first = hub
+            .focus_app(FocusScreenAppParams {
+                session_id: "s1".into(),
+                pid: Some(10),
+                window_id: Some(101),
+            })
+            .await
+            .expect("stage Safari");
+        assert_eq!(
+            first,
+            FocusScreenAppResult {
+                staged: true,
+                pid: Some(10),
+                window_id: Some(101),
+                title: Some("Win-101".into()),
+                app_name: Some("App-10".into()),
+            }
+        );
+
+        // ListScreenApps marks Safari window 101 as staged and all others false.
+        let listed = hub.list_apps(Some("s1")).await.expect("list apps");
+        assert!(listed.accessibility_granted);
+        assert!(listed.apps[0].windows[0].staged);
+        assert!(!listed.apps[0].windows[1].staged);
+        assert!(!listed.apps[1].windows[0].staged);
+
+        // Switching to Terminal restores Safari first, then stages Terminal.
+        let second = hub
+            .focus_app(FocusScreenAppParams {
+                session_id: "s1".into(),
+                pid: Some(20),
+                window_id: Some(201),
+            })
+            .await
+            .expect("stage Terminal");
+        assert_eq!(second.pid, Some(20));
+        assert_eq!(second.window_id, Some(201));
+
+        assert_eq!(
+            fake.steps(),
+            vec![
+                StageStep::Stage {
+                    pid: 10,
+                    window_id: Some(101),
+                    display_id: 77,
+                },
+                StageStep::Restore {
+                    pid: 10,
+                    window_id: Some(101),
+                    x: 100.0,
+                    y: 50.0,
+                    width: 1200.0,
+                    height: 800.0,
+                    was_minimized: false,
+                },
+                StageStep::Stage {
+                    pid: 20,
+                    window_id: Some(201),
+                    display_id: 77,
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn app_mode_refocus_preserves_original_frame_and_pid_none_unstages() {
+        let (fake, stager) = fake_stager(None);
+        let hub = hub_with_stager(stager);
+        let (_stop, _pixels) = park_session(&hub, ScreenRole::Share, "s1").await;
+        let _wanted = park_virtual_display(&hub, VirtualDisplaySpec::for_view(402, 781), 88).await;
+
+        // Stage minimized Safari window 102: original Mac frame is (100, 50, 1200, 800, minimized=true).
+        hub.focus_app(FocusScreenAppParams {
+            session_id: "s1".into(),
+            pid: Some(10),
+            window_id: Some(102),
+        })
+        .await
+        .expect("initial stage");
+
+        // Re-focusing the same window does NOT restore it first and MUST keep the
+        // original Mac frame (not the virtual display frame returned on the 2nd stage).
+        hub.focus_app(FocusScreenAppParams {
+            session_id: "s1".into(),
+            pid: Some(10),
+            window_id: Some(102),
+        })
+        .await
+        .expect("re-focus same window");
+
+        // Unstaging with pid: None restores the preserved original Mac frame!
+        let unstaged = hub
+            .focus_app(FocusScreenAppParams {
+                session_id: "s1".into(),
+                pid: None,
+                window_id: None,
+            })
+            .await
+            .expect("unstage");
+        assert_eq!(
+            unstaged,
+            FocusScreenAppResult {
+                staged: false,
+                pid: None,
+                window_id: None,
+                title: None,
+                app_name: None,
+            }
+        );
+
+        assert_eq!(
+            fake.steps(),
+            vec![
+                StageStep::Stage {
+                    pid: 10,
+                    window_id: Some(102),
+                    display_id: 88,
+                },
+                StageStep::Stage {
+                    pid: 10,
+                    window_id: Some(102),
+                    display_id: 88,
+                },
+                StageStep::Restore {
+                    pid: 10,
+                    window_id: Some(102),
+                    x: 100.0,
+                    y: 50.0,
+                    width: 1200.0,
+                    height: 800.0,
+                    was_minimized: true,
+                },
+            ]
+        );
+
+        // Unstaging again when nothing is staged is a clean no-op.
+        let noop = hub
+            .focus_app(FocusScreenAppParams {
+                session_id: "s1".into(),
+                pid: None,
+                window_id: None,
+            })
+            .await
+            .expect("noop unstage");
+        assert!(!noop.staged);
+        assert_eq!(fake.steps().len(), 3);
+    }
+
+    #[tokio::test]
+    async fn app_mode_requires_virtual_display_session() {
+        let (_, stager) = fake_stager(None);
+        let hub = hub_with_stager(stager);
+        let (_stop, _pixels) = park_session(&hub, ScreenRole::Share, "mirrored").await;
+
+        let err = hub
+            .focus_app(FocusScreenAppParams {
+                session_id: "mirrored".into(),
+                pid: Some(10),
+                window_id: None,
+            })
+            .await
+            .expect_err("mirrored share cannot stage app windows");
+        assert!(err.to_string().contains("virtual-display"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn virtual_screen_resize_refits_and_stop_or_drop_restores_before_display_removal() {
+        let timeline: Arc<StdMutex<Vec<String>>> = Arc::default();
+
+        struct LoggedDisplays {
+            next_id: AtomicU32,
+            log: Arc<StdMutex<Vec<String>>>,
+        }
+        struct LoggedDisplay {
+            id: u32,
+            log: Arc<StdMutex<Vec<String>>>,
+        }
+        impl MadeDisplay for LoggedDisplay {
+            fn display_id(&self) -> u32 {
+                self.id
+            }
+        }
+        impl Drop for LoggedDisplay {
+            fn drop(&mut self) {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("remove_display:{}", self.id));
+            }
+        }
+        impl DisplaySystem for LoggedDisplays {
+            fn create(
+                &self,
+                _spec: VirtualDisplaySpec,
+            ) -> Result<Box<dyn MadeDisplay>, CaptureError> {
+                let id = 200 + self.next_id.fetch_add(1, Ordering::AcqRel);
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("create_display:{id}"));
+                Ok(Box::new(LoggedDisplay {
+                    id,
+                    log: self.log.clone(),
+                }))
+            }
+            fn capturable(&self, _display_id: u32) -> bool {
+                true
+            }
+            fn mirror_target(&self, _requested: Option<u32>) -> Option<u32> {
+                None
+            }
+            fn mirror(&self, _physical: u32, _onto: u32) -> Result<(), CaptureError> {
+                Ok(())
+            }
+            fn unmirror(&self, _physical: u32) -> Result<(), CaptureError> {
+                Ok(())
+            }
+        }
+
+        let displays: Arc<dyn DisplaySystem> = Arc::new(LoggedDisplays {
+            next_id: AtomicU32::new(0),
+            log: timeline.clone(),
+        });
+        let (fake_stager_inner, stager) = fake_stager(Some(timeline.clone()));
+
+        // Case 1: resize triggers refit, and explicit remove() restores BEFORE dropping display.
+        let mut screen = VirtualScreen::create(
+            VirtualDisplaySpec::for_view(402, 781),
+            None,
+            displays.clone(),
+            stager.clone(),
+            Arc::default(),
+        )
+        .await
+        .expect("create");
+        let share = screen.share();
+        *share.staged.lock().unwrap() = Some(StagedWindow {
+            pid: 10,
+            window_id: Some(101),
+            title: Some("Docs".into()),
+            app_name: Some("Safari".into()),
+            original_x: 100.0,
+            original_y: 50.0,
+            original_width: 1200.0,
+            original_height: 800.0,
+            was_minimized: false,
+        });
+
+        screen
+            .replace(VirtualDisplaySpec::for_view(750, 381))
+            .await
+            .expect("resize");
+        assert_eq!(screen.display_id(), 201);
+
+        screen.remove().await;
+
+        assert_eq!(
+            *timeline.lock().unwrap(),
+            vec![
+                "create_display:200",
+                "remove_display:200",
+                "create_display:201",
+                "refit:10:201",
+                "restore:10",
+                "remove_display:201",
+            ]
+        );
+        assert_eq!(fake_stager_inner.steps().len(), 2);
+
+        // Case 2: Drop (e.g. task abort / engine shutdown) also restores BEFORE dropping display.
+        timeline.lock().unwrap().clear();
+        let screen2 = VirtualScreen::create(
+            VirtualDisplaySpec::for_view(402, 781),
+            None,
+            displays,
+            stager,
+            Arc::default(),
+        )
+        .await
+        .expect("create 2");
+        let share2 = screen2.share();
+        *share2.staged.lock().unwrap() = Some(StagedWindow {
+            pid: 20,
+            window_id: Some(201),
+            title: Some("zsh".into()),
+            app_name: Some("Terminal".into()),
+            original_x: 200.0,
+            original_y: 60.0,
+            original_width: 900.0,
+            original_height: 600.0,
+            was_minimized: false,
+        });
+        drop(screen2);
+
+        assert_eq!(
+            *timeline.lock().unwrap(),
+            vec!["create_display:202", "restore:20", "remove_display:202"]
+        );
+    }
+
     #[tokio::test]
     async fn a_fitted_mirror_follows_its_display_and_reverts_before_it_goes() {
         use DisplayStep::{Create, Mirror, Remove, Unmirror};
         let (fake, displays) = fake_displays();
+        let (_, stager) = fake_stager(None);
         let portrait = VirtualDisplaySpec::for_view(402, 781);
         let mut screen = VirtualScreen::create(
             portrait,
             Some(FakeDisplays::MONITOR),
             displays,
+            stager,
             Arc::default(),
         )
         .await
@@ -2887,10 +3701,12 @@ mod tests {
     async fn a_dropped_fitted_mirror_reverts_before_its_display_goes() {
         use DisplayStep::{Remove, Unmirror};
         let (fake, displays) = fake_displays();
+        let (_, stager) = fake_stager(None);
         let screen = VirtualScreen::create(
             VirtualDisplaySpec::for_view(402, 781),
             Some(7),
             displays,
+            stager,
             Arc::default(),
         )
         .await
@@ -2905,11 +3721,13 @@ mod tests {
     async fn a_refused_mirror_leaves_the_monitor_its_own() {
         use DisplayStep::{Create, Mirror, Remove, Unmirror};
         let (fake, displays) = fake_displays();
+        let (_, stager) = fake_stager(None);
         fake.refuse_mirror.store(true, Ordering::Release);
         let made = VirtualScreen::create(
             VirtualDisplaySpec::for_view(402, 781),
             Some(FakeDisplays::MONITOR),
             displays.clone(),
+            stager.clone(),
             Arc::default(),
         )
         .await;
@@ -2933,6 +3751,7 @@ mod tests {
             VirtualDisplaySpec::for_view(402, 781),
             Some(FakeDisplays::MONITOR),
             displays,
+            stager,
             Arc::default(),
         )
         .await
@@ -2960,10 +3779,12 @@ mod tests {
     #[tokio::test]
     async fn a_new_display_never_touches_the_monitor() {
         let (fake, displays) = fake_displays();
+        let (_, stager) = fake_stager(None);
         let mut screen = VirtualScreen::create(
             VirtualDisplaySpec::for_view(402, 781),
             None,
             displays,
+            stager,
             Arc::default(),
         )
         .await

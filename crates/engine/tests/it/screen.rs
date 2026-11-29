@@ -172,6 +172,8 @@ async fn the_host_opt_in_is_off_by_default_and_persists() {
     for method in [
         methods::GET_SCREEN_CAPABILITY,
         methods::LIST_DISPLAYS,
+        methods::LIST_SCREEN_APPS,
+        methods::FOCUS_SCREEN_APP,
         methods::START_SCREEN_SHARE,
         methods::START_SCREEN_PREVIEW,
         methods::CAPTURE_SCREEN_FRAME,
@@ -215,6 +217,45 @@ async fn the_host_opt_in_is_off_by_default_and_persists() {
         .expect("turn off");
     assert!(!off.allow_remote);
     assert!(!core.screen.sharing_allowed());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn screen_app_mode_rpcs_route_through_engine() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let core = assemble(&tmp.path().join("data"));
+    let rpc = client(&core);
+    allow(&rpc).await;
+
+    #[cfg(target_os = "macos")]
+    {
+        let listed: zeron_proto::screen::ListScreenAppsResult = rpc
+            .call_as(methods::LIST_SCREEN_APPS, json!({}))
+            .await
+            .expect("ListScreenApps");
+        for app in &listed.apps {
+            assert!(app.pid > 0);
+            assert!(!app.name.is_empty());
+        }
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let err = rpc
+            .call(methods::LIST_SCREEN_APPS, json!({}))
+            .await
+            .expect_err("unsupported off macOS");
+        assert!(err.to_string().contains("unsupported"), "{err}");
+    }
+
+    let err = rpc
+        .call(
+            methods::FOCUS_SCREEN_APP,
+            json!({ "sessionId": "no-such-session", "pid": 1 }),
+        )
+        .await
+        .expect_err("unknown session must fail");
+    assert!(err.to_string().contains("unknown screen session"), "{err}");
+
+    core.shutdown().await;
 }
 
 /// A fake host speaking the TCP fallback: `COMETSCR` + u32 token length +

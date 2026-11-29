@@ -40,6 +40,9 @@ use videotoolbox::{
 };
 
 use super::desktop_coordinates::DesktopGeometry;
+pub(super) use super::macos_app_windows::{
+    list_running_apps, refit_staged_window, restore_staged_window, stage_window_on_display,
+};
 pub(super) use super::macos_display_mirror::{
     mirror_display, mirror_target_display, mirrored_display, unmirror_display,
 };

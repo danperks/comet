@@ -1,5 +1,6 @@
 use tokio::sync::{mpsc, watch};
 
+use super::app_windows::{RunningAppsSnapshot, StagedWindow};
 use super::pixels::PixelFrame;
 use super::virtual_display::VirtualDisplaySpec;
 use super::{
@@ -84,6 +85,26 @@ pub(super) const fn unmirror_display(_physical: u32) -> Result<()> {
 
 pub(super) const fn mirrored_display(_physical: u32) -> Option<u32> {
     None
+}
+
+pub(super) fn list_running_apps() -> Result<RunningAppsSnapshot> {
+    Err(CaptureError::Unsupported)
+}
+
+pub(super) fn stage_window_on_display(
+    _pid: i32,
+    _window_id: Option<u32>,
+    _display_id: u32,
+) -> Result<StagedWindow> {
+    Err(CaptureError::Unsupported)
+}
+
+pub(super) fn refit_staged_window(_staged: &StagedWindow, _display_id: u32) -> Result<()> {
+    Err(CaptureError::Unsupported)
+}
+
+pub(super) fn restore_staged_window(_staged: &StagedWindow) -> Result<()> {
+    Err(CaptureError::Unsupported)
 }
 
 /// Never constructed: no platform here has virtual displays.

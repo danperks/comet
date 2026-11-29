@@ -8,11 +8,14 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::sync::{mpsc, watch};
 
+mod app_windows;
 mod decode;
 mod desktop_coordinates;
 mod display_mirror;
 #[cfg(target_os = "macos")]
 mod macos;
+#[cfg(target_os = "macos")]
+mod macos_app_windows;
 #[cfg(target_os = "macos")]
 mod macos_display_mirror;
 #[cfg(target_os = "macos")]
@@ -736,6 +739,10 @@ fn still_output_size(points_width: f64, points_height: f64, max_edge: u32) -> (u
     )
 }
 
+pub use app_windows::{
+    AppWindow, RunningApp, RunningAppsSnapshot, StagedWindow, list_running_apps,
+    refit_staged_window, restore_staged_window, stage_window_on_display,
+};
 pub use decode::{DecodedVideoFrame, VideoDecoder, annex_b_to_avcc};
 pub use desktop_coordinates::DesktopGeometry;
 pub use display_mirror::{

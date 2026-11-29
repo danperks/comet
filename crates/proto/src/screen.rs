@@ -28,6 +28,13 @@ pub mod methods {
     /// "unknown method", which a viewer that only calls this for a share
     /// started with a [`super::ScreenViewport`] never sees.
     pub const RESIZE_SCREEN_DISPLAY: &str = "ResizeScreenDisplay";
+    /// Running GUI apps and their windows on the host, with the currently
+    /// staged window (if any) marked. Relay-forwardable.
+    pub const LIST_SCREEN_APPS: &str = "ListScreenApps";
+    /// Stage a single app window onto the active virtual-display share, or
+    /// restore the currently staged window when `pid` is absent.
+    /// Relay-forwardable.
+    pub const FOCUS_SCREEN_APP: &str = "FocusScreenApp";
     pub const START_SCREEN_PREVIEW: &str = "StartScreenPreview";
     pub const STOP_SCREEN_PREVIEW: &str = "StopScreenPreview";
     /// One decodable still (keyframe + parameter sets), no session left
@@ -229,6 +236,82 @@ pub struct ScreenVirtualDisplay {
 pub struct ResizeScreenDisplay {
     pub session_id: String,
     pub viewport: ScreenViewport,
+}
+
+/// `ListScreenApps` params. When `session_id` names a live virtual-display
+/// share, the currently staged window (if any) is marked `staged: true`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListScreenAppsParams {
+    #[serde(default)]
+    pub session_id: Option<String>,
+}
+
+/// `ListScreenApps` reply: running regular GUI apps on the host and whether
+/// Accessibility permission is granted for window staging.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ListScreenAppsResult {
+    pub apps: Vec<ScreenApp>,
+    pub accessibility_granted: bool,
+}
+
+/// One running GUI application on the host.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenApp {
+    pub pid: i32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bundle_id: Option<String>,
+    pub name: String,
+    pub active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub icon_png: Option<String>,
+    #[serde(default)]
+    pub windows: Vec<ScreenAppWindow>,
+}
+
+/// One standard window belonging to a [`ScreenApp`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ScreenAppWindow {
+    pub window_id: u32,
+    pub title: String,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub minimized: bool,
+    #[serde(default)]
+    pub staged: bool,
+}
+
+/// `FocusScreenApp` params. With `pid: Some(pid)`, stage that app's window
+/// (or its primary standard window when `window_id` is omitted) onto the
+/// session's virtual display. With `pid: None`, restore any staged window.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusScreenAppParams {
+    pub session_id: String,
+    #[serde(default)]
+    pub pid: Option<i32>,
+    #[serde(default)]
+    pub window_id: Option<u32>,
+}
+
+/// `FocusScreenApp` reply describing the staged window, or `staged: false`
+/// after unstaging.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FocusScreenAppResult {
+    pub staged: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pid: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub app_name: Option<String>,
 }
 
 /// One still frame grabbed on page open, carried on its own.
@@ -924,5 +1007,100 @@ mod tests {
             serde_json::json!({ "allowRemote": true })
         );
         assert!(SHARING_OFF_ERROR.starts_with(SHARING_OFF_MARKER));
+    }
+
+    #[test]
+    fn screen_app_mode_messages_serde_camel_case() {
+        assert_eq!(methods::LIST_SCREEN_APPS, "ListScreenApps");
+        assert_eq!(methods::FOCUS_SCREEN_APP, "FocusScreenApp");
+
+        let empty_params: ListScreenAppsParams = serde_json::from_str("{}").expect("empty");
+        assert_eq!(empty_params.session_id, None);
+        let with_session: ListScreenAppsParams =
+            serde_json::from_value(serde_json::json!({ "sessionId": "s1" })).expect("session");
+        assert_eq!(with_session.session_id.as_deref(), Some("s1"));
+
+        let listed = ListScreenAppsResult {
+            apps: vec![
+                ScreenApp {
+                    pid: 42,
+                    bundle_id: Some("com.apple.Safari".into()),
+                    name: "Safari".into(),
+                    active: true,
+                    icon_png: Some("iVBORw==".into()),
+                    windows: vec![ScreenAppWindow {
+                        window_id: 9001,
+                        title: "Docs".into(),
+                        width: 1200.0,
+                        height: 800.0,
+                        minimized: false,
+                        staged: true,
+                    }],
+                },
+                ScreenApp {
+                    pid: 43,
+                    bundle_id: None,
+                    name: "Helper".into(),
+                    active: false,
+                    icon_png: None,
+                    windows: Vec::new(),
+                },
+            ],
+            accessibility_granted: true,
+        };
+        let json = serde_json::to_value(&listed).expect("json");
+        assert_eq!(json["accessibilityGranted"], true);
+        assert_eq!(json["apps"][0]["bundleId"], "com.apple.Safari");
+        assert_eq!(json["apps"][0]["iconPng"], "iVBORw==");
+        assert_eq!(json["apps"][0]["windows"][0]["windowId"], 9001);
+        assert_eq!(json["apps"][0]["windows"][0]["staged"], true);
+        assert!(json["apps"][1].get("bundleId").is_none());
+        assert!(json["apps"][1].get("iconPng").is_none());
+        let back: ListScreenAppsResult = serde_json::from_value(json).expect("de");
+        assert_eq!(back, listed);
+
+        let focus_params = FocusScreenAppParams {
+            session_id: "s1".into(),
+            pid: Some(42),
+            window_id: Some(9001),
+        };
+        let json = serde_json::to_value(&focus_params).expect("json");
+        assert_eq!(
+            json,
+            serde_json::json!({ "sessionId": "s1", "pid": 42, "windowId": 9001 })
+        );
+        let back: FocusScreenAppParams = serde_json::from_value(json).expect("de");
+        assert_eq!(back, focus_params);
+
+        let unstage_params: FocusScreenAppParams =
+            serde_json::from_value(serde_json::json!({ "sessionId": "s1" })).expect("unstage");
+        assert_eq!(unstage_params.pid, None);
+        assert_eq!(unstage_params.window_id, None);
+
+        let staged_reply = FocusScreenAppResult {
+            staged: true,
+            pid: Some(42),
+            window_id: Some(9001),
+            title: Some("Docs".into()),
+            app_name: Some("Safari".into()),
+        };
+        let json = serde_json::to_value(&staged_reply).expect("json");
+        assert_eq!(json["staged"], true);
+        assert_eq!(json["windowId"], 9001);
+        assert_eq!(json["appName"], "Safari");
+        let back: FocusScreenAppResult = serde_json::from_value(json).expect("de");
+        assert_eq!(back, staged_reply);
+
+        let unstaged_reply = FocusScreenAppResult {
+            staged: false,
+            pid: None,
+            window_id: None,
+            title: None,
+            app_name: None,
+        };
+        let json = serde_json::to_value(&unstaged_reply).expect("json");
+        assert_eq!(json, serde_json::json!({ "staged": false }));
+        let back: FocusScreenAppResult = serde_json::from_value(json).expect("de");
+        assert_eq!(back, unstaged_reply);
     }
 }

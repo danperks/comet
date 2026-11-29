@@ -38,10 +38,11 @@ use futures::stream::{self, BoxStream, StreamExt};
 use serde::Deserialize;
 use zeron_capture::CaptureError;
 use zeron_proto::screen::{
-    IceCandidate, ListDisplaysResult, ResizeScreenDisplay, SHARING_OFF_ERROR, ScreenAnswer,
-    ScreenCapability, ScreenIce, ScreenInput, ScreenInputBatch, ScreenOffer, ScreenPointerButton,
-    ScreenRole, ScreenShareSettings, ScreenSnapshot, ScreenStart, ScreenViewFeedback,
-    ScreenViewport, ScreenVirtualDisplay, SessionDescription, methods,
+    FocusScreenAppParams, FocusScreenAppResult, IceCandidate, ListDisplaysResult,
+    ListScreenAppsParams, ListScreenAppsResult, ResizeScreenDisplay, SHARING_OFF_ERROR,
+    ScreenAnswer, ScreenCapability, ScreenIce, ScreenInput, ScreenInputBatch, ScreenOffer,
+    ScreenPointerButton, ScreenRole, ScreenShareSettings, ScreenSnapshot, ScreenStart,
+    ScreenViewFeedback, ScreenViewport, ScreenVirtualDisplay, SessionDescription, methods,
 };
 use zeron_rpc::{RpcError, RpcReply, RpcService, parse_params};
 
@@ -189,6 +190,22 @@ impl ScreenService {
             .await
     }
 
+    /// See [`ScreenHub::list_apps`].
+    pub async fn list_apps(
+        &self,
+        session_id: Option<&str>,
+    ) -> Result<ListScreenAppsResult, CaptureError> {
+        self.hub.list_apps(session_id).await
+    }
+
+    /// See [`ScreenHub::focus_app`].
+    pub async fn focus_app(
+        &self,
+        params: FocusScreenAppParams,
+    ) -> Result<FocusScreenAppResult, CaptureError> {
+        self.hub.focus_app(params).await
+    }
+
     pub async fn stop(&self, role: ScreenRole, session_id: Option<&str>) {
         self.hub.stop(role, session_id).await;
     }
@@ -292,6 +309,8 @@ pub fn handles(method: &str) -> bool {
             | methods::START_SCREEN_SHARE
             | methods::STOP_SCREEN_SHARE
             | methods::RESIZE_SCREEN_DISPLAY
+            | methods::LIST_SCREEN_APPS
+            | methods::FOCUS_SCREEN_APP
             | methods::START_SCREEN_PREVIEW
             | methods::STOP_SCREEN_PREVIEW
             | methods::CAPTURE_SCREEN_FRAME
@@ -319,6 +338,8 @@ pub fn forwardable(method: &str) -> bool {
             | methods::START_SCREEN_SHARE
             | methods::STOP_SCREEN_SHARE
             | methods::RESIZE_SCREEN_DISPLAY
+            | methods::LIST_SCREEN_APPS
+            | methods::FOCUS_SCREEN_APP
             | methods::START_SCREEN_PREVIEW
             | methods::STOP_SCREEN_PREVIEW
             | methods::CAPTURE_SCREEN_FRAME
@@ -338,6 +359,8 @@ fn needs_opt_in(method: &str) -> bool {
             | methods::LIST_DISPLAYS
             | methods::START_SCREEN_SHARE
             | methods::RESIZE_SCREEN_DISPLAY
+            | methods::LIST_SCREEN_APPS
+            | methods::FOCUS_SCREEN_APP
             | methods::START_SCREEN_PREVIEW
             | methods::CAPTURE_SCREEN_FRAME
     )
@@ -442,6 +465,19 @@ pub async fn handle_rpc(
                 .await
                 .map_err(capture_rpc_error)?;
             RpcReply::value(&display)
+        }
+        methods::LIST_SCREEN_APPS => {
+            let p: ListScreenAppsParams = parse_lenient(params)?;
+            let listed = svc
+                .list_apps(p.session_id.as_deref())
+                .await
+                .map_err(capture_rpc_error)?;
+            RpcReply::value(&listed)
+        }
+        methods::FOCUS_SCREEN_APP => {
+            let p: FocusScreenAppParams = parse_params(params)?;
+            let focused = svc.focus_app(p).await.map_err(capture_rpc_error)?;
+            RpcReply::value(&focused)
         }
         methods::STOP_SCREEN_SHARE | methods::STOP_SCREEN_PREVIEW => {
             let role = if method == methods::STOP_SCREEN_SHARE {
@@ -679,12 +715,14 @@ fn view_json(view: &ViewSession, status: &ViewStatus) -> serde_json::Value {
 mod tests {
     use super::*;
 
-    const ALL: [&str; 18] = [
+    const ALL: [&str; 20] = [
         methods::GET_SCREEN_CAPABILITY,
         methods::LIST_DISPLAYS,
         methods::START_SCREEN_SHARE,
         methods::STOP_SCREEN_SHARE,
         methods::RESIZE_SCREEN_DISPLAY,
+        methods::LIST_SCREEN_APPS,
+        methods::FOCUS_SCREEN_APP,
         methods::START_SCREEN_PREVIEW,
         methods::STOP_SCREEN_PREVIEW,
         methods::CAPTURE_SCREEN_FRAME,
@@ -727,6 +765,8 @@ mod tests {
         assert!(forwardable(methods::CAPTURE_SCREEN_FRAME));
         assert!(forwardable(methods::START_SCREEN_SHARE));
         assert!(forwardable(methods::RESIZE_SCREEN_DISPLAY));
+        assert!(forwardable(methods::LIST_SCREEN_APPS));
+        assert!(forwardable(methods::FOCUS_SCREEN_APP));
         assert!(forwardable(methods::SCREEN_ICE));
     }
 
@@ -770,6 +810,23 @@ mod tests {
         assert!(err.contains("unknown screen session"), "{err}");
     }
 
+    #[tokio::test]
+    async fn focusing_an_unknown_screen_share_fails() {
+        let svc = ScreenService::with_store(ScreenShareStore::in_memory(ScreenShareSettings {
+            allow_remote: true,
+        }));
+        let reply = handle_rpc(
+            &svc,
+            methods::FOCUS_SCREEN_APP,
+            serde_json::json!({ "sessionId": "gone", "pid": 42 }),
+        )
+        .await;
+        let Err(RpcError::Failed(err)) = reply else {
+            panic!("focusing with no session must fail");
+        };
+        assert!(err.contains("unknown screen session"), "{err}");
+    }
+
     #[test]
     fn settings_default_off_and_persist() {
         let dir = tempfile::tempdir().unwrap();
@@ -794,6 +851,8 @@ mod tests {
             methods::LIST_DISPLAYS,
             methods::START_SCREEN_SHARE,
             methods::RESIZE_SCREEN_DISPLAY,
+            methods::LIST_SCREEN_APPS,
+            methods::FOCUS_SCREEN_APP,
             methods::START_SCREEN_PREVIEW,
             methods::CAPTURE_SCREEN_FRAME,
         ] {
