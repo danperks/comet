@@ -7,7 +7,7 @@ protocol AppRouter: AnyObject {
     func presentNewSession(prompt: String?)
     func showSettings()
     func showSearch()
-    func openBrowser(url: URL?, deviceId: String?)
+    func openBrowser(url: URL?, deviceId: String?, scopeKey: String?)
 }
 
 /// The app's shell: Zeron mobile with a sidebar. The sidebar is the phone's
@@ -354,9 +354,9 @@ final class SplitRootController: UISplitViewController, UISplitViewControllerDel
         sidebar.focusSearch()
     }
 
-    func openBrowser(url: URL?, deviceId: String?) {
-        guard !isCollapsed else { return tabs.openBrowser(url: url, deviceId: deviceId) }
-        let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId)
+    func openBrowser(url: URL?, deviceId: String?, scopeKey: String?) {
+        guard !isCollapsed else { return tabs.openBrowser(url: url, deviceId: deviceId, scopeKey: scopeKey) }
+        let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId, scopeKey: scopeKey)
         browser.modalPresentationStyle = .fullScreen
         var presenter: UIViewController = self
         while let next = presenter.presentedViewController, !next.isBeingDismissed {

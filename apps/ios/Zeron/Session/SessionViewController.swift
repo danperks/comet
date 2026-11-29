@@ -166,9 +166,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         list.onOpenProxiedURL = { [weak self] url, deviceId in
             guard let self else { return }
             if let router = self.router {
-                router.openBrowser(url: url, deviceId: deviceId)
+                router.openBrowser(url: url, deviceId: deviceId, scopeKey: self.chatId)
             } else {
-                let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId)
+                let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId, scopeKey: self.chatId)
                 browser.modalPresentationStyle = .fullScreen
                 self.present(browser, animated: true)
             }
@@ -526,9 +526,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     func openBrowser() {
         let deviceId = app.onlineProxyHost(forChatId: chatId)?.id
         if let router {
-            router.openBrowser(url: nil, deviceId: deviceId)
+            router.openBrowser(url: nil, deviceId: deviceId, scopeKey: chatId)
         } else {
-            let browser = ProxiedBrowserViewController(app: app, url: nil, initialDeviceId: deviceId)
+            let browser = ProxiedBrowserViewController(app: app, url: nil, initialDeviceId: deviceId, scopeKey: chatId)
             browser.modalPresentationStyle = .fullScreen
             present(browser, animated: true)
         }

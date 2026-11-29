@@ -1025,9 +1025,9 @@ class SessionsViewController: SessionListController {
             UIAction(title: "Browser", image: UIImage(systemName: "globe")) { [weak self] _ in
                 guard let self else { return }
                 if let router = self.router {
-                    router.openBrowser(url: nil, deviceId: nil)
+                    router.openBrowser(url: nil, deviceId: nil, scopeKey: "global")
                 } else {
-                    let browser = ProxiedBrowserViewController(app: self.app, url: nil, initialDeviceId: nil)
+                    let browser = ProxiedBrowserViewController(app: self.app, url: nil, initialDeviceId: nil, scopeKey: "global")
                     browser.modalPresentationStyle = .fullScreen
                     self.present(browser, animated: true)
                 }

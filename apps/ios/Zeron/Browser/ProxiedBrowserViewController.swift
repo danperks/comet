@@ -11,6 +11,8 @@ import WebKit
 /// Direct browsing.
 final class ProxiedBrowserViewController: UIViewController {
     private let app: AppModel
+    private let scopeKey: String?
+    private let sessionStore: ProxiedBrowserSessionStore
     /// Retained directly so `deinit` can release the proxy lease synchronously
     /// even if the controller is torn down without `viewDidDisappear`.
     private nonisolated(unsafe) var proxyClient: CoreClient?
@@ -32,8 +34,6 @@ final class ProxiedBrowserViewController: UIViewController {
 
     private var scrollChrome = ProxiedBrowserScrollChrome()
     private var isChromeCollapsed = false
-    private var isApplyingInsets = false
-    private var hasAppliedInitialWebInset = false
     private var lastAppliedTopLayout: ProxiedBrowserTopLayout?
 
     private static let autoCookieSyncTimeoutNanoseconds: UInt64 = 3_000_000_000
@@ -49,6 +49,7 @@ final class ProxiedBrowserViewController: UIViewController {
     private let urlContainer = UIView()
     private let urlField = UITextField()
     private let hostPill = UIButton(type: .system)
+    private let collapseButton = UIButton(type: .system)
     private let progressView = UIProgressView(progressViewStyle: .bar)
 
     private var topChromeTopConstraint: NSLayoutConstraint?
@@ -90,17 +91,33 @@ final class ProxiedBrowserViewController: UIViewController {
 
     // MARK: Lifecycle
 
-    init(app: AppModel, url: URL? = nil, initialDeviceId: String? = nil) {
+    init(
+        app: AppModel,
+        url: URL? = nil,
+        initialDeviceId: String? = nil,
+        scopeKey: String? = nil,
+        sessionStore: ProxiedBrowserSessionStore = ProxiedBrowserSessionStore()
+    ) {
         self.app = app
-        self.pendingURL = url
-        self.currentURL = url
-        if let initialDeviceId {
-            self.selectedDeviceId = initialDeviceId
-        } else {
-            self.selectedDeviceId = app.browserProxyDevices.first?.id
-        }
+        self.scopeKey = scopeKey
+        self.sessionStore = sessionStore
+        let launch = sessionStore.resolveLaunchState(
+            explicitURL: url,
+            explicitDeviceId: initialDeviceId,
+            defaultDeviceId: app.browserProxyDevices.first?.id,
+            scopeKey: scopeKey
+        )
+        self.pendingURL = launch.url
+        self.currentURL = launch.url
+        self.selectedDeviceId = launch.deviceId
         super.init(nibName: nil, bundle: nil)
         modalPresentationStyle = .fullScreen
+        if let explicitURL = url, ProxiedBrowserURL.isHTTP(explicitURL) {
+            sessionStore.save(
+                ProxiedBrowserSession(url: explicitURL.absoluteString, deviceId: launch.deviceId),
+                scopeKey: scopeKey
+            )
+        }
     }
 
     required init?(coder: NSCoder) { fatalError() }
@@ -132,7 +149,6 @@ final class ProxiedBrowserViewController: UIViewController {
 
         registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (self: Self, _) in
             self.updateTopChromeLayout()
-            self.updateWebViewInsets()
         }
 
         if let pendingURL {
@@ -154,13 +170,11 @@ final class ProxiedBrowserViewController: UIViewController {
     override func viewSafeAreaInsetsDidChange() {
         super.viewSafeAreaInsetsDidChange()
         updateTopChromeLayout()
-        updateWebViewInsets()
     }
 
     override func viewDidLayoutSubviews() {
         super.viewDidLayoutSubviews()
         updateTopChromeLayout()
-        updateWebViewInsets()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -203,7 +217,7 @@ final class ProxiedBrowserViewController: UIViewController {
         urlField.textColor = Palette.text
         urlField.tintColor = Palette.accent
         urlField.backgroundColor = .clear
-        urlField.placeholder = "localhost:3000 or URL"
+        urlField.placeholder = "Search or enter URL"
         urlField.keyboardType = .URL
         urlField.autocapitalizationType = .none
         urlField.autocorrectionType = .no
@@ -224,6 +238,19 @@ final class ProxiedBrowserViewController: UIViewController {
         hostPill.setContentCompressionResistancePriority(.required, for: .horizontal)
         hostPill.translatesAutoresizingMaskIntoConstraints = false
 
+        var collapseConfig = UIButton.Configuration.plain()
+        collapseConfig.image = UIImage(systemName: "chevron.up", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
+        collapseConfig.baseForegroundColor = Palette.secondary
+        collapseConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
+        collapseButton.configuration = collapseConfig
+        collapseButton.accessibilityLabel = "Collapse address bar"
+        collapseButton.accessibilityIdentifier = "browser-collapse-bar"
+        collapseButton.translatesAutoresizingMaskIntoConstraints = false
+        collapseButton.addAction(UIAction { [weak self] _ in
+            self?.urlField.resignFirstResponder()
+            self?.setChromeCollapsed(true, animated: true)
+        }, for: .touchUpInside)
+
         progressView.progressTintColor = Palette.accent
         progressView.trackTintColor = .clear
         progressView.isHidden = true
@@ -232,6 +259,7 @@ final class ProxiedBrowserViewController: UIViewController {
         topChrome.contentView.addSubview(closeButton)
         topChrome.contentView.addSubview(urlContainer)
         topChrome.contentView.addSubview(hostPill)
+        topChrome.contentView.addSubview(collapseButton)
         topChrome.contentView.addSubview(progressView)
 
         NSLayoutConstraint.activate([
@@ -250,9 +278,14 @@ final class ProxiedBrowserViewController: UIViewController {
             urlContainer.heightAnchor.constraint(equalToConstant: 32),
 
             hostPill.leadingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: 6),
-            hostPill.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -7),
             hostPill.centerYAnchor.constraint(equalTo: topChrome.contentView.centerYAnchor),
             hostPill.heightAnchor.constraint(equalToConstant: 30),
+
+            collapseButton.leadingAnchor.constraint(equalTo: hostPill.trailingAnchor, constant: 4),
+            collapseButton.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -6),
+            collapseButton.centerYAnchor.constraint(equalTo: topChrome.contentView.centerYAnchor),
+            collapseButton.widthAnchor.constraint(equalToConstant: 32),
+            collapseButton.heightAnchor.constraint(equalToConstant: 32),
 
             progressView.leadingAnchor.constraint(equalTo: topChrome.contentView.leadingAnchor, constant: 22),
             progressView.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -22),
@@ -523,9 +556,9 @@ final class ProxiedBrowserViewController: UIViewController {
 
         NSLayoutConstraint.activate([
             webContainer.topAnchor.constraint(equalTo: view.topAnchor),
-            webContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            webContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            webContainer.leadingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.leadingAnchor),
+            webContainer.trailingAnchor.constraint(equalTo: view.safeAreaLayoutGuide.trailingAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor),
 
             topTop,
             topLeading,
@@ -569,33 +602,6 @@ final class ProxiedBrowserViewController: UIViewController {
         topChromeTrailingConstraint?.constant = -layout.expandedTrailingOffset
         collapsedPillTopConstraint?.constant = layout.collapsedTopOffset
         collapsedPillMaxWidthConstraint?.constant = layout.collapsedMaxWidth
-    }
-
-    private func updateWebViewInsets() {
-        guard let scrollView = webView?.scrollView else { return }
-        let topBarOffset = topChromeTopConstraint?.constant ?? max(view.safeAreaInsets.top, 8)
-        let errorExtra: CGFloat = errorBanner.isHidden ? 0 : (errorBanner.bounds.height + 6)
-        let topInset = topBarOffset + Self.topBarHeight + 8 + errorExtra
-        let bottomInset = view.safeAreaInsets.bottom + Self.bottomBarHeight + Self.bottomBarMargin + 8
-        let newInset = UIEdgeInsets(
-            top: topInset,
-            left: view.safeAreaInsets.left,
-            bottom: bottomInset,
-            right: view.safeAreaInsets.right
-        )
-        guard scrollView.contentInset != newInset else { return }
-
-        let oldTopInset = scrollView.contentInset.top
-        let wasAtTop = !hasAppliedInitialWebInset || abs(scrollView.contentOffset.y + oldTopInset) <= 2
-
-        isApplyingInsets = true
-        scrollView.contentInset = newInset
-        scrollView.verticalScrollIndicatorInsets = UIEdgeInsets(top: newInset.top, left: 0, bottom: newInset.bottom, right: 0)
-        if wasAtTop {
-            scrollView.contentOffset = CGPoint(x: scrollView.contentOffset.x, y: -newInset.top)
-        }
-        hasAppliedInitialWebInset = true
-        isApplyingInsets = false
     }
 
     private func setChromeCollapsed(_ collapsed: Bool, animated: Bool) {
@@ -905,6 +911,9 @@ final class ProxiedBrowserViewController: UIViewController {
         guard newDeviceId != selectedDeviceId else { return }
         let urlToReload = activeURL()
         selectedDeviceId = newDeviceId
+        if let urlToReload {
+            persistSession(url: urlToReload)
+        }
         updateHostPill()
         updateEmptyState()
         hideErrorBanner()
@@ -988,6 +997,9 @@ final class ProxiedBrowserViewController: UIViewController {
         wv.isOpaque = true
         wv.underPageBackgroundColor = nil
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.contentInset = .zero
+        wv.scrollView.verticalScrollIndicatorInsets = .zero
+        wv.scrollView.horizontalScrollIndicatorInsets = .zero
         wv.scrollView.delegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
 
@@ -1000,11 +1012,9 @@ final class ProxiedBrowserViewController: UIViewController {
         ])
 
         webView = wv
-        hasAppliedInitialWebInset = false
         scrollChrome.reset()
         applyChromeCollapsed(false, animated: false)
         observeWebView(wv)
-        updateWebViewInsets()
         updateCollapsedPillContent()
         updateEmptyState()
         updateToolbarButtons()
@@ -1048,6 +1058,7 @@ final class ProxiedBrowserViewController: UIViewController {
                     if !self.urlField.isFirstResponder {
                         self.urlField.text = url.absoluteString
                     }
+                    self.persistSession(url: url)
                     self.updateCollapsedPillContent()
                     self.updateEmptyState()
                     self.updateToolbarButtons()
@@ -1067,6 +1078,7 @@ final class ProxiedBrowserViewController: UIViewController {
         if !urlField.isFirstResponder {
             urlField.text = url.absoluteString
         }
+        persistSession(url: url)
         hideErrorBanner()
         setChromeCollapsed(false, animated: true)
         updateCollapsedPillContent()
@@ -1233,8 +1245,6 @@ final class ProxiedBrowserViewController: UIViewController {
         errorBannerHeightConstraint?.isActive = false
         UIView.animate(withDuration: 0.2) {
             self.view.layoutIfNeeded()
-        } completion: { _ in
-            self.updateWebViewInsets()
         }
     }
 
@@ -1244,13 +1254,19 @@ final class ProxiedBrowserViewController: UIViewController {
         errorBannerHeightConstraint?.isActive = true
         UIView.animate(withDuration: 0.2) {
             self.view.layoutIfNeeded()
-        } completion: { _ in
-            self.updateWebViewInsets()
         }
     }
 
     private func activeURL() -> URL? {
         webView?.url ?? currentURL ?? pendingURL
+    }
+
+    private func persistSession(url: URL) {
+        guard ProxiedBrowserURL.isHTTP(url) else { return }
+        sessionStore.save(
+            ProxiedBrowserSession(url: url.absoluteString, deviceId: selectedDeviceId),
+            scopeKey: scopeKey
+        )
     }
 
     private func updateToolbarButtons() {
@@ -1291,12 +1307,13 @@ extension ProxiedBrowserViewController: UITextFieldDelegate {
 
     func textFieldShouldReturn(_ textField: UITextField) -> Bool {
         textField.resignFirstResponder()
-        guard let raw = textField.text, let url = ProxiedBrowserURL.normalizeInput(raw) else {
+        guard let raw = textField.text, let url = ProxiedBrowserChrome.resolveAddressBarInput(raw) else {
             return true
         }
         if selectedDeviceId != nil, !proxyRunning {
             pendingURL = url
             currentURL = url
+            persistSession(url: url)
             configureForSelectedHost(urlToLoad: url)
         } else {
             load(url)
@@ -1343,8 +1360,17 @@ extension ProxiedBrowserViewController: WKNavigationDelegate {
         hideErrorBanner()
     }
 
+    func webView(_ webView: WKWebView, didCommit navigation: WKNavigation!) {
+        if let url = webView.url {
+            persistSession(url: url)
+        }
+    }
+
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         hideErrorBanner()
+        if let url = webView.url {
+            persistSession(url: url)
+        }
         updateCollapsedPillContent()
         updateToolbarButtons()
         fetchFavicon(for: webView)
@@ -1380,7 +1406,9 @@ extension ProxiedBrowserViewController: WKNavigationDelegate {
 
 extension ProxiedBrowserViewController: UIScrollViewDelegate {
     func scrollViewDidScroll(_ scrollView: UIScrollView) {
-        guard scrollView === webView?.scrollView, !isApplyingInsets else { return }
+        guard scrollView === webView?.scrollView,
+              scrollView.isDragging || scrollView.isDecelerating
+        else { return }
         let shouldCollapse = scrollChrome.didScroll(
             offsetY: scrollView.contentOffset.y,
             contentHeight: scrollView.contentSize.height,

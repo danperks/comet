@@ -377,7 +377,8 @@ final class ProxiedBrowserTests: XCTestCase {
         XCTAssertTrue(scroll(295))  // +35 -> collapsed
         XCTAssertFalse(scroll(-55)) // within topRevealMargin (-60 + 8 = -52)
 
-        // Short page never collapses.
+        // Short page never auto-collapses via scroll, while an explicit manual
+        // collapse (e.g. on a 100vh SPA) is preserved until expanded.
         chrome.reset()
         XCTAssertFalse(chrome.didScroll(
             offsetY: 10,
@@ -388,5 +389,146 @@ final class ProxiedBrowserTests: XCTestCase {
             isEditingURL: false,
             isShowingError: false
         ))
+        chrome.setCollapsed(true)
+        XCTAssertTrue(chrome.didScroll(
+            offsetY: 10,
+            contentHeight: 600,
+            boundsHeight: 800,
+            topInset: 0,
+            bottomInset: 0,
+            isEditingURL: false,
+            isShowingError: false
+        ))
+        // Editing URL still forces expansion even on a short page.
+        XCTAssertFalse(chrome.didScroll(
+            offsetY: 10,
+            contentHeight: 600,
+            boundsHeight: 800,
+            topInset: 0,
+            bottomInset: 0,
+            isEditingURL: true,
+            isShowingError: false
+        ))
+    }
+
+    func testAddressBarResolvesURLsAndRoutesSearchTermsToGoogle() {
+        // Explicit schemes, localhost, IPs, host:port, and dot hostnames stay direct URLs.
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("https://atlas.int-x.ai/queue")?.absoluteString, "https://atlas.int-x.ai/queue")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("  http://example.com/a  ")?.absoluteString, "http://example.com/a")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("localhost")?.absoluteString, "http://localhost")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("localhost:3000/api")?.absoluteString, "http://localhost:3000/api")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("127.0.0.1:8080/health")?.absoluteString, "http://127.0.0.1:8080/health")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("100.64.1.2")?.absoluteString, "http://100.64.1.2")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("192.168.1.10/login")?.absoluteString, "http://192.168.1.10/login")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("10.0.0.5")?.absoluteString, "http://10.0.0.5")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("1.1.1.1")?.absoluteString, "https://1.1.1.1")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("::1")?.absoluteString, "http://[::1]")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("::1/test")?.absoluteString, "http://[::1]/test")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("[::1]:5173/app")?.absoluteString, "http://[::1]:5173/app")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("dev-box:3000/status")?.absoluteString, "http://dev-box:3000/status")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("myapp.local")?.absoluteString, "http://myapp.local")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("app.localhost")?.absoluteString, "http://app.localhost")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("atlas.int-x.ai/queue")?.absoluteString, "https://atlas.int-x.ai/queue")
+        XCTAssertEqual(ProxiedBrowserChrome.resolveAddressBarInput("example.com")?.absoluteString, "https://example.com")
+
+        // Search terms (spaces or bare words without `.` / `:port` / `localhost`) route to Google Search.
+        XCTAssertEqual(
+            ProxiedBrowserChrome.resolveAddressBarInput("weather")?.absoluteString,
+            "https://www.google.com/search?q=weather"
+        )
+        XCTAssertEqual(
+            ProxiedBrowserChrome.resolveAddressBarInput("swift uikit")?.absoluteString,
+            "https://www.google.com/search?q=swift%20uikit"
+        )
+        XCTAssertEqual(
+            ProxiedBrowserChrome.resolveAddressBarInput("  c++ & swift=2+2  ")?.absoluteString,
+            "https://www.google.com/search?q=c%2B%2B%20%26%20swift%3D2%2B2"
+        )
+        XCTAssertEqual(
+            ProxiedBrowserChrome.resolveAddressBarInput("std::vector")?.absoluteString,
+            "https://www.google.com/search?q=std%3A%3Avector"
+        )
+        XCTAssertEqual(
+            ProxiedBrowserChrome.resolveAddressBarInput("...")?.absoluteString,
+            "https://www.google.com/search?q=..."
+        )
+        XCTAssertNil(ProxiedBrowserChrome.resolveAddressBarInput("   "))
+    }
+
+    func testSessionStorePersistsPerScopeAndResolvesLaunchState() throws {
+        let suiteName = "zeron.tests.browser.session.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+        let store = ProxiedBrowserSessionStore(defaults: defaults)
+
+        // Initially empty; nil/blank scope keys are ignored.
+        XCTAssertNil(store.load(scopeKey: "chat-1"))
+        store.save(ProxiedBrowserSession(url: "https://example.com", deviceId: "mac-1"), scopeKey: nil)
+        store.save(ProxiedBrowserSession(url: "https://example.com", deviceId: "mac-1"), scopeKey: "   ")
+        XCTAssertNil(store.load(scopeKey: nil))
+
+        // Persist distinct sessions per chat / global scope.
+        let chatSession = ProxiedBrowserSession(url: "https://atlas.int-x.ai/queue", deviceId: "cursor-laptop")
+        let globalSession = ProxiedBrowserSession(url: "https://news.ycombinator.com", deviceId: nil)
+        store.save(chatSession, scopeKey: "chat-1")
+        store.save(globalSession, scopeKey: "global")
+
+        XCTAssertEqual(store.load(scopeKey: "chat-1"), chatSession)
+        XCTAssertEqual(store.load(scopeKey: "global"), globalSession)
+        XCTAssertNil(store.load(scopeKey: "chat-2"))
+
+        // Reopening with url == nil restores saved URL and matching/saved deviceId.
+        let restoredChat = store.resolveLaunchState(
+            explicitURL: nil,
+            explicitDeviceId: "cursor-laptop",
+            defaultDeviceId: "other-host",
+            scopeKey: "chat-1"
+        )
+        XCTAssertEqual(restoredChat.url?.absoluteString, "https://atlas.int-x.ai/queue")
+        XCTAssertEqual(restoredChat.deviceId, "cursor-laptop")
+
+        // Reopening with url == nil and no explicit deviceId preserves saved Direct (nil) without falling back to default.
+        let restoredDirect = store.resolveLaunchState(
+            explicitURL: nil,
+            explicitDeviceId: nil,
+            defaultDeviceId: "cursor-laptop",
+            scopeKey: "global"
+        )
+        XCTAssertEqual(restoredDirect.url?.absoluteString, "https://news.ycombinator.com")
+        XCTAssertNil(restoredDirect.deviceId)
+
+        // Reopening with url == nil and no explicit deviceId restores saved proxy deviceId.
+        let restoredSavedHost = store.resolveLaunchState(
+            explicitURL: nil,
+            explicitDeviceId: nil,
+            defaultDeviceId: "other-host",
+            scopeKey: "chat-1"
+        )
+        XCTAssertEqual(restoredSavedHost.url?.absoluteString, "https://atlas.int-x.ai/queue")
+        XCTAssertEqual(restoredSavedHost.deviceId, "cursor-laptop")
+
+        // Reopening with explicit URL overrides saved session URL.
+        let explicit = try XCTUnwrap(URL(string: "http://localhost:3000"))
+        let overrideState = store.resolveLaunchState(
+            explicitURL: explicit,
+            explicitDeviceId: "dan-srv",
+            defaultDeviceId: "cursor-laptop",
+            scopeKey: "chat-1"
+        )
+        XCTAssertEqual(overrideState.url, explicit)
+        XCTAssertEqual(overrideState.deviceId, "dan-srv")
+
+        // Scope with no saved session starts empty with fallback host.
+        let fresh = store.resolveLaunchState(
+            explicitURL: nil,
+            explicitDeviceId: nil,
+            defaultDeviceId: "cursor-laptop",
+            scopeKey: "chat-2"
+        )
+        XCTAssertNil(fresh.url)
+        XCTAssertEqual(fresh.deviceId, "cursor-laptop")
+
+        store.clear(scopeKey: "chat-1")
+        XCTAssertNil(store.load(scopeKey: "chat-1"))
     }
 }

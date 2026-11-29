@@ -160,8 +160,8 @@ final class MainTabController: UIViewController, AppRouter {
         sessionsList.activateSearch()
     }
 
-    func openBrowser(url: URL?, deviceId: String?) {
-        let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId)
+    func openBrowser(url: URL?, deviceId: String?, scopeKey: String?) {
+        let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId, scopeKey: scopeKey)
         browser.modalPresentationStyle = .fullScreen
         var presenter: UIViewController = self
         while let next = presenter.presentedViewController, !next.isBeingDismissed {

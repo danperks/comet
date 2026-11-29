@@ -66,9 +66,9 @@ final class SubagentViewController: UIViewController {
         list.onOpenProxiedURL = { [weak self] url, deviceId in
             guard let self else { return }
             if let router = self.router {
-                router.openBrowser(url: url, deviceId: deviceId)
+                router.openBrowser(url: url, deviceId: deviceId, scopeKey: self.rootChatId)
             } else {
-                let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId)
+                let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId, scopeKey: self.rootChatId)
                 browser.modalPresentationStyle = .fullScreen
                 self.present(browser, animated: true)
             }
