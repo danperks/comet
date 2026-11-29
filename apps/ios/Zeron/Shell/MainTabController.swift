@@ -162,11 +162,7 @@ final class MainTabController: UIViewController, AppRouter {
 
     func openBrowser(url: URL?, deviceId: String?) {
         let browser = ProxiedBrowserViewController(app: app, url: url, initialDeviceId: deviceId)
-        browser.modalPresentationStyle = .pageSheet
-        if let sheet = browser.sheetPresentationController {
-            sheet.detents = [.large()]
-            sheet.prefersGrabberVisible = false
-        }
+        browser.modalPresentationStyle = .fullScreen
         var presenter: UIViewController = self
         while let next = presenter.presentedViewController, !next.isBeingDismissed {
             presenter = next

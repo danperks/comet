@@ -21,8 +21,13 @@ final class ProxiedBrowserViewController: UIViewController {
     private var pendingURL: URL?
     private var currentURL: URL?
     private var proxyStartTask: Task<Void, Never>?
+    private var cookieSyncTask: Task<Void, Never>?
+    /// `(deviceId, lowercased host)` keys already auto-synced from Ora in this session.
+    private var syncedHosts: Set<String> = []
     private var appObserver: AnyObject?
     private var didAutoFocusURL = false
+
+    private static let autoCookieSyncTimeoutNanoseconds: UInt64 = 3_000_000_000
 
     // MARK: Views
 
@@ -70,12 +75,19 @@ final class ProxiedBrowserViewController: UIViewController {
             self.selectedDeviceId = app.browserProxyDevices.first?.id
         }
         super.init(nibName: nil, bundle: nil)
+        modalPresentationStyle = .fullScreen
     }
 
     required init?(coder: NSCoder) { fatalError() }
 
+    /// The browser manages its own top/bottom chrome with no system navigation
+    /// bar, so opt out of iPhone Duo's trailing vertical bar gutter.
+    @available(iOS 27.1, *)
+    override var preferredVerticalBarBehavior: UIVerticalBarBehavior { .disabled }
+
     deinit {
         proxyStartTask?.cancel()
+        cookieSyncTask?.cancel()
         if proxyRunning {
             proxyClient?.stopBrowserProxy()
             proxyRunning = false
@@ -244,7 +256,7 @@ final class ProxiedBrowserViewController: UIViewController {
         errorBanner.addSubview(dismissErrorButton)
 
         NSLayoutConstraint.activate([
-            errorIcon.leadingAnchor.constraint(equalTo: errorBanner.leadingAnchor, constant: 12),
+            errorIcon.leadingAnchor.constraint(equalTo: errorBanner.safeAreaLayoutGuide.leadingAnchor, constant: 12),
             errorIcon.centerYAnchor.constraint(equalTo: errorBanner.centerYAnchor),
             errorIcon.widthAnchor.constraint(equalToConstant: 16),
             errorIcon.heightAnchor.constraint(equalToConstant: 16),
@@ -257,7 +269,7 @@ final class ProxiedBrowserViewController: UIViewController {
             retryButton.centerYAnchor.constraint(equalTo: errorBanner.centerYAnchor),
 
             dismissErrorButton.leadingAnchor.constraint(equalTo: retryButton.trailingAnchor, constant: 2),
-            dismissErrorButton.trailingAnchor.constraint(equalTo: errorBanner.trailingAnchor, constant: -8),
+            dismissErrorButton.trailingAnchor.constraint(equalTo: errorBanner.safeAreaLayoutGuide.trailingAnchor, constant: -8),
             dismissErrorButton.centerYAnchor.constraint(equalTo: errorBanner.centerYAnchor),
         ])
     }
@@ -352,8 +364,8 @@ final class ProxiedBrowserViewController: UIViewController {
             bottomHairline.heightAnchor.constraint(equalToConstant: 1 / max(1, traitCollection.displayScale)),
 
             stack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 2),
-            stack.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor, constant: -16),
+            stack.leadingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.leadingAnchor, constant: 16),
+            stack.trailingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.trailingAnchor, constant: -16),
             stack.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -2),
             stack.heightAnchor.constraint(equalToConstant: 44),
         ])
@@ -447,6 +459,20 @@ final class ProxiedBrowserViewController: UIViewController {
                 }
                 sections.append(UIMenu(options: .displayInline, children: [direct]))
 
+                if let deviceId = self.selectedDeviceId,
+                   let url = self.activeURL(),
+                   ProxiedBrowserURL.isHTTP(url),
+                   let host = url.host, !host.isEmpty {
+                    let syncCookies = UIAction(
+                        title: "Sync Cookies from Ora",
+                        subtitle: host,
+                        image: UIImage(systemName: "arrow.triangle.2.circlepath")
+                    ) { [weak self] _ in
+                        self?.syncCookiesFromOra(deviceId: deviceId, host: host)
+                    }
+                    sections.append(UIMenu(options: .displayInline, children: [syncCookies]))
+                }
+
                 done(sections)
             }
         ])
@@ -516,6 +542,8 @@ final class ProxiedBrowserViewController: UIViewController {
     private func configureForSelectedHost(urlToLoad: URL?) {
         proxyStartTask?.cancel()
         proxyStartTask = nil
+        cookieSyncTask?.cancel()
+        cookieSyncTask = nil
 
         guard let deviceId = selectedDeviceId else {
             stopProxyIfNeeded()
@@ -643,6 +671,9 @@ final class ProxiedBrowserViewController: UIViewController {
     }
 
     private func load(_ url: URL) {
+        cookieSyncTask?.cancel()
+        cookieSyncTask = nil
+
         pendingURL = url
         currentURL = url
         if !urlField.isFirstResponder {
@@ -651,7 +682,28 @@ final class ProxiedBrowserViewController: UIViewController {
         hideErrorBanner()
         updateEmptyState()
         updateToolbarButtons()
-        webView?.load(URLRequest(url: url))
+
+        guard let targetWebView = webView else { return }
+
+        if let deviceId = selectedDeviceId,
+           ProxiedBrowserURL.isHTTP(url),
+           let host = url.host, !host.isEmpty {
+            let key = ProxiedBrowserURL.cookieSyncKey(deviceId: deviceId, host: host)
+            if !syncedHosts.contains(key) {
+                syncedHosts.insert(key)
+                cookieSyncTask = Task { @MainActor [weak self, weak targetWebView] in
+                    guard let self, let targetWebView else { return }
+                    let cookies = await self.fetchCookiesNonFatal(deviceId: deviceId, host: host)
+                    guard !Task.isCancelled, self.selectedDeviceId == deviceId, self.webView === targetWebView else { return }
+                    await self.injectCookies(cookies, into: targetWebView)
+                    guard !Task.isCancelled, self.selectedDeviceId == deviceId, self.webView === targetWebView else { return }
+                    targetWebView.load(URLRequest(url: url))
+                }
+                return
+            }
+        }
+
+        targetWebView.load(URLRequest(url: url))
     }
 
     private func retryCurrentLoad() {
@@ -670,9 +722,114 @@ final class ProxiedBrowserViewController: UIViewController {
     private func stopProxyIfNeeded() {
         proxyStartTask?.cancel()
         proxyStartTask = nil
+        cookieSyncTask?.cancel()
+        cookieSyncTask = nil
         guard proxyRunning else { return }
         proxyRunning = false
         (proxyClient ?? app.client)?.stopBrowserProxy()
+    }
+
+    // MARK: Ora Cookie Sync
+
+    /// Fetch matching Ora cookies for `host` from `deviceId`, racing against a
+    /// short timeout without waiting on UniFFI's non-cancellable future.
+    /// Errors and timeouts resolve silently to `[]` so hosts without Ora
+    /// (e.g. Linux) never block navigation or show an error banner.
+    private func fetchCookiesNonFatal(deviceId: String, host: String) async -> [BrowserCookie] {
+        let app = self.app
+        final class ResumeOnce: @unchecked Sendable {
+            private var continuation: CheckedContinuation<[BrowserCookie], Never>?
+            private var resolved: [BrowserCookie]?
+            private let lock = NSLock()
+
+            func setContinuation(_ continuation: CheckedContinuation<[BrowserCookie], Never>) {
+                lock.lock()
+                if let resolved {
+                    lock.unlock()
+                    continuation.resume(returning: resolved)
+                    return
+                }
+                self.continuation = continuation
+                lock.unlock()
+            }
+
+            func resolve(with value: [BrowserCookie]) {
+                lock.lock()
+                guard resolved == nil else {
+                    lock.unlock()
+                    return
+                }
+                resolved = value
+                let cont = continuation
+                continuation = nil
+                lock.unlock()
+                cont?.resume(returning: value)
+            }
+        }
+
+        let gate = ResumeOnce()
+        let timeoutTask = Task {
+            try? await Task.sleep(nanoseconds: Self.autoCookieSyncTimeoutNanoseconds)
+            gate.resolve(with: [])
+        }
+        Task {
+            let cookies = (try? await app.fetchBrowserCookies(deviceId: deviceId, host: host)) ?? []
+            timeoutTask.cancel()
+            gate.resolve(with: cookies)
+        }
+        return await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                gate.setContinuation(continuation)
+            }
+        } onCancel: {
+            timeoutTask.cancel()
+            gate.resolve(with: [])
+        }
+    }
+
+    @discardableResult
+    private func injectCookies(_ cookies: [BrowserCookie], into webView: WKWebView) async -> Int {
+        let httpCookies = cookies.compactMap { ProxiedBrowserURL.httpCookie(from: $0) }
+        guard !httpCookies.isEmpty else { return 0 }
+        let store = webView.configuration.websiteDataStore.httpCookieStore
+        for cookie in httpCookies {
+            await store.setCookie(cookie)
+        }
+        return httpCookies.count
+    }
+
+    private func syncCookiesFromOra(deviceId: String, host: String) {
+        cookieSyncTask?.cancel()
+        let key = ProxiedBrowserURL.cookieSyncKey(deviceId: deviceId, host: host)
+        syncedHosts.remove(key)
+
+        cookieSyncTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                let cookies = try await self.app.fetchBrowserCookies(deviceId: deviceId, host: host)
+                guard !Task.isCancelled, self.selectedDeviceId == deviceId, let targetWebView = self.webView else { return }
+                self.syncedHosts.insert(key)
+                let injected = await self.injectCookies(cookies, into: targetWebView)
+                guard !Task.isCancelled, self.selectedDeviceId == deviceId, self.webView === targetWebView else { return }
+                if targetWebView.url != nil {
+                    targetWebView.reload()
+                } else if let url = self.activeURL() {
+                    targetWebView.load(URLRequest(url: url))
+                }
+                let message: String
+                if injected == 0 {
+                    message = "No Ora cookies for \(host)"
+                } else if injected == 1 {
+                    message = "Synced 1 cookie from Ora"
+                } else {
+                    message = "Synced \(injected) cookies from Ora"
+                }
+                Toast.show(message, in: self.view.window, above: self.bottomBar)
+            } catch {
+                guard !Task.isCancelled, self.selectedDeviceId == deviceId else { return }
+                Toast.show("Couldn't sync cookies from Ora", in: self.view.window, above: self.bottomBar)
+            }
+        }
     }
 
     // MARK: Error Banner & Toolbar Helpers
@@ -753,6 +910,37 @@ extension ProxiedBrowserViewController: UITextFieldDelegate {
 // MARK: - WKNavigationDelegate
 
 extension ProxiedBrowserViewController: WKNavigationDelegate {
+    func webView(
+        _ webView: WKWebView,
+        decidePolicyFor navigationAction: WKNavigationAction
+    ) async -> WKNavigationActionPolicy {
+        guard webView === self.webView,
+              navigationAction.targetFrame?.isMainFrame == true,
+              let deviceId = selectedDeviceId,
+              let url = navigationAction.request.url,
+              ProxiedBrowserURL.isHTTP(url),
+              let host = url.host, !host.isEmpty
+        else {
+            return .allow
+        }
+
+        let key = ProxiedBrowserURL.cookieSyncKey(deviceId: deviceId, host: host)
+        guard !syncedHosts.contains(key) else {
+            return .allow
+        }
+
+        syncedHosts.insert(key)
+        let cookies = await fetchCookiesNonFatal(deviceId: deviceId, host: host)
+        guard self.webView === webView, self.selectedDeviceId == deviceId else {
+            return .cancel
+        }
+        await injectCookies(cookies, into: webView)
+        guard self.webView === webView, self.selectedDeviceId == deviceId else {
+            return .cancel
+        }
+        return .allow
+    }
+
     func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
         hideErrorBanner()
     }
@@ -832,5 +1020,12 @@ extension AppModel {
 
     func stopBrowserProxy() {
         client?.stopBrowserProxy()
+    }
+
+    func fetchBrowserCookies(deviceId: String, host: String) async throws -> [BrowserCookie] {
+        guard let client else {
+            throw NSError(domain: "ZeronBrowserProxy", code: 1, userInfo: [NSLocalizedDescriptionKey: "Not signed in"])
+        }
+        return try await client.fetchBrowserCookies(deviceId: deviceId, host: host)
     }
 }

@@ -69,10 +69,7 @@ final class SubagentViewController: UIViewController {
                 router.openBrowser(url: url, deviceId: deviceId)
             } else {
                 let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId)
-                browser.modalPresentationStyle = .pageSheet
-                if let sheet = browser.sheetPresentationController {
-                    sheet.detents = [.large()]
-                }
+                browser.modalPresentationStyle = .fullScreen
                 self.present(browser, animated: true)
             }
         }

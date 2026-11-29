@@ -74,6 +74,33 @@ enum ProxiedBrowserURL {
         return uuidv5(namespace: dnsNamespaceBytes, name: name)
     }
 
+    /// Deduplication key for per-session Ora cookie sync (`"<deviceId>|<lowercased-host>"`).
+    static func cookieSyncKey(deviceId: String, host: String) -> String {
+        "\(deviceId)|\(host.lowercased())"
+    }
+
+    /// Convert a synced Ora `BrowserCookie` into a Foundation `HTTPCookie`
+    /// suitable for injection into `WKHTTPCookieStore`.
+    static func httpCookie(from cookie: BrowserCookie) -> HTTPCookie? {
+        guard !cookie.name.isEmpty, !cookie.domain.isEmpty else { return nil }
+        var properties: [HTTPCookiePropertyKey: Any] = [
+            .name: cookie.name,
+            .value: cookie.value,
+            .domain: cookie.domain,
+            .path: cookie.path.isEmpty ? "/" : cookie.path,
+        ]
+        if let expiresUnix = cookie.expiresUnix, expiresUnix.isFinite {
+            properties[.expires] = Date(timeIntervalSince1970: expiresUnix)
+        }
+        if cookie.secure {
+            properties[.secure] = "TRUE"
+        }
+        if cookie.httpOnly {
+            properties[HTTPCookiePropertyKey("HttpOnly")] = "TRUE"
+        }
+        return HTTPCookie(properties: properties)
+    }
+
     // MARK: Helpers
 
     private static func normalizedHost(_ raw: String) -> String {

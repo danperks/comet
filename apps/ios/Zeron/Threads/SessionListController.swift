@@ -1028,10 +1028,7 @@ class SessionsViewController: SessionListController {
                     router.openBrowser(url: nil, deviceId: nil)
                 } else {
                     let browser = ProxiedBrowserViewController(app: self.app, url: nil, initialDeviceId: nil)
-                    browser.modalPresentationStyle = .pageSheet
-                    if let sheet = browser.sheetPresentationController {
-                        sheet.detents = [.large()]
-                    }
+                    browser.modalPresentationStyle = .fullScreen
                     self.present(browser, animated: true)
                 }
             },

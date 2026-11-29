@@ -169,10 +169,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 router.openBrowser(url: url, deviceId: deviceId)
             } else {
                 let browser = ProxiedBrowserViewController(app: self.app, url: url, initialDeviceId: deviceId)
-                browser.modalPresentationStyle = .pageSheet
-                if let sheet = browser.sheetPresentationController {
-                    sheet.detents = [.large()]
-                }
+                browser.modalPresentationStyle = .fullScreen
                 self.present(browser, animated: true)
             }
         }
@@ -532,11 +529,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             router.openBrowser(url: nil, deviceId: deviceId)
         } else {
             let browser = ProxiedBrowserViewController(app: app, url: nil, initialDeviceId: deviceId)
-            browser.modalPresentationStyle = .pageSheet
-            if let sheet = browser.sheetPresentationController {
-                sheet.detents = [.large()]
-                sheet.prefersGrabberVisible = false
-            }
+            browser.modalPresentationStyle = .fullScreen
             present(browser, animated: true)
         }
     }

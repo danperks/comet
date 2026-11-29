@@ -83,4 +83,118 @@ final class ProxiedBrowserTests: XCTestCase {
             XCTAssertEqual(bytes[8] & 0xC0, 0x80, "Expected RFC 4122 variant for \(uuid)")
         }
     }
+
+    func testCookieSyncKeyNormalizesHostCaseAndSeparatesDevices() {
+        XCTAssertEqual(
+            ProxiedBrowserURL.cookieSyncKey(deviceId: "personal-mac", host: "GitHub.COM"),
+            "personal-mac|github.com"
+        )
+        XCTAssertNotEqual(
+            ProxiedBrowserURL.cookieSyncKey(deviceId: "personal-mac", host: "github.com"),
+            ProxiedBrowserURL.cookieSyncKey(deviceId: "cursor-laptop", host: "github.com")
+        )
+    }
+
+    func testHTTPCookieConversionPersistentSecureHttpOnlyDomainCookie() throws {
+        // Use an expiry 30 days in the future (within CFNetwork's 400-day RFC 6265bis cap).
+        let expiresUnix = floor(Date().timeIntervalSince1970) + 86_400 * 30
+        let raw = BrowserCookie(
+            name: "user_session",
+            value: "secret-token-123",
+            domain: ".github.com",
+            path: "/orgs",
+            expiresUnix: expiresUnix,
+            secure: true,
+            httpOnly: true
+        )
+
+        let cookie = try XCTUnwrap(ProxiedBrowserURL.httpCookie(from: raw))
+        XCTAssertEqual(cookie.name, "user_session")
+        XCTAssertEqual(cookie.value, "secret-token-123")
+        XCTAssertEqual(cookie.domain, ".github.com")
+        XCTAssertEqual(cookie.path, "/orgs")
+        XCTAssertFalse(cookie.isSessionOnly)
+        XCTAssertEqual(cookie.expiresDate?.timeIntervalSince1970 ?? -1, expiresUnix, accuracy: 1.0)
+        XCTAssertTrue(cookie.isSecure)
+        XCTAssertTrue(cookie.isHTTPOnly)
+    }
+
+    func testHTTPCookieConversionSessionHostOnlyInsecureNonHttpOnlyCookie() throws {
+        let raw = BrowserCookie(
+            name: "dev_sid",
+            value: "abc",
+            domain: "localhost",
+            path: "/admin",
+            expiresUnix: nil,
+            secure: false,
+            httpOnly: false
+        )
+
+        let cookie = try XCTUnwrap(ProxiedBrowserURL.httpCookie(from: raw))
+        XCTAssertEqual(cookie.name, "dev_sid")
+        XCTAssertEqual(cookie.value, "abc")
+        XCTAssertEqual(cookie.domain, "localhost")
+        XCTAssertEqual(cookie.path, "/admin")
+        XCTAssertTrue(cookie.isSessionOnly)
+        XCTAssertNil(cookie.expiresDate)
+        XCTAssertFalse(cookie.isSecure)
+        XCTAssertFalse(cookie.isHTTPOnly)
+    }
+
+    func testHTTPCookieConversionIndependentSecurityFlagsAndEmptyPathDefault() throws {
+        let secureOnly = try XCTUnwrap(ProxiedBrowserURL.httpCookie(from: BrowserCookie(
+            name: "csrf",
+            value: "tok",
+            domain: "app.example.com",
+            path: "",
+            expiresUnix: nil,
+            secure: true,
+            httpOnly: false
+        )))
+        XCTAssertEqual(secureOnly.domain, "app.example.com")
+        XCTAssertEqual(secureOnly.path, "/")
+        XCTAssertTrue(secureOnly.isSecure)
+        XCTAssertFalse(secureOnly.isHTTPOnly)
+
+        let httpOnlyOnly = try XCTUnwrap(ProxiedBrowserURL.httpCookie(from: BrowserCookie(
+            name: "sid",
+            value: "v2",
+            domain: "127.0.0.1",
+            path: "/api",
+            expiresUnix: nil,
+            secure: false,
+            httpOnly: true
+        )))
+        XCTAssertEqual(httpOnlyOnly.domain, "127.0.0.1")
+        XCTAssertEqual(httpOnlyOnly.path, "/api")
+        XCTAssertFalse(httpOnlyOnly.isSecure)
+        XCTAssertTrue(httpOnlyOnly.isHTTPOnly)
+    }
+
+    func testHTTPCookieConversionRejectsEmptyNameOrDomain() {
+        XCTAssertNil(ProxiedBrowserURL.httpCookie(from: BrowserCookie(
+            name: "",
+            value: "v",
+            domain: "example.com",
+            path: "/",
+            expiresUnix: nil,
+            secure: false,
+            httpOnly: false
+        )))
+        XCTAssertNil(ProxiedBrowserURL.httpCookie(from: BrowserCookie(
+            name: "sid",
+            value: "v",
+            domain: "",
+            path: "/",
+            expiresUnix: nil,
+            secure: false,
+            httpOnly: false
+        )))
+    }
+
+    @MainActor
+    func testBrowserDefaultsToFullScreenPresentation() {
+        let vc = ProxiedBrowserViewController(app: AppModel())
+        XCTAssertEqual(vc.modalPresentationStyle, .fullScreen)
+    }
 }
