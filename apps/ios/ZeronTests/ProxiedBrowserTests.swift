@@ -230,17 +230,59 @@ final class ProxiedBrowserTests: XCTestCase {
     }
 
     func testTopLayoutReclaimsDuoTopGapAndClearsStatusCluster() {
-        let duo = ProxiedBrowserTopLayout.compute(
+        // Unfolded Duo landscape: wide enough to center symmetrically while clearing top-right cluster.
+        let duoWide = ProxiedBrowserTopLayout.compute(
+            viewWidth: 951,
+            safeAreaTop: 54,
+            safeAreaLeft: 0,
+            safeAreaRight: 0,
+            isRegularHorizontal: true
+        )
+        XCTAssertTrue(duoWide.isDuoTopCornerMode)
+        XCTAssertEqual(duoWide.expandedTopOffset, 14)
+        XCTAssertEqual(duoWide.collapsedTopOffset, 19)
+        XCTAssertEqual(duoWide.expandedLeadingOffset, 148)
+        XCTAssertEqual(duoWide.expandedTrailingOffset, 148)
+        XCTAssertLessThanOrEqual(951 / 2 + duoWide.collapsedMaxWidth / 2, 951 - duoWide.expandedTrailingOffset)
+
+        // Exact symmetric centering threshold: 696 - 2 * 148 == 400.
+        let duoThreshold = ProxiedBrowserTopLayout.compute(
+            viewWidth: 696,
+            safeAreaTop: 54,
+            safeAreaLeft: 0,
+            safeAreaRight: 0,
+            isRegularHorizontal: true
+        )
+        XCTAssertTrue(duoThreshold.isDuoTopCornerMode)
+        XCTAssertEqual(duoThreshold.expandedLeadingOffset, 148)
+        XCTAssertEqual(duoThreshold.expandedTrailingOffset, 148)
+
+        // Unfolded Duo portrait: narrower than symmetric threshold, uses generous >= 20pt leading margin.
+        let duoNarrow = ProxiedBrowserTopLayout.compute(
             viewWidth: 669,
             safeAreaTop: 54,
             safeAreaLeft: 0,
             safeAreaRight: 0,
             isRegularHorizontal: true
         )
-        XCTAssertTrue(duo.isDuoTopCornerMode)
-        XCTAssertEqual(duo.expandedTopOffset, 10)
-        XCTAssertEqual(duo.expandedTrailingOffset, 148)
-        XCTAssertLessThanOrEqual(669 / 2 + duo.collapsedMaxWidth / 2, 669 - duo.expandedTrailingOffset)
+        XCTAssertTrue(duoNarrow.isDuoTopCornerMode)
+        XCTAssertEqual(duoNarrow.expandedTopOffset, 14)
+        XCTAssertEqual(duoNarrow.collapsedTopOffset, 19)
+        XCTAssertEqual(duoNarrow.expandedLeadingOffset, 20)
+        XCTAssertEqual(duoNarrow.expandedTrailingOffset, 148)
+        XCTAssertLessThanOrEqual(669 / 2 + duoNarrow.collapsedMaxWidth / 2, 669 - duoNarrow.expandedTrailingOffset)
+
+        // Narrow Duo with non-zero leading safe area still keeps >= 20pt beyond safeAreaLeft.
+        let duoNarrowSafeLeft = ProxiedBrowserTopLayout.compute(
+            viewWidth: 669,
+            safeAreaTop: 54,
+            safeAreaLeft: 12,
+            safeAreaRight: 0,
+            isRegularHorizontal: true
+        )
+        XCTAssertTrue(duoNarrowSafeLeft.isDuoTopCornerMode)
+        XCTAssertEqual(duoNarrowSafeLeft.expandedLeadingOffset, 32)
+        XCTAssertEqual(duoNarrowSafeLeft.expandedTrailingOffset, 148)
 
         let ipad = ProxiedBrowserTopLayout.compute(
             viewWidth: 1024,
@@ -251,6 +293,8 @@ final class ProxiedBrowserTests: XCTestCase {
         )
         XCTAssertFalse(ipad.isDuoTopCornerMode)
         XCTAssertEqual(ipad.expandedTopOffset, 24)
+        XCTAssertEqual(ipad.expandedLeadingOffset, 16)
+        XCTAssertEqual(ipad.expandedTrailingOffset, 16)
 
         let iphonePortrait = ProxiedBrowserTopLayout.compute(
             viewWidth: 393,
@@ -261,6 +305,8 @@ final class ProxiedBrowserTests: XCTestCase {
         )
         XCTAssertFalse(iphonePortrait.isDuoTopCornerMode)
         XCTAssertEqual(iphonePortrait.expandedTopOffset, 59)
+        XCTAssertEqual(iphonePortrait.expandedLeadingOffset, 16)
+        XCTAssertEqual(iphonePortrait.expandedTrailingOffset, 16)
         XCTAssertEqual(iphonePortrait.collapsedMaxWidth, 393 * 0.65, accuracy: 0.01)
 
         let iphoneLandscape = ProxiedBrowserTopLayout.compute(
@@ -272,8 +318,8 @@ final class ProxiedBrowserTests: XCTestCase {
         )
         XCTAssertFalse(iphoneLandscape.isDuoTopCornerMode)
         XCTAssertEqual(iphoneLandscape.expandedTopOffset, 8)
-        XCTAssertEqual(iphoneLandscape.expandedLeadingOffset, 69)
-        XCTAssertEqual(iphoneLandscape.expandedTrailingOffset, 69)
+        XCTAssertEqual(iphoneLandscape.expandedLeadingOffset, 75)
+        XCTAssertEqual(iphoneLandscape.expandedTrailingOffset, 75)
     }
 
     func testScrollChromeHysteresisAndEdgeCases() {

@@ -196,14 +196,13 @@ final class ProxiedBrowserViewController: UIViewController {
             self?.dismiss(animated: true)
         }, for: .touchUpInside)
 
-        urlContainer.backgroundColor = Palette.controlFill.withAlphaComponent(0.6)
-        urlContainer.layer.cornerRadius = 15
-        urlContainer.layer.cornerCurve = .continuous
+        urlContainer.backgroundColor = .clear
         urlContainer.translatesAutoresizingMaskIntoConstraints = false
 
         urlField.font = Fonts.ui(.sans, 14)
         urlField.textColor = Palette.text
         urlField.tintColor = Palette.accent
+        urlField.backgroundColor = .clear
         urlField.placeholder = "localhost:3000 or URL"
         urlField.keyboardType = .URL
         urlField.autocapitalizationType = .none
@@ -236,7 +235,7 @@ final class ProxiedBrowserViewController: UIViewController {
         topChrome.contentView.addSubview(progressView)
 
         NSLayoutConstraint.activate([
-            urlField.leadingAnchor.constraint(equalTo: urlContainer.leadingAnchor, constant: 10),
+            urlField.leadingAnchor.constraint(equalTo: urlContainer.leadingAnchor, constant: 6),
             urlField.trailingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: -6),
             urlField.topAnchor.constraint(equalTo: urlContainer.topAnchor),
             urlField.bottomAnchor.constraint(equalTo: urlContainer.bottomAnchor),
@@ -251,12 +250,12 @@ final class ProxiedBrowserViewController: UIViewController {
             urlContainer.heightAnchor.constraint(equalToConstant: 32),
 
             hostPill.leadingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: 6),
-            hostPill.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -6),
+            hostPill.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -7),
             hostPill.centerYAnchor.constraint(equalTo: topChrome.contentView.centerYAnchor),
             hostPill.heightAnchor.constraint(equalToConstant: 30),
 
-            progressView.leadingAnchor.constraint(equalTo: topChrome.contentView.leadingAnchor, constant: 16),
-            progressView.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -16),
+            progressView.leadingAnchor.constraint(equalTo: topChrome.contentView.leadingAnchor, constant: 22),
+            progressView.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -22),
             progressView.bottomAnchor.constraint(equalTo: topChrome.contentView.bottomAnchor),
             progressView.heightAnchor.constraint(equalToConstant: 2),
         ])
@@ -511,8 +510,8 @@ final class ProxiedBrowserViewController: UIViewController {
         errorBannerHeightConstraint = bannerZeroHeight
 
         let topTop = topChrome.topAnchor.constraint(equalTo: view.topAnchor, constant: 8)
-        let topLeading = topChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10)
-        let topTrailing = topChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10)
+        let topLeading = topChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: ProxiedBrowserTopLayout.standardHorizontalMargin)
+        let topTrailing = topChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -ProxiedBrowserTopLayout.standardHorizontalMargin)
         topChromeTopConstraint = topTop
         topChromeLeadingConstraint = topLeading
         topChromeTrailingConstraint = topTrailing
@@ -852,7 +851,7 @@ final class ProxiedBrowserViewController: UIViewController {
 
     private func updateHostPill() {
         var config = UIButton.Configuration.filled()
-        config.baseBackgroundColor = Palette.chip
+        config.baseBackgroundColor = Palette.controlFill
         config.baseForegroundColor = Palette.text
         config.cornerStyle = .capsule
         config.contentInsets = NSDirectionalEdgeInsets(top: 5, leading: 9, bottom: 5, trailing: 8)
@@ -986,8 +985,8 @@ final class ProxiedBrowserViewController: UIViewController {
         wv.navigationDelegate = self
         wv.uiDelegate = self
         wv.allowsBackForwardNavigationGestures = true
-        wv.backgroundColor = Palette.background
-        wv.isOpaque = false
+        wv.isOpaque = true
+        wv.underPageBackgroundColor = nil
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.scrollView.delegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false

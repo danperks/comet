@@ -53,6 +53,11 @@ enum ProxiedBrowserChrome {
 /// unfolded iPhone Duo (where the status cluster sits only in the top-right corner)
 /// while respecting full-width status bars / Dynamic Island on standard iPhone and iPad.
 struct ProxiedBrowserTopLayout: Equatable {
+    static let standardHorizontalMargin: CGFloat = 16
+    static let duoMinLeadingMargin: CGFloat = 20
+    static let duoTrailingClusterClearance: CGFloat = 148
+    static let duoSymmetricMinBarWidth: CGFloat = 400
+
     let isDuoTopCornerMode: Bool
     let expandedTopOffset: CGFloat
     let expandedLeadingOffset: CGFloat
@@ -76,14 +81,19 @@ struct ProxiedBrowserTopLayout: Equatable {
         let rightBase = max(safeAreaRight, 0)
 
         if isDuoTopCorner {
-            let trailingInset = rightBase + 148
-            let centeredClearanceWidth = max(140, viewWidth - trailingInset * 2)
+            let minLeadingInset = leftBase + duoMinLeadingMargin
+            let trailingInset = rightBase + duoTrailingClusterClearance
+            let symmetricLeadingInset = max(minLeadingInset, trailingInset)
+            let expandedLeadingOffset = (viewWidth - symmetricLeadingInset - trailingInset) >= duoSymmetricMinBarWidth
+                ? symmetricLeadingInset
+                : minLeadingInset
+            let centeredClearanceWidth = max(140, viewWidth - symmetricLeadingInset * 2)
             return ProxiedBrowserTopLayout(
                 isDuoTopCornerMode: true,
-                expandedTopOffset: 10,
-                expandedLeadingOffset: leftBase + 12,
+                expandedTopOffset: 14,
+                expandedLeadingOffset: expandedLeadingOffset,
                 expandedTrailingOffset: trailingInset,
-                collapsedTopOffset: 14,
+                collapsedTopOffset: 19,
                 collapsedMaxWidth: min(viewWidth * 0.65, centeredClearanceWidth)
             )
         }
@@ -91,8 +101,8 @@ struct ProxiedBrowserTopLayout: Equatable {
         return ProxiedBrowserTopLayout(
             isDuoTopCornerMode: false,
             expandedTopOffset: safeAreaTop > 0 ? safeAreaTop : 8,
-            expandedLeadingOffset: leftBase + 10,
-            expandedTrailingOffset: rightBase + 10,
+            expandedLeadingOffset: leftBase + standardHorizontalMargin,
+            expandedTrailingOffset: rightBase + standardHorizontalMargin,
             collapsedTopOffset: safeAreaTop > 0 ? safeAreaTop + 2 : 8,
             collapsedMaxWidth: max(140, viewWidth * 0.65)
         )
