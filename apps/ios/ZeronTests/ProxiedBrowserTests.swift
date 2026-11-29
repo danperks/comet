@@ -197,4 +197,150 @@ final class ProxiedBrowserTests: XCTestCase {
         let vc = ProxiedBrowserViewController(app: AppModel())
         XCTAssertEqual(vc.modalPresentationStyle, .fullScreen)
     }
+
+    func testCollapsedPillDisplayFormatsTitleAndDomain() throws {
+        let url = try XCTUnwrap(URL(string: "https://atlas.int-x.ai/inbox"))
+
+        let normal = ProxiedBrowserPillDisplay.format(pageTitle: "  Inbox — SpaceXSI  ", url: url)
+        XCTAssertEqual(normal, ProxiedBrowserPillDisplay(title: "Inbox — SpaceXSI", domain: "atlas.int-x.ai"))
+
+        let emptyTitle = ProxiedBrowserPillDisplay.format(pageTitle: "   ", url: url)
+        XCTAssertEqual(emptyTitle, ProxiedBrowserPillDisplay(title: nil, domain: "atlas.int-x.ai"))
+
+        let nilTitle = ProxiedBrowserPillDisplay.format(pageTitle: nil, url: url)
+        XCTAssertEqual(nilTitle, ProxiedBrowserPillDisplay(title: nil, domain: "atlas.int-x.ai"))
+
+        let matchingDomain = ProxiedBrowserPillDisplay.format(pageTitle: "ATLAS.INT-X.AI", url: url)
+        XCTAssertEqual(matchingDomain, ProxiedBrowserPillDisplay(title: nil, domain: "atlas.int-x.ai"))
+
+        let matchingURL = ProxiedBrowserPillDisplay.format(pageTitle: "https://atlas.int-x.ai/inbox", url: url)
+        XCTAssertEqual(matchingURL, ProxiedBrowserPillDisplay(title: nil, domain: "atlas.int-x.ai"))
+
+        let noURL = ProxiedBrowserPillDisplay.format(pageTitle: "Local", url: nil)
+        XCTAssertEqual(noURL, ProxiedBrowserPillDisplay(title: "Local", domain: ""))
+    }
+
+    func testDecodeDataURLImageData() {
+        let payload = Data([0x89, 0x50, 0x4E, 0x47])
+        let encoded = "data:image/png;base64,\(payload.base64EncodedString())"
+        XCTAssertEqual(ProxiedBrowserChrome.decodeDataURLImageData(encoded), payload)
+        XCTAssertNil(ProxiedBrowserChrome.decodeDataURLImageData("https://example.com/favicon.ico"))
+        XCTAssertNil(ProxiedBrowserChrome.decodeDataURLImageData("data:image/svg+xml,<svg/>"))
+        XCTAssertNil(ProxiedBrowserChrome.decodeDataURLImageData("data:image/png;base64,"))
+    }
+
+    func testTopLayoutReclaimsDuoTopGapAndClearsStatusCluster() {
+        let duo = ProxiedBrowserTopLayout.compute(
+            viewWidth: 669,
+            safeAreaTop: 54,
+            safeAreaLeft: 0,
+            safeAreaRight: 0,
+            isRegularHorizontal: true
+        )
+        XCTAssertTrue(duo.isDuoTopCornerMode)
+        XCTAssertEqual(duo.expandedTopOffset, 10)
+        XCTAssertEqual(duo.expandedTrailingOffset, 148)
+        XCTAssertLessThanOrEqual(669 / 2 + duo.collapsedMaxWidth / 2, 669 - duo.expandedTrailingOffset)
+
+        let ipad = ProxiedBrowserTopLayout.compute(
+            viewWidth: 1024,
+            safeAreaTop: 24,
+            safeAreaLeft: 0,
+            safeAreaRight: 0,
+            isRegularHorizontal: true
+        )
+        XCTAssertFalse(ipad.isDuoTopCornerMode)
+        XCTAssertEqual(ipad.expandedTopOffset, 24)
+
+        let iphonePortrait = ProxiedBrowserTopLayout.compute(
+            viewWidth: 393,
+            safeAreaTop: 59,
+            safeAreaLeft: 0,
+            safeAreaRight: 0,
+            isRegularHorizontal: false
+        )
+        XCTAssertFalse(iphonePortrait.isDuoTopCornerMode)
+        XCTAssertEqual(iphonePortrait.expandedTopOffset, 59)
+        XCTAssertEqual(iphonePortrait.collapsedMaxWidth, 393 * 0.65, accuracy: 0.01)
+
+        let iphoneLandscape = ProxiedBrowserTopLayout.compute(
+            viewWidth: 852,
+            safeAreaTop: 0,
+            safeAreaLeft: 59,
+            safeAreaRight: 59,
+            isRegularHorizontal: false
+        )
+        XCTAssertFalse(iphoneLandscape.isDuoTopCornerMode)
+        XCTAssertEqual(iphoneLandscape.expandedTopOffset, 8)
+        XCTAssertEqual(iphoneLandscape.expandedLeadingOffset, 69)
+        XCTAssertEqual(iphoneLandscape.expandedTrailingOffset, 69)
+    }
+
+    func testScrollChromeHysteresisAndEdgeCases() {
+        var chrome = ProxiedBrowserScrollChrome(collapseThreshold: 22, expandThreshold: 20, topRevealMargin: 8)
+        let contentHeight: CGFloat = 2000
+        let boundsHeight: CGFloat = 800
+        let topInset: CGFloat = 60
+        let bottomInset: CGFloat = 80
+
+        func scroll(_ y: CGFloat, editing: Bool = false, error: Bool = false) -> Bool {
+            chrome.didScroll(
+                offsetY: y,
+                contentHeight: contentHeight,
+                boundsHeight: boundsHeight,
+                topInset: topInset,
+                bottomInset: bottomInset,
+                isEditingURL: editing,
+                isShowingError: error
+            )
+        }
+
+        // Start at top rest position (-topInset).
+        XCTAssertFalse(scroll(-60))
+        // Small scroll past topRevealMargin (-52) does not collapse yet (+12 < 22).
+        XCTAssertFalse(scroll(-48))
+        // Micro-jiggles (< 22pt) in alternating directions must not collapse.
+        XCTAssertFalse(scroll(-51)) // -3 (reverses direction)
+        XCTAssertFalse(scroll(-36)) // +15
+        XCTAssertFalse(scroll(-46)) // -10 (resets accumulation)
+        XCTAssertFalse(scroll(-31)) // +15
+        // Continuous scroll down >= 22pt collapses.
+        XCTAssertTrue(scroll(-20))  // +26 total -> collapsed!
+
+        // Small upward scroll (< 20pt) stays collapsed.
+        XCTAssertTrue(scroll(-30))  // -10
+        // Reversing down resets upward accumulation.
+        XCTAssertTrue(scroll(-5))
+        // Continuous upward scroll >= 20pt expands.
+        XCTAssertTrue(scroll(-15))  // -10
+        XCTAssertFalse(scroll(-27)) // -22 total -> expanded!
+
+        // Re-collapse, then test bottom bounce does not toggle.
+        XCTAssertTrue(scroll(100))  // +127 -> collapsed!
+        let maxOffset = contentHeight + bottomInset - boundsHeight // 1280
+        XCTAssertTrue(scroll(maxOffset + 40)) // rubber-band past bottom
+        XCTAssertTrue(scroll(maxOffset + 10)) // bouncing back up while still past bottom
+
+        // Editing URL or showing error banner forces expanded.
+        XCTAssertFalse(scroll(200, editing: true))
+        XCTAssertFalse(scroll(230, editing: true))
+        XCTAssertFalse(scroll(260, error: true))
+
+        // Near top always reveals chrome even if previously collapsed.
+        XCTAssertFalse(scroll(270)) // +10 -> still expanded
+        XCTAssertTrue(scroll(295))  // +35 -> collapsed
+        XCTAssertFalse(scroll(-55)) // within topRevealMargin (-60 + 8 = -52)
+
+        // Short page never collapses.
+        chrome.reset()
+        XCTAssertFalse(chrome.didScroll(
+            offsetY: 10,
+            contentHeight: 600,
+            boundsHeight: 800,
+            topInset: topInset,
+            bottomInset: bottomInset,
+            isEditingURL: false,
+            isShowingError: false
+        ))
+    }
 }

@@ -22,22 +22,48 @@ final class ProxiedBrowserViewController: UIViewController {
     private var currentURL: URL?
     private var proxyStartTask: Task<Void, Never>?
     private var cookieSyncTask: Task<Void, Never>?
+    private var faviconTask: Task<Void, Never>?
     /// `(deviceId, lowercased host)` keys already auto-synced from Ora in this session.
     private var syncedHosts: Set<String> = []
+    /// Cached favicons keyed by `"<deviceId or direct>|<lowercased host>"`.
+    private var faviconCache: [String: UIImage] = [:]
     private var appObserver: AnyObject?
     private var didAutoFocusURL = false
 
+    private var scrollChrome = ProxiedBrowserScrollChrome()
+    private var isChromeCollapsed = false
+    private var isApplyingInsets = false
+    private var hasAppliedInitialWebInset = false
+    private var lastAppliedTopLayout: ProxiedBrowserTopLayout?
+
     private static let autoCookieSyncTimeoutNanoseconds: UInt64 = 3_000_000_000
+    private static let topBarHeight: CGFloat = 44
+    private static let collapsedPillHeight: CGFloat = 34
+    private static let bottomBarHeight: CGFloat = 44
+    private static let bottomBarMargin: CGFloat = 8
 
     // MARK: Views
 
-    private let topChrome = UIView()
+    private let topChrome = Glass.surface()
     private let closeButton = UIButton(type: .system)
     private let urlContainer = UIView()
     private let urlField = UITextField()
     private let hostPill = UIButton(type: .system)
     private let progressView = UIProgressView(progressViewStyle: .bar)
-    private let topHairline = UIView()
+
+    private var topChromeTopConstraint: NSLayoutConstraint?
+    private var topChromeLeadingConstraint: NSLayoutConstraint?
+    private var topChromeTrailingConstraint: NSLayoutConstraint?
+
+    private let collapsedPill = UIControl()
+    private let collapsedPillGlass = Glass.surface(interactive: true)
+    private let collapsedStatusDot = UIView()
+    private let collapsedFaviconView = UIImageView()
+    private let collapsedTitleLabel = UILabel()
+    private let collapsedSeparatorLabel = UILabel()
+    private let collapsedDomainLabel = UILabel()
+    private var collapsedPillTopConstraint: NSLayoutConstraint?
+    private var collapsedPillMaxWidthConstraint: NSLayoutConstraint?
 
     private let errorBanner = UIView()
     private let errorIcon = UIImageView()
@@ -55,8 +81,7 @@ final class ProxiedBrowserViewController: UIViewController {
     private let emptyTitleLabel = UILabel()
     private let emptySubtitleLabel = UILabel()
 
-    private let bottomBar = UIView()
-    private let bottomHairline = UIView()
+    private let bottomBar = Glass.surface()
     private let backButton = UIButton(type: .system)
     private let forwardButton = UIButton(type: .system)
     private let reloadButton = UIButton(type: .system)
@@ -88,6 +113,7 @@ final class ProxiedBrowserViewController: UIViewController {
     deinit {
         proxyStartTask?.cancel()
         cookieSyncTask?.cancel()
+        faviconTask?.cancel()
         if proxyRunning {
             proxyClient?.stopBrowserProxy()
             proxyRunning = false
@@ -98,15 +124,22 @@ final class ProxiedBrowserViewController: UIViewController {
         super.viewDidLoad()
         view.backgroundColor = Palette.background
         buildChrome()
+        buildCollapsedPill()
         buildErrorBanner()
         buildWebContainer()
         buildBottomBar()
         layoutHierarchy()
 
+        registerForTraitChanges([UITraitHorizontalSizeClass.self]) { (self: Self, _) in
+            self.updateTopChromeLayout()
+            self.updateWebViewInsets()
+        }
+
         if let pendingURL {
             urlField.text = pendingURL.absoluteString
         }
         updateHostPill()
+        updateCollapsedPillContent()
         updateEmptyState()
         updateToolbarButtons()
 
@@ -116,6 +149,18 @@ final class ProxiedBrowserViewController: UIViewController {
         }
 
         configureForSelectedHost(urlToLoad: pendingURL)
+    }
+
+    override func viewSafeAreaInsetsDidChange() {
+        super.viewSafeAreaInsetsDidChange()
+        updateTopChromeLayout()
+        updateWebViewInsets()
+    }
+
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        updateTopChromeLayout()
+        updateWebViewInsets()
     }
 
     override func viewDidAppear(_ animated: Bool) {
@@ -136,11 +181,10 @@ final class ProxiedBrowserViewController: UIViewController {
     // MARK: UI Construction
 
     private func buildChrome() {
-        topChrome.backgroundColor = Palette.elevated
         topChrome.translatesAutoresizingMaskIntoConstraints = false
 
         var closeConfig = UIButton.Configuration.plain()
-        closeConfig.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 14, weight: .semibold))
+        closeConfig.image = UIImage(systemName: "xmark", withConfiguration: UIImage.SymbolConfiguration(pointSize: 13, weight: .semibold))
         closeConfig.baseForegroundColor = Palette.secondary
         closeConfig.contentInsets = NSDirectionalEdgeInsets(top: 6, leading: 6, bottom: 6, trailing: 6)
         closeButton.configuration = closeConfig
@@ -152,8 +196,8 @@ final class ProxiedBrowserViewController: UIViewController {
             self?.dismiss(animated: true)
         }, for: .touchUpInside)
 
-        urlContainer.backgroundColor = Palette.controlFill
-        urlContainer.layer.cornerRadius = 10
+        urlContainer.backgroundColor = Palette.controlFill.withAlphaComponent(0.6)
+        urlContainer.layer.cornerRadius = 15
         urlContainer.layer.cornerCurve = .continuous
         urlContainer.translatesAutoresizingMaskIntoConstraints = false
 
@@ -186,25 +230,117 @@ final class ProxiedBrowserViewController: UIViewController {
         progressView.isHidden = true
         progressView.translatesAutoresizingMaskIntoConstraints = false
 
-        topHairline.backgroundColor = Palette.hairline
-        topHairline.translatesAutoresizingMaskIntoConstraints = false
-
-        topChrome.addSubview(closeButton)
-        topChrome.addSubview(urlContainer)
-        topChrome.addSubview(hostPill)
-        topChrome.addSubview(topHairline)
-        topChrome.addSubview(progressView)
+        topChrome.contentView.addSubview(closeButton)
+        topChrome.contentView.addSubview(urlContainer)
+        topChrome.contentView.addSubview(hostPill)
+        topChrome.contentView.addSubview(progressView)
 
         NSLayoutConstraint.activate([
             urlField.leadingAnchor.constraint(equalTo: urlContainer.leadingAnchor, constant: 10),
             urlField.trailingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: -6),
             urlField.topAnchor.constraint(equalTo: urlContainer.topAnchor),
             urlField.bottomAnchor.constraint(equalTo: urlContainer.bottomAnchor),
+
+            closeButton.leadingAnchor.constraint(equalTo: topChrome.contentView.leadingAnchor, constant: 6),
+            closeButton.centerYAnchor.constraint(equalTo: topChrome.contentView.centerYAnchor),
+            closeButton.widthAnchor.constraint(equalToConstant: 32),
+            closeButton.heightAnchor.constraint(equalToConstant: 32),
+
+            urlContainer.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 4),
+            urlContainer.centerYAnchor.constraint(equalTo: topChrome.contentView.centerYAnchor),
+            urlContainer.heightAnchor.constraint(equalToConstant: 32),
+
+            hostPill.leadingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: 6),
+            hostPill.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -6),
+            hostPill.centerYAnchor.constraint(equalTo: topChrome.contentView.centerYAnchor),
+            hostPill.heightAnchor.constraint(equalToConstant: 30),
+
+            progressView.leadingAnchor.constraint(equalTo: topChrome.contentView.leadingAnchor, constant: 16),
+            progressView.trailingAnchor.constraint(equalTo: topChrome.contentView.trailingAnchor, constant: -16),
+            progressView.bottomAnchor.constraint(equalTo: topChrome.contentView.bottomAnchor),
+            progressView.heightAnchor.constraint(equalToConstant: 2),
+        ])
+    }
+
+    private func buildCollapsedPill() {
+        collapsedPill.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPill.alpha = 0
+        collapsedPill.isUserInteractionEnabled = false
+        collapsedPill.isAccessibilityElement = true
+        collapsedPill.accessibilityTraits = .button
+        collapsedPill.accessibilityIdentifier = "browser-collapsed-pill"
+        collapsedPill.addAction(UIAction { [weak self] _ in
+            self?.setChromeCollapsed(false, animated: true)
+        }, for: .touchUpInside)
+
+        collapsedPillGlass.isUserInteractionEnabled = false
+        collapsedPillGlass.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPill.addSubview(collapsedPillGlass)
+
+        collapsedStatusDot.layer.cornerRadius = 3
+        collapsedStatusDot.clipsToBounds = true
+        collapsedStatusDot.translatesAutoresizingMaskIntoConstraints = false
+
+        collapsedFaviconView.contentMode = .scaleAspectFit
+        collapsedFaviconView.layer.cornerRadius = 3
+        collapsedFaviconView.clipsToBounds = true
+        collapsedFaviconView.tintColor = Palette.secondary
+        collapsedFaviconView.image = Self.defaultFaviconImage()
+        collapsedFaviconView.translatesAutoresizingMaskIntoConstraints = false
+
+        collapsedTitleLabel.font = Fonts.ui(.sansSemibold, 12)
+        collapsedTitleLabel.textColor = Palette.text
+        collapsedTitleLabel.lineBreakMode = .byTruncatingTail
+        collapsedTitleLabel.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
+
+        collapsedSeparatorLabel.text = "·"
+        collapsedSeparatorLabel.font = Fonts.ui(.sans, 12)
+        collapsedSeparatorLabel.textColor = Palette.tertiary
+        collapsedSeparatorLabel.setContentHuggingPriority(.required, for: .horizontal)
+        collapsedSeparatorLabel.setContentCompressionResistancePriority(.required, for: .horizontal)
+
+        collapsedDomainLabel.font = Fonts.ui(.sans, 12)
+        collapsedDomainLabel.textColor = Palette.secondary
+        collapsedDomainLabel.lineBreakMode = .byTruncatingTail
+        collapsedDomainLabel.setContentHuggingPriority(.defaultHigh, for: .horizontal)
+        collapsedDomainLabel.setContentCompressionResistancePriority(.defaultHigh, for: .horizontal)
+
+        let stack = UIStackView(arrangedSubviews: [
+            collapsedStatusDot,
+            collapsedFaviconView,
+            collapsedTitleLabel,
+            collapsedSeparatorLabel,
+            collapsedDomainLabel,
+        ])
+        stack.axis = .horizontal
+        stack.alignment = .center
+        stack.spacing = 5
+        stack.isUserInteractionEnabled = false
+        stack.translatesAutoresizingMaskIntoConstraints = false
+        collapsedPillGlass.contentView.addSubview(stack)
+
+        NSLayoutConstraint.activate([
+            collapsedPillGlass.topAnchor.constraint(equalTo: collapsedPill.topAnchor),
+            collapsedPillGlass.bottomAnchor.constraint(equalTo: collapsedPill.bottomAnchor),
+            collapsedPillGlass.leadingAnchor.constraint(equalTo: collapsedPill.leadingAnchor),
+            collapsedPillGlass.trailingAnchor.constraint(equalTo: collapsedPill.trailingAnchor),
+
+            collapsedStatusDot.widthAnchor.constraint(equalToConstant: 6),
+            collapsedStatusDot.heightAnchor.constraint(equalToConstant: 6),
+
+            collapsedFaviconView.widthAnchor.constraint(equalToConstant: 14),
+            collapsedFaviconView.heightAnchor.constraint(equalToConstant: 14),
+
+            stack.leadingAnchor.constraint(equalTo: collapsedPillGlass.contentView.leadingAnchor, constant: 12),
+            stack.trailingAnchor.constraint(equalTo: collapsedPillGlass.contentView.trailingAnchor, constant: -12),
+            stack.centerYAnchor.constraint(equalTo: collapsedPillGlass.contentView.centerYAnchor),
         ])
     }
 
     private func buildErrorBanner() {
         errorBanner.backgroundColor = Palette.color(.dangerWash)
+        errorBanner.layer.cornerRadius = 14
+        errorBanner.layer.cornerCurve = .continuous
         errorBanner.isHidden = true
         errorBanner.clipsToBounds = true
         errorBanner.translatesAutoresizingMaskIntoConstraints = false
@@ -309,23 +445,22 @@ final class ProxiedBrowserViewController: UIViewController {
     }
 
     private func buildBottomBar() {
-        bottomBar.backgroundColor = Palette.elevated
         bottomBar.translatesAutoresizingMaskIntoConstraints = false
-
-        bottomHairline.backgroundColor = Palette.hairline
-        bottomHairline.translatesAutoresizingMaskIntoConstraints = false
-        bottomBar.addSubview(bottomHairline)
 
         func configureToolButton(_ button: UIButton, symbol: String, label: String, id: String, action: @escaping () -> Void) {
             var config = UIButton.Configuration.plain()
-            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular))
+            config.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))
             config.baseForegroundColor = Palette.text
-            config.contentInsets = NSDirectionalEdgeInsets(top: 10, leading: 12, bottom: 10, trailing: 12)
+            config.contentInsets = NSDirectionalEdgeInsets(top: 8, leading: 10, bottom: 8, trailing: 10)
             button.configuration = config
             button.accessibilityLabel = label
             button.accessibilityIdentifier = id
             button.translatesAutoresizingMaskIntoConstraints = false
             button.addAction(UIAction { _ in action() }, for: .touchUpInside)
+            NSLayoutConstraint.activate([
+                button.widthAnchor.constraint(greaterThanOrEqualToConstant: 42),
+                button.heightAnchor.constraint(equalToConstant: 40),
+            ])
         }
 
         configureToolButton(backButton, symbol: "chevron.backward", label: "Back", id: "browser-back") { [weak self] in
@@ -352,79 +487,316 @@ final class ProxiedBrowserViewController: UIViewController {
 
         let stack = UIStackView(arrangedSubviews: [backButton, forwardButton, reloadButton, shareButton, safariButton])
         stack.axis = .horizontal
-        stack.distribution = .equalSpacing
+        stack.spacing = 4
         stack.alignment = .center
         stack.translatesAutoresizingMaskIntoConstraints = false
-        bottomBar.addSubview(stack)
+        bottomBar.contentView.addSubview(stack)
 
         NSLayoutConstraint.activate([
-            bottomHairline.topAnchor.constraint(equalTo: bottomBar.topAnchor),
-            bottomHairline.leadingAnchor.constraint(equalTo: bottomBar.leadingAnchor),
-            bottomHairline.trailingAnchor.constraint(equalTo: bottomBar.trailingAnchor),
-            bottomHairline.heightAnchor.constraint(equalToConstant: 1 / max(1, traitCollection.displayScale)),
-
-            stack.topAnchor.constraint(equalTo: bottomBar.topAnchor, constant: 2),
-            stack.leadingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.leadingAnchor, constant: 16),
-            stack.trailingAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.trailingAnchor, constant: -16),
-            stack.bottomAnchor.constraint(equalTo: bottomBar.safeAreaLayoutGuide.bottomAnchor, constant: -2),
-            stack.heightAnchor.constraint(equalToConstant: 44),
+            stack.leadingAnchor.constraint(equalTo: bottomBar.contentView.leadingAnchor, constant: 8),
+            stack.trailingAnchor.constraint(equalTo: bottomBar.contentView.trailingAnchor, constant: -8),
+            stack.topAnchor.constraint(equalTo: bottomBar.contentView.topAnchor, constant: 2),
+            stack.bottomAnchor.constraint(equalTo: bottomBar.contentView.bottomAnchor, constant: -2),
         ])
     }
 
     private func layoutHierarchy() {
-        view.addSubview(topChrome)
-        view.addSubview(errorBanner)
         view.addSubview(webContainer)
+        view.addSubview(errorBanner)
+        view.addSubview(topChrome)
+        view.addSubview(collapsedPill)
         view.addSubview(bottomBar)
 
-        let hairlineHeight = 1 / max(1, traitCollection.displayScale)
         let bannerZeroHeight = errorBanner.heightAnchor.constraint(equalToConstant: 0)
         errorBannerHeightConstraint = bannerZeroHeight
 
+        let topTop = topChrome.topAnchor.constraint(equalTo: view.topAnchor, constant: 8)
+        let topLeading = topChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor, constant: 10)
+        let topTrailing = topChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor, constant: -10)
+        topChromeTopConstraint = topTop
+        topChromeLeadingConstraint = topLeading
+        topChromeTrailingConstraint = topTrailing
+
+        let pillTop = collapsedPill.topAnchor.constraint(equalTo: view.topAnchor, constant: 8)
+        let pillMaxWidth = collapsedPill.widthAnchor.constraint(lessThanOrEqualToConstant: 260)
+        collapsedPillTopConstraint = pillTop
+        collapsedPillMaxWidthConstraint = pillMaxWidth
+
         NSLayoutConstraint.activate([
-            topChrome.topAnchor.constraint(equalTo: view.topAnchor),
-            topChrome.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            topChrome.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-
-            closeButton.leadingAnchor.constraint(equalTo: topChrome.safeAreaLayoutGuide.leadingAnchor, constant: 8),
-            closeButton.topAnchor.constraint(equalTo: topChrome.safeAreaLayoutGuide.topAnchor, constant: 8),
-            closeButton.widthAnchor.constraint(equalToConstant: 32),
-            closeButton.heightAnchor.constraint(equalToConstant: 36),
-
-            urlContainer.leadingAnchor.constraint(equalTo: closeButton.trailingAnchor, constant: 4),
-            urlContainer.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            urlContainer.heightAnchor.constraint(equalToConstant: 36),
-
-            hostPill.leadingAnchor.constraint(equalTo: urlContainer.trailingAnchor, constant: 8),
-            hostPill.trailingAnchor.constraint(equalTo: topChrome.safeAreaLayoutGuide.trailingAnchor, constant: -10),
-            hostPill.centerYAnchor.constraint(equalTo: closeButton.centerYAnchor),
-            hostPill.heightAnchor.constraint(equalToConstant: 32),
-
-            topHairline.topAnchor.constraint(equalTo: closeButton.bottomAnchor, constant: 8),
-            topHairline.leadingAnchor.constraint(equalTo: topChrome.leadingAnchor),
-            topHairline.trailingAnchor.constraint(equalTo: topChrome.trailingAnchor),
-            topHairline.bottomAnchor.constraint(equalTo: topChrome.bottomAnchor),
-            topHairline.heightAnchor.constraint(equalToConstant: hairlineHeight),
-
-            progressView.leadingAnchor.constraint(equalTo: topChrome.leadingAnchor),
-            progressView.trailingAnchor.constraint(equalTo: topChrome.trailingAnchor),
-            progressView.bottomAnchor.constraint(equalTo: topChrome.bottomAnchor),
-            progressView.heightAnchor.constraint(equalToConstant: 2),
-
-            errorBanner.topAnchor.constraint(equalTo: topChrome.bottomAnchor),
-            errorBanner.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            errorBanner.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bannerZeroHeight,
-
-            webContainer.topAnchor.constraint(equalTo: errorBanner.bottomAnchor),
+            webContainer.topAnchor.constraint(equalTo: view.topAnchor),
             webContainer.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webContainer.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webContainer.bottomAnchor.constraint(equalTo: bottomBar.topAnchor),
+            webContainer.bottomAnchor.constraint(equalTo: view.bottomAnchor),
 
-            bottomBar.leadingAnchor.constraint(equalTo: view.leadingAnchor),
-            bottomBar.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            bottomBar.bottomAnchor.constraint(equalTo: view.bottomAnchor),
+            topTop,
+            topLeading,
+            topTrailing,
+            topChrome.heightAnchor.constraint(equalToConstant: Self.topBarHeight),
+
+            pillTop,
+            collapsedPill.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            collapsedPill.heightAnchor.constraint(equalToConstant: Self.collapsedPillHeight),
+            pillMaxWidth,
+
+            errorBanner.topAnchor.constraint(equalTo: topChrome.bottomAnchor, constant: 6),
+            errorBanner.leadingAnchor.constraint(equalTo: topChrome.leadingAnchor),
+            errorBanner.trailingAnchor.constraint(equalTo: topChrome.trailingAnchor),
+            bannerZeroHeight,
+
+            bottomBar.centerXAnchor.constraint(equalTo: view.centerXAnchor),
+            bottomBar.bottomAnchor.constraint(equalTo: view.safeAreaLayoutGuide.bottomAnchor, constant: -Self.bottomBarMargin),
+            bottomBar.heightAnchor.constraint(equalToConstant: Self.bottomBarHeight),
+            bottomBar.leadingAnchor.constraint(greaterThanOrEqualTo: view.safeAreaLayoutGuide.leadingAnchor, constant: 12),
+            bottomBar.trailingAnchor.constraint(lessThanOrEqualTo: view.safeAreaLayoutGuide.trailingAnchor, constant: -12),
         ])
+    }
+
+    // MARK: Floating Chrome Layout & Scroll Collapse
+
+    private func updateTopChromeLayout() {
+        guard view.bounds.width > 0 else { return }
+        let layout = ProxiedBrowserTopLayout.compute(
+            viewWidth: view.bounds.width,
+            safeAreaTop: view.safeAreaInsets.top,
+            safeAreaLeft: view.safeAreaInsets.left,
+            safeAreaRight: view.safeAreaInsets.right,
+            isRegularHorizontal: traitCollection.horizontalSizeClass == .regular
+        )
+        guard layout != lastAppliedTopLayout else { return }
+        lastAppliedTopLayout = layout
+
+        topChromeTopConstraint?.constant = layout.expandedTopOffset
+        topChromeLeadingConstraint?.constant = layout.expandedLeadingOffset
+        topChromeTrailingConstraint?.constant = -layout.expandedTrailingOffset
+        collapsedPillTopConstraint?.constant = layout.collapsedTopOffset
+        collapsedPillMaxWidthConstraint?.constant = layout.collapsedMaxWidth
+    }
+
+    private func updateWebViewInsets() {
+        guard let scrollView = webView?.scrollView else { return }
+        let topBarOffset = topChromeTopConstraint?.constant ?? max(view.safeAreaInsets.top, 8)
+        let errorExtra: CGFloat = errorBanner.isHidden ? 0 : (errorBanner.bounds.height + 6)
+        let topInset = topBarOffset + Self.topBarHeight + 8 + errorExtra
+        let bottomInset = view.safeAreaInsets.bottom + Self.bottomBarHeight + Self.bottomBarMargin + 8
+        let newInset = UIEdgeInsets(
+            top: topInset,
+            left: view.safeAreaInsets.left,
+            bottom: bottomInset,
+            right: view.safeAreaInsets.right
+        )
+        guard scrollView.contentInset != newInset else { return }
+
+        let oldTopInset = scrollView.contentInset.top
+        let wasAtTop = !hasAppliedInitialWebInset || abs(scrollView.contentOffset.y + oldTopInset) <= 2
+
+        isApplyingInsets = true
+        scrollView.contentInset = newInset
+        scrollView.verticalScrollIndicatorInsets = UIEdgeInsets(top: newInset.top, left: 0, bottom: newInset.bottom, right: 0)
+        if wasAtTop {
+            scrollView.contentOffset = CGPoint(x: scrollView.contentOffset.x, y: -newInset.top)
+        }
+        hasAppliedInitialWebInset = true
+        isApplyingInsets = false
+    }
+
+    private func setChromeCollapsed(_ collapsed: Bool, animated: Bool) {
+        scrollChrome.setCollapsed(collapsed)
+        applyChromeCollapsed(collapsed, animated: animated)
+    }
+
+    private func applyChromeCollapsed(_ collapsed: Bool, animated: Bool) {
+        guard isChromeCollapsed != collapsed || !animated else { return }
+        isChromeCollapsed = collapsed
+
+        let reduceMotion = UIAccessibility.isReduceMotionEnabled
+        let apply = {
+            if collapsed {
+                self.topChrome.alpha = 0
+                self.topChrome.transform = reduceMotion ? .identity : CGAffineTransform(translationX: 0, y: -12)
+                self.topChrome.isUserInteractionEnabled = false
+
+                self.collapsedPill.alpha = 1
+                self.collapsedPill.transform = .identity
+                self.collapsedPill.isUserInteractionEnabled = true
+
+                self.bottomBar.alpha = 0
+                self.bottomBar.transform = reduceMotion ? .identity : CGAffineTransform(translationX: 0, y: 64)
+                self.bottomBar.isUserInteractionEnabled = false
+            } else {
+                self.topChrome.alpha = 1
+                self.topChrome.transform = .identity
+                self.topChrome.isUserInteractionEnabled = true
+
+                self.collapsedPill.alpha = 0
+                self.collapsedPill.transform = reduceMotion ? .identity : CGAffineTransform(translationX: 0, y: -8)
+                self.collapsedPill.isUserInteractionEnabled = false
+
+                self.bottomBar.alpha = 1
+                self.bottomBar.transform = .identity
+                self.bottomBar.isUserInteractionEnabled = true
+            }
+        }
+
+        if !animated {
+            apply()
+            return
+        }
+
+        if reduceMotion {
+            UIView.animate(withDuration: 0.2, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction], animations: apply)
+        } else {
+            UIView.animate(
+                withDuration: 0.26,
+                delay: 0,
+                usingSpringWithDamping: 0.88,
+                initialSpringVelocity: 0,
+                options: [.beginFromCurrentState, .allowUserInteraction],
+                animations: apply
+            )
+        }
+    }
+
+    private func updateCollapsedPillContent() {
+        let url = activeURL()
+        let display = ProxiedBrowserPillDisplay.format(pageTitle: webView?.title, url: url)
+
+        if let title = display.title, !display.domain.isEmpty {
+            collapsedTitleLabel.text = title
+            collapsedTitleLabel.isHidden = false
+            collapsedSeparatorLabel.isHidden = false
+            collapsedDomainLabel.text = display.domain
+            collapsedDomainLabel.isHidden = false
+            collapsedPill.accessibilityLabel = "Expand address bar, \(title), \(display.domain)"
+        } else if let title = display.title {
+            collapsedTitleLabel.text = title
+            collapsedTitleLabel.isHidden = false
+            collapsedSeparatorLabel.isHidden = true
+            collapsedDomainLabel.isHidden = true
+            collapsedPill.accessibilityLabel = "Expand address bar, \(title)"
+        } else {
+            collapsedTitleLabel.isHidden = true
+            collapsedSeparatorLabel.isHidden = true
+            collapsedDomainLabel.text = display.domain
+            collapsedDomainLabel.isHidden = display.domain.isEmpty
+            collapsedPill.accessibilityLabel = display.domain.isEmpty
+                ? "Expand address bar"
+                : "Expand address bar, \(display.domain)"
+        }
+
+        if let deviceId = selectedDeviceId {
+            let online = app.browserProxyDevices.contains(where: { $0.id == deviceId })
+            collapsedStatusDot.backgroundColor = online ? Palette.success : Palette.warning
+            collapsedStatusDot.isHidden = false
+        } else {
+            collapsedStatusDot.isHidden = true
+        }
+
+        if let key = faviconCacheKey(for: url), let cached = faviconCache[key] {
+            collapsedFaviconView.image = cached
+        } else {
+            collapsedFaviconView.image = Self.defaultFaviconImage()
+        }
+    }
+
+    private func faviconCacheKey(for url: URL?) -> String? {
+        guard let host = url?.host?.lowercased(), !host.isEmpty else { return nil }
+        return "\(selectedDeviceId ?? "direct")|\(host)"
+    }
+
+    private static func defaultFaviconImage() -> UIImage? {
+        UIImage(systemName: "globe", withConfiguration: UIImage.SymbolConfiguration(pointSize: 12, weight: .medium))
+    }
+
+    private func fetchFavicon(for targetWebView: WKWebView) {
+        faviconTask?.cancel()
+        guard let url = targetWebView.url, ProxiedBrowserURL.isHTTP(url),
+              let cacheKey = faviconCacheKey(for: url)
+        else {
+            collapsedFaviconView.image = Self.defaultFaviconImage()
+            return
+        }
+
+        if let cached = faviconCache[cacheKey] {
+            collapsedFaviconView.image = cached
+        }
+
+        let js = """
+        const links = Array.from(document.querySelectorAll('link[rel]')).filter(el => {
+          const rel = (el.getAttribute('rel') || '').toLowerCase().split(/\\s+/);
+          return rel.includes('icon') || rel.includes('apple-touch-icon');
+        });
+        const candidates = [];
+        for (const el of links) {
+          if (el.href) candidates.push(el.href);
+        }
+        if (location.origin && location.origin !== 'null') {
+          candidates.push(location.origin + '/favicon.ico');
+        }
+        async function rasterizeIfSVG(dataUrl) {
+          if (!dataUrl.startsWith('data:image/svg+xml')) return dataUrl;
+          return await new Promise((resolve) => {
+            const img = new Image();
+            img.onload = () => {
+              try {
+                const canvas = document.createElement('canvas');
+                canvas.width = 48;
+                canvas.height = 48;
+                const ctx = canvas.getContext('2d');
+                if (!ctx) return resolve(null);
+                ctx.drawImage(img, 0, 0, 48, 48);
+                resolve(canvas.toDataURL('image/png'));
+              } catch (_) {
+                resolve(null);
+              }
+            };
+            img.onerror = () => resolve(null);
+            img.src = dataUrl;
+          });
+        }
+        const seen = new Set();
+        for (const iconUrl of candidates) {
+          if (!iconUrl || seen.has(iconUrl)) continue;
+          seen.add(iconUrl);
+          if (iconUrl.startsWith('data:image/')) {
+            const out = await rasterizeIfSVG(iconUrl);
+            if (out) return out;
+            continue;
+          }
+          try {
+            const resp = await fetch(iconUrl, { credentials: 'include' });
+            if (!resp.ok) continue;
+            const ct = (resp.headers.get('content-type') || '').toLowerCase();
+            if (ct.includes('text/html')) continue;
+            const blob = await resp.blob();
+            if (!blob.size || blob.size > 512 * 1024) continue;
+            const dataUrl = await new Promise((resolve) => {
+              const reader = new FileReader();
+              reader.onloadend = () => resolve(typeof reader.result === 'string' ? reader.result : null);
+              reader.onerror = () => resolve(null);
+              reader.readAsDataURL(blob);
+            });
+            if (!dataUrl) continue;
+            const out = await rasterizeIfSVG(dataUrl);
+            if (out) return out;
+          } catch (_) {}
+        }
+        return null;
+        """
+
+        faviconTask = Task { @MainActor [weak self, weak targetWebView] in
+            guard let self, let targetWebView else { return }
+            let result = try? await targetWebView.callAsyncJavaScript(js, arguments: [:], in: nil, contentWorld: .page)
+            guard !Task.isCancelled, self.webView === targetWebView else { return }
+            guard let dataURL = result as? String,
+                  let data = ProxiedBrowserChrome.decodeDataURLImageData(dataURL),
+                  let image = UIImage(data: data)
+            else { return }
+
+            self.faviconCache[cacheKey] = image
+            if self.faviconCacheKey(for: self.activeURL()) == cacheKey {
+                self.collapsedFaviconView.image = image
+            }
+        }
     }
 
     // MARK: Host Picker
@@ -509,6 +881,7 @@ final class ProxiedBrowserViewController: UIViewController {
 
         hostPill.configuration = config
         hostPill.accessibilityLabel = "Route: \(titleText)"
+        updateCollapsedPillContent()
     }
 
     private func updateEmptyState() {
@@ -587,9 +960,12 @@ final class ProxiedBrowserViewController: UIViewController {
 
     private func rebuildWebView(deviceId: String?, proxyInfo: BrowserProxyInfo?) {
         observations.removeAll()
+        faviconTask?.cancel()
+        faviconTask = nil
         webView?.stopLoading()
         webView?.navigationDelegate = nil
         webView?.uiDelegate = nil
+        webView?.scrollView.delegate = nil
         webView?.removeFromSuperview()
 
         let storeId = ProxiedBrowserURL.dataStoreIdentifier(forDeviceId: deviceId)
@@ -612,6 +988,8 @@ final class ProxiedBrowserViewController: UIViewController {
         wv.allowsBackForwardNavigationGestures = true
         wv.backgroundColor = Palette.background
         wv.isOpaque = false
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.scrollView.delegate = self
         wv.translatesAutoresizingMaskIntoConstraints = false
 
         webContainer.insertSubview(wv, belowSubview: emptyStateView)
@@ -623,7 +1001,12 @@ final class ProxiedBrowserViewController: UIViewController {
         ])
 
         webView = wv
+        hasAppliedInitialWebInset = false
+        scrollChrome.reset()
+        applyChromeCollapsed(false, animated: false)
         observeWebView(wv)
+        updateWebViewInsets()
+        updateCollapsedPillContent()
         updateEmptyState()
         updateToolbarButtons()
     }
@@ -656,6 +1039,9 @@ final class ProxiedBrowserViewController: UIViewController {
             wv.observe(\.canGoForward, options: [.new]) { [weak self] _, _ in
                 Task { @MainActor [weak self] in self?.updateToolbarButtons() }
             },
+            wv.observe(\.title, options: [.new]) { [weak self] _, _ in
+                Task { @MainActor [weak self] in self?.updateCollapsedPillContent() }
+            },
             wv.observe(\.url, options: [.new]) { [weak self] view, _ in
                 Task { @MainActor [weak self] in
                     guard let self, let url = view.url else { return }
@@ -663,6 +1049,7 @@ final class ProxiedBrowserViewController: UIViewController {
                     if !self.urlField.isFirstResponder {
                         self.urlField.text = url.absoluteString
                     }
+                    self.updateCollapsedPillContent()
                     self.updateEmptyState()
                     self.updateToolbarButtons()
                 }
@@ -673,6 +1060,8 @@ final class ProxiedBrowserViewController: UIViewController {
     private func load(_ url: URL) {
         cookieSyncTask?.cancel()
         cookieSyncTask = nil
+        faviconTask?.cancel()
+        faviconTask = nil
 
         pendingURL = url
         currentURL = url
@@ -680,6 +1069,8 @@ final class ProxiedBrowserViewController: UIViewController {
             urlField.text = url.absoluteString
         }
         hideErrorBanner()
+        setChromeCollapsed(false, animated: true)
+        updateCollapsedPillContent()
         updateEmptyState()
         updateToolbarButtons()
 
@@ -724,6 +1115,8 @@ final class ProxiedBrowserViewController: UIViewController {
         proxyStartTask = nil
         cookieSyncTask?.cancel()
         cookieSyncTask = nil
+        faviconTask?.cancel()
+        faviconTask = nil
         guard proxyRunning else { return }
         proxyRunning = false
         (proxyClient ?? app.client)?.stopBrowserProxy()
@@ -824,10 +1217,10 @@ final class ProxiedBrowserViewController: UIViewController {
                 } else {
                     message = "Synced \(injected) cookies from Ora"
                 }
-                Toast.show(message, in: self.view.window, above: self.bottomBar)
+                Toast.show(message, in: self.view.window, above: self.isChromeCollapsed ? nil : self.bottomBar)
             } catch {
                 guard !Task.isCancelled, self.selectedDeviceId == deviceId else { return }
-                Toast.show("Couldn't sync cookies from Ora", in: self.view.window, above: self.bottomBar)
+                Toast.show("Couldn't sync cookies from Ora", in: self.view.window, above: self.isChromeCollapsed ? nil : self.bottomBar)
             }
         }
     }
@@ -835,11 +1228,14 @@ final class ProxiedBrowserViewController: UIViewController {
     // MARK: Error Banner & Toolbar Helpers
 
     private func showErrorBanner(_ message: String) {
+        setChromeCollapsed(false, animated: true)
         errorLabel.text = message
         errorBanner.isHidden = false
         errorBannerHeightConstraint?.isActive = false
         UIView.animate(withDuration: 0.2) {
             self.view.layoutIfNeeded()
+        } completion: { _ in
+            self.updateWebViewInsets()
         }
     }
 
@@ -849,6 +1245,8 @@ final class ProxiedBrowserViewController: UIViewController {
         errorBannerHeightConstraint?.isActive = true
         UIView.animate(withDuration: 0.2) {
             self.view.layoutIfNeeded()
+        } completion: { _ in
+            self.updateWebViewInsets()
         }
     }
 
@@ -867,7 +1265,7 @@ final class ProxiedBrowserViewController: UIViewController {
 
         var config = reloadButton.configuration
         let symbol = isLoading ? "xmark" : "arrow.clockwise"
-        config?.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 17, weight: .regular))
+        config?.image = UIImage(systemName: symbol, withConfiguration: UIImage.SymbolConfiguration(pointSize: 16, weight: .medium))
         reloadButton.configuration = config
         reloadButton.accessibilityLabel = isLoading ? "Stop" : "Reload"
     }
@@ -885,6 +1283,7 @@ final class ProxiedBrowserViewController: UIViewController {
 
 extension ProxiedBrowserViewController: UITextFieldDelegate {
     func textFieldDidBeginEditing(_ textField: UITextField) {
+        setChromeCollapsed(false, animated: true)
         // Select all text on focus for quick replacement.
         DispatchQueue.main.async {
             textField.selectAll(nil)
@@ -947,7 +1346,9 @@ extension ProxiedBrowserViewController: WKNavigationDelegate {
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         hideErrorBanner()
+        updateCollapsedPillContent()
         updateToolbarButtons()
+        fetchFavicon(for: webView)
     }
 
     func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
@@ -973,6 +1374,33 @@ extension ProxiedBrowserViewController: WKNavigationDelegate {
         }
         showErrorBanner("\(prefix): \(error.localizedDescription)")
         updateToolbarButtons()
+    }
+}
+
+// MARK: - UIScrollViewDelegate
+
+extension ProxiedBrowserViewController: UIScrollViewDelegate {
+    func scrollViewDidScroll(_ scrollView: UIScrollView) {
+        guard scrollView === webView?.scrollView, !isApplyingInsets else { return }
+        let shouldCollapse = scrollChrome.didScroll(
+            offsetY: scrollView.contentOffset.y,
+            contentHeight: scrollView.contentSize.height,
+            boundsHeight: scrollView.bounds.height,
+            topInset: scrollView.contentInset.top,
+            bottomInset: scrollView.contentInset.bottom,
+            isEditingURL: urlField.isFirstResponder,
+            isShowingError: !errorBanner.isHidden
+        )
+        if shouldCollapse != isChromeCollapsed {
+            applyChromeCollapsed(shouldCollapse, animated: true)
+        }
+    }
+
+    func scrollViewShouldScrollToTop(_ scrollView: UIScrollView) -> Bool {
+        if scrollView === webView?.scrollView {
+            setChromeCollapsed(false, animated: true)
+        }
+        return true
     }
 }
 
