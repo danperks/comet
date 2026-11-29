@@ -19,6 +19,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     /// other chat. Rightmost-first, it sits just after ⋯.
     private var newChatItem: UIBarButtonItem!
     private var voiceItem: UIBarButtonItem!
+    private var browserItem: UIBarButtonItem!
     private var terminalItem: UIBarButtonItem!
     private var transcriptWorkspaceToken: AnyObject?
     /// Shown beside another session (the inspector holds a side chat): it
@@ -92,6 +93,9 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             self.presentVoiceStage(app: self.app, source: nil)
         })
         voice.accessibilityIdentifier = "session-voice"
+        let browser = Self.makeBrowserBarItem { [weak self] in
+            self?.openBrowser()
+        }
         let terminal = UIBarButtonItem(title: "Terminal", image: UIImage(systemName: "apple.terminal"), primaryAction: UIAction { [weak self] _ in
             self?.openTerminal()
         })
@@ -101,6 +105,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             terminal.visibilityPriority = .standard
         }
         voiceItem = voice
+        browserItem = browser
         terminalItem = terminal
         navigationItem.leftItemsSupplementBackButton = false
         navigationItem.additionalOverflowItems = sessionOverflow(title: "", subtitle: "")
@@ -411,7 +416,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         installSessionNavItems(showsNewChat: visible)
     }
 
-    /// Remote Desktop, Voice, Terminal, and a coordinator's Agent are each a single-item
+    /// Remote Desktop, Voice, Browser, Terminal, and a coordinator's Agent are each a single-item
     /// `trailingItemGroups` entry (round buttons in the Duo vertical bar). New chat is
     /// the only pinned item.
     /// Pin stays in the system overflow menu.
@@ -425,8 +430,8 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
 
     private func installSessionNavItems(showsNewChat: Bool) {
         showsNewChatInBar = showsNewChat
-        guard let newChatItem, let voiceItem, let terminalItem else { return }
-        var actions = [voiceItem, terminalItem]
+        guard let newChatItem, let voiceItem, let browserItem, let terminalItem else { return }
+        var actions = [voiceItem, browserItem, terminalItem]
         if let screen = ZeronSessionHooks.screenBarItem(self) {
             actions.insert(screen, at: 0)
         }
@@ -440,6 +445,18 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             showsNewChat: showsNewChat,
             overflow: navigationItem.additionalOverflowItems ?? UIDeferredMenuElement { _ in }
         )
+    }
+
+    /// Standard item: tap opens the proxied browser for this chat's host.
+    static func makeBrowserBarItem(open: @escaping () -> Void) -> UIBarButtonItem {
+        let item = UIBarButtonItem(title: "Browser", image: UIImage(systemName: "globe"), primaryAction: UIAction { _ in
+            open()
+        })
+        item.accessibilityIdentifier = "session-browser"
+        if #available(iOS 27.0, *) {
+            item.visibilityPriority = .standard
+        }
+        return item
     }
 
     /// The project's logo, or its letter tile. No mark when the chat has no project.
@@ -507,6 +524,21 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     func openTerminal() {
         let tabs = app.terminals.tabs(for: chatId)
         presentCompanion(TerminalViewController(app: app, chatId: chatId, tab: tabs.first(where: \.isLive)))
+    }
+
+    func openBrowser() {
+        let deviceId = app.onlineProxyHost(forChatId: chatId)?.id
+        if let router {
+            router.openBrowser(url: nil, deviceId: deviceId)
+        } else {
+            let browser = ProxiedBrowserViewController(app: app, url: nil, initialDeviceId: deviceId)
+            browser.modalPresentationStyle = .pageSheet
+            if let sheet = browser.sheetPresentationController {
+                sheet.detents = [.large()]
+                sheet.prefersGrabberVisible = false
+            }
+            present(browser, animated: true)
+        }
     }
 
     override var keyCommands: [UIKeyCommand]? {

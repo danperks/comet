@@ -14,10 +14,10 @@ import UIKit
 /// UIBarButtonItem.h: `visibilityPriority` — higher values are kept longer when
 /// space is constrained. A single item's fixed group inherits that priority
 /// ("When an item is placed in an implicit group, the group inherits this priority").
-/// New chat is High, Voice and Terminal Standard, Remote Desktop Low.
+/// New chat is High, Voice, Browser, and Terminal Standard, Remote Desktop Low.
 enum SessionNavInstall {
     /// Leading-to-trailing (top-to-bottom in the Duo vertical bar):
-    /// one single-item group each for Remote Desktop (when present), Voice, Terminal,
+    /// one single-item group each for Remote Desktop (when present), Voice, Browser, Terminal,
     /// and Agent (on a coordinator).
     /// New chat is the only `pinnedTrailingGroup` item when shown.
     /// Pin is overflow-only (`additionalOverflowItems`).

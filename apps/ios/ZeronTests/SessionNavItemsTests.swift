@@ -12,11 +12,12 @@ final class SessionNavItemsTests: XCTestCase {
             plus.visibilityPriority = .high
         }
         let voice = UIBarButtonItem(title: "Voice", image: UIImage(systemName: "waveform"))
+        let browser = UIBarButtonItem(title: "Browser", image: UIImage(systemName: "globe"))
         let terminal = UIBarButtonItem(title: "Terminal", image: UIImage(systemName: "apple.terminal"))
         let screen = UIBarButtonItem(title: "Remote Desktop", image: UIImage(systemName: "display"))
-        SessionNavInstall.apply(to: item, actions: [screen, voice, terminal], newChat: plus, showsNewChat: true, overflow: UIDeferredMenuElement { _ in })
+        SessionNavInstall.apply(to: item, actions: [screen, voice, browser, terminal], newChat: plus, showsNewChat: true, overflow: UIDeferredMenuElement { _ in })
         XCTAssertFalse(item.leftItemsSupplementBackButton)
-        XCTAssertEqual(item.trailingItemGroups.map { $0.barButtonItems.map(\.title) }, [["Remote Desktop"], ["Voice"], ["Terminal"]])
+        XCTAssertEqual(item.trailingItemGroups.map { $0.barButtonItems.map(\.title) }, [["Remote Desktop"], ["Voice"], ["Browser"], ["Terminal"]])
         XCTAssertTrue(item.trailingItemGroups.allSatisfy { $0.barButtonItems.count == 1 && $0.representativeItem == nil })
         guard let pinned = item.pinnedTrailingGroup else {
             XCTFail("pinnedTrailingGroup holds New chat")
@@ -75,6 +76,20 @@ final class SessionNavItemsTests: XCTestCase {
         _ = opened
         if #available(iOS 27.0, *) {
             XCTAssertEqual(item.visibilityPriority, .low)
+        }
+    }
+
+    @MainActor
+    func testBrowserItemIsStandardWithPrimaryAction() {
+        var opened = false
+        let item = SessionViewController.makeBrowserBarItem { opened = true }
+        XCTAssertNil(item.customView)
+        XCTAssertEqual(item.title, "Browser")
+        XCTAssertEqual(item.accessibilityIdentifier, "session-browser")
+        XCTAssertNotNil(item.primaryAction)
+        _ = opened
+        if #available(iOS 27.0, *) {
+            XCTAssertEqual(item.visibilityPriority, .standard)
         }
     }
 }
