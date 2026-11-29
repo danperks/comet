@@ -389,7 +389,7 @@ impl McpServers {
     /// [`RUN_REFRESH_WAIT`]; past that, or offline, the run takes what's
     /// known. Runs starting together share one listing.
     pub async fn refresh_for_run(&self) {
-        if self.vault_client_raw().is_none() {
+        if self.vault_client().is_none() {
             return;
         }
         let fresh = |listed: Option<Instant>| listed.is_some_and(|at| at.elapsed() < RUN_REFRESH_AGE);
@@ -2709,6 +2709,277 @@ mod tests {
         assert_eq!(names(&mgr), ["context7", "linear"]);
 
         server_task.abort();
+    }
+
+    #[tokio::test]
+    async fn self_hosted_503_exposes_migrated_local_servers_to_list_runs_and_unfurl() {
+        // 1. Mock self-hosted edge returning 503 "not configured" on Vault endpoints.
+        let edge_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let edge_base = format!("http://127.0.0.1:{}", edge_listener.local_addr().unwrap().port());
+        let edge_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = edge_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = r#"{"error":"unavailable","message":"The credential vault is not configured."}"#;
+                    let resp = format!(
+                        "HTTP/1.1 503 Service Unavailable\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // 2. Mock OAuth token endpoint for pre-expiry refresh of migrated Linear server.
+        let oauth_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let oauth_token_url = format!(
+            "http://127.0.0.1:{}/oauth/token",
+            oauth_listener.local_addr().unwrap().port()
+        );
+        let oauth_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = oauth_listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let body = serde_json::json!({
+                        "access_token": "synth-linear-refreshed",
+                        "refresh_token": "synth-linear-refresh-2",
+                        "token_type": "bearer",
+                        "expires_in": 3600
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // 3. Mock Slack MCP HTTP server verifying Bearer auth and serving tools/list + tools/call.
+        let slack_listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+        let slack_url = format!(
+            "http://127.0.0.1:{}/mcp",
+            slack_listener.local_addr().unwrap().port()
+        );
+        let slack_auth_seen = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let slack_auth_srv = slack_auth_seen.clone();
+        let slack_task = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = slack_listener.accept().await {
+                let auth_log = slack_auth_srv.clone();
+                tokio::spawn(async move {
+                    let mut buf = Vec::new();
+                    let mut chunk = [0u8; 4096];
+                    let header_end = loop {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            return;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                            break pos + 4;
+                        }
+                    };
+                    let head = String::from_utf8_lossy(&buf[..header_end]).into_owned();
+                    let mut content_len = 0usize;
+                    for line in head.lines().skip(1) {
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("authorization") {
+                                auth_log.lock().unwrap().push(v.trim().to_owned());
+                            } else if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse().unwrap_or(0);
+                            }
+                        }
+                    }
+                    while buf.len() - header_end < content_len {
+                        let n = stream.read(&mut chunk).await.unwrap_or(0);
+                        if n == 0 {
+                            break;
+                        }
+                        buf.extend_from_slice(&chunk[..n]);
+                    }
+                    let req_body: Value =
+                        serde_json::from_slice(&buf[header_end..]).unwrap_or_default();
+                    let id = req_body.get("id").cloned().unwrap_or(serde_json::json!(1));
+                    let method = req_body
+                        .get("method")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let body = match method {
+                        "initialize" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "protocolVersion": "2025-03-26", "capabilities": {} }
+                        })
+                        .to_string(),
+                        "notifications/initialized" => String::new(),
+                        "tools/list" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": { "tools": [{ "name": "slack_read_thread" }] }
+                        })
+                        .to_string(),
+                        "tools/call" => serde_json::json!({
+                            "jsonrpc": "2.0",
+                            "id": id,
+                            "result": {
+                                "structuredContent": {
+                                    "channel": { "name": "forge-ops" },
+                                    "messages": [{
+                                        "user_name": "Ada",
+                                        "text": "Migrated Slack MCP works!"
+                                    }]
+                                }
+                            }
+                        })
+                        .to_string(),
+                        _ => serde_json::json!({ "jsonrpc": "2.0", "id": id, "result": {} })
+                            .to_string(),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+
+        // 4. Seed synthetic legacy Forge files in data_dir.
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_servers = serde_json::json!({
+            "servers": [
+                {
+                    "id": "slack-spacexaifte",
+                    "name": "Slack - SpaceXAIFTE",
+                    "enabled": true,
+                    "kind": "network",
+                    "transport": "streamable-http",
+                    "url": slack_url
+                },
+                {
+                    "id": "ora-browser",
+                    "name": "Ora Browser",
+                    "enabled": true,
+                    "kind": "network",
+                    "url": "http://127.0.0.1:47100/mcp"
+                },
+                {
+                    "id": "linear",
+                    "name": "Linear",
+                    "enabled": true,
+                    "kind": "oauth",
+                    "url": "https://mcp.linear.app/mcp"
+                }
+            ]
+        });
+        let legacy_secrets = serde_json::json!({
+            "servers": {
+                "slack-spacexaifte": {
+                    "bearer": "synth-slack-bearer"
+                },
+                "linear": {
+                    "oauth": {
+                        "accessToken": "synth-linear-expiring",
+                        "refreshToken": "synth-linear-refresh",
+                        "expiresAtMs": crate::now_ms() + 10_000,
+                        "tokenType": "bearer",
+                        "clientId": "linear-client",
+                        "tokenEndpoint": oauth_token_url
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join("mcp-servers.json"),
+            serde_json::to_vec_pretty(&legacy_servers).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("mcp-secrets.json"),
+            serde_json::to_vec_pretty(&legacy_secrets).unwrap(),
+        )
+        .unwrap();
+
+        let profile = EngineProfile::synced(dir.path(), "org-self", "user-self");
+        let signer =
+            VaultDeviceSigner::Laptop(Arc::new(LaptopDeviceKey::new(dir.path(), "dev-self")));
+        let vault = Arc::new(VaultClient::new(
+            &edge_base,
+            "org-self",
+            "user-self",
+            Arc::new(zeron_rpc::StaticToken("user-token".into())),
+            signer,
+            build_http_client(),
+        ));
+        let mgr = McpServers::with_vault_client(&profile, dir.path(), "dev-self", Some(vault));
+
+        // Immediately at boot (before 503 refresh), migrated LocalStore servers are already visible.
+        let boot_ids: Vec<String> = mgr.snapshot().servers.into_iter().map(|s| s.id).collect();
+        assert_eq!(boot_ids, vec!["linear", "ora-browser", "slack-spacexaifte"]);
+
+        // Refresh hits 503 -> switches to McpStorage::Local and keeps all migrated servers.
+        let snap = mgr.refresh().await;
+        assert_eq!(snap.storage, McpStorage::Local);
+        assert!(!snap.vault_available);
+        assert_eq!(snap.servers.len(), 3);
+        assert!(
+            snap.servers
+                .iter()
+                .all(|s| s.storage == McpStorage::Local && s.status == McpServerStatus::Connected)
+        );
+
+        // extra_mcp_servers stamps all 3 remote servers for agent runs.
+        let factory: ToolsFactory = Arc::new(|origin| {
+            let client = zeron_rpc::memory_client(Arc::new(NoopRpc));
+            Arc::new(zeron_mcp::Tools::new(Arc::new(
+                zeron_mcp::Zeron::with_client(client, origin.clone()),
+            )))
+        });
+        let ep = McpHttpServer::bind_with_external(factory, Some(mgr.gateway()))
+            .await
+            .unwrap();
+        let grant = ep.grant(zeron_mcp::Origin::default()).unwrap();
+        let extra = mgr.extra_mcp_servers(Some(&ep), Some(grant.token()));
+        assert_eq!(extra.len(), 3);
+
+        // Linear's expiring OAuth token refreshes pre-expiry via LocalStore::resolve_upstream.
+        let linear_up = mgr.resolve_upstream("linear", false).await.unwrap();
+        assert!(linear_up.is_oauth);
+        assert_eq!(
+            linear_up.headers.get("Authorization").map(String::as_str),
+            Some("Bearer synth-linear-refreshed")
+        );
+
+        // Ora Browser resolves cleanly with no auth headers.
+        let ora_up = mgr.resolve_upstream("ora-browser", false).await.unwrap();
+        assert_eq!(ora_up.url, "http://127.0.0.1:47100/mcp");
+        assert!(ora_up.headers.is_empty());
+
+        // Slack unfurl discovers Slack - SpaceXAIFTE and authorizes with its migrated Bearer token.
+        let preview = mgr
+            .unfurl_slack_link("https://spacexaifte.slack.com/archives/C08ABCDEF/p1754924820123456")
+            .await
+            .unwrap();
+        assert_eq!(preview.author.as_deref(), Some("Ada"));
+        assert_eq!(preview.channel.as_deref(), Some("forge-ops"));
+        assert_eq!(preview.text, "Migrated Slack MCP works!");
+        assert!(
+            slack_auth_seen
+                .lock()
+                .unwrap()
+                .iter()
+                .all(|h| h == "Bearer synth-slack-bearer")
+        );
+
+        edge_task.abort();
+        oauth_task.abort();
+        slack_task.abort();
     }
 
     struct NoopRpc;

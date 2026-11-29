@@ -32,7 +32,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 
 /// Resolve the local store file path for a profile + device data dir.
 pub fn store_path_for(profile: &EngineProfile, data_dir: &Path) -> PathBuf {
-    match profile.scope() {
+    let path = match profile.scope() {
         WorkspaceScope::Local => profile.store_root().join("mcp-servers.json"),
         WorkspaceScope::Synced | WorkspaceScope::Development => {
             let path = profile.store_root().join("mcp-local-servers.json");
@@ -46,6 +46,408 @@ pub fn store_path_for(profile: &EngineProfile, data_dir: &Path) -> PathBuf {
                 }
             }
             path
+        }
+    };
+    if !path.exists() {
+        migrate_legacy_forge_store(data_dir, &path);
+    }
+    path
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyServerRecord {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    preset: Option<String>,
+    #[serde(default = "default_true")]
+    enabled: bool,
+    kind: String,
+    #[serde(default)]
+    transport: Option<String>,
+    #[serde(default)]
+    url: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
+    #[serde(default)]
+    args: Vec<String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    account_label: Option<String>,
+    #[serde(default)]
+    last_error: Option<String>,
+    #[serde(default)]
+    last_status: Option<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacySecretsFile {
+    #[serde(default)]
+    servers: HashMap<String, LegacyServerSecrets>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyServerSecrets {
+    #[serde(default)]
+    bearer: Option<String>,
+    #[serde(default)]
+    headers: BTreeMap<String, String>,
+    #[serde(default)]
+    env: BTreeMap<String, String>,
+    #[serde(default)]
+    oauth: Option<LegacyOAuthSecrets>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct LegacyOAuthSecrets {
+    #[serde(default)]
+    access_token: String,
+    #[serde(default)]
+    refresh_token: Option<String>,
+    #[serde(default)]
+    expires_at_ms: Option<i64>,
+    #[serde(default)]
+    token_type: Option<String>,
+    #[serde(default)]
+    client_id: Option<String>,
+    #[serde(default)]
+    client_secret: Option<String>,
+    #[serde(default)]
+    token_endpoint: Option<String>,
+    #[serde(default)]
+    scopes: Vec<String>,
+    #[serde(default)]
+    resource: Option<String>,
+}
+
+fn error_indicates_reauth(msg: &str) -> bool {
+    let lower = msg.to_ascii_lowercase();
+    lower.contains("reauth")
+        || lower.contains("re-auth")
+        || lower.contains("sign in")
+        || lower.contains("invalid_grant")
+        || lower.contains("expired")
+        || lower.contains("revoked")
+        || lower.contains("unauthorized")
+        || lower.contains("401")
+}
+
+fn map_legacy_server(
+    rec: LegacyServerRecord,
+    secrets: Option<&LegacyServerSecrets>,
+    updated_at: i64,
+) -> Option<LocalMcpServer> {
+    let id = rec.id.trim().to_owned();
+    if id.is_empty() {
+        return None;
+    }
+    let kind = rec.kind.trim().to_ascii_lowercase();
+    if !matches!(kind.as_str(), "network" | "oauth" | "stdio" | "local") {
+        return None;
+    }
+    let name = if rec.name.trim().is_empty() {
+        id.clone()
+    } else {
+        rec.name.trim().to_owned()
+    };
+
+    let transport = if matches!(kind.as_str(), "stdio" | "local") {
+        McpTransport::Stdio
+    } else {
+        match rec
+            .transport
+            .as_deref()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .as_deref()
+        {
+            Some("stdio") => McpTransport::Stdio,
+            Some("sse") => McpTransport::Sse,
+            _ => McpTransport::Http,
+        }
+    };
+
+    let mut env = rec.env;
+    if let Some(sec) = secrets {
+        for (k, v) in &sec.env {
+            env.insert(k.clone(), v.clone());
+        }
+    }
+
+    let mut merged_headers = rec.headers;
+    if let Some(sec) = secrets {
+        for (k, v) in &sec.headers {
+            merged_headers.insert(k.clone(), v.clone());
+        }
+    }
+
+    let last_error = rec.last_error.filter(|s| !s.trim().is_empty());
+
+    let (
+        auth_kind,
+        bearer_token,
+        headers,
+        oauth,
+        oauth_client_id,
+        oauth_client_secret,
+        oauth_scopes,
+        reauth_required,
+    ) = if transport == McpTransport::Stdio {
+        (
+            McpAuthKind::None,
+            None,
+            BTreeMap::new(),
+            None,
+            None,
+            None,
+            Vec::new(),
+            false,
+        )
+    } else if kind == "oauth" {
+        let mut oauth_state = None;
+        let mut client_id = None;
+        let mut client_secret = None;
+        let mut scopes = Vec::new();
+        if let Some(o) = secrets.and_then(|s| s.oauth.as_ref()) {
+            client_id = o.client_id.clone().filter(|s| !s.trim().is_empty());
+            client_secret = o.client_secret.clone().filter(|s| !s.is_empty());
+            scopes = o.scopes.clone();
+            if !o.access_token.trim().is_empty() {
+                oauth_state = Some(LocalOAuthState {
+                    access_token: o.access_token.clone(),
+                    refresh_token: o.refresh_token.clone().filter(|s| !s.is_empty()),
+                    token_type: o.token_type.clone().filter(|s| !s.trim().is_empty()),
+                    expires_at: o.expires_at_ms,
+                    token_endpoint: o.token_endpoint.clone().unwrap_or_default(),
+                    client_id: o.client_id.clone().unwrap_or_default(),
+                    client_secret: o.client_secret.clone().filter(|s| !s.is_empty()),
+                    scopes: o.scopes.clone(),
+                    resource: o.resource.clone().filter(|s| !s.is_empty()),
+                });
+            }
+        }
+        let reauth = oauth_state.is_none()
+            || rec.last_status.as_deref() == Some("needs-auth")
+            || last_error.as_deref().is_some_and(error_indicates_reauth);
+        (
+            McpAuthKind::OAuth,
+            None,
+            merged_headers,
+            oauth_state,
+            client_id,
+            client_secret,
+            scopes,
+            reauth,
+        )
+    } else {
+        // kind == "network"
+        let bearer = secrets
+            .and_then(|s| s.bearer.as_deref())
+            .map(str::trim)
+            .filter(|t| !t.is_empty())
+            .map(str::to_owned);
+        if let Some(tok) = bearer {
+            (
+                McpAuthKind::Bearer,
+                Some(tok),
+                merged_headers,
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+            )
+        } else if !merged_headers.is_empty() {
+            (
+                McpAuthKind::Headers,
+                None,
+                merged_headers,
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+            )
+        } else {
+            (
+                McpAuthKind::None,
+                None,
+                BTreeMap::new(),
+                None,
+                None,
+                None,
+                Vec::new(),
+                false,
+            )
+        }
+    };
+
+    Some(LocalMcpServer {
+        id,
+        name,
+        preset: rec.preset.filter(|s| !s.trim().is_empty()),
+        transport,
+        url: rec.url.filter(|s| !s.trim().is_empty()),
+        command: rec.command.filter(|s| !s.trim().is_empty()),
+        args: rec.args,
+        env: if transport == McpTransport::Stdio {
+            env
+        } else {
+            BTreeMap::new()
+        },
+        auth_kind,
+        bearer_token,
+        headers,
+        oauth,
+        oauth_client_id,
+        oauth_client_secret,
+        oauth_scopes,
+        enabled: rec.enabled,
+        account_label: rec.account_label.filter(|s| !s.trim().is_empty()),
+        last_error,
+        reauth_required,
+        updated_at,
+    })
+}
+
+/// One-time migration from legacy Forge `{data_dir}/mcp-servers.json` +
+/// `{data_dir}/mcp-secrets.json` into `target_path`.
+///
+/// Runs only when `target_path` does not yet exist and does not collide with
+/// `{data_dir}/mcp-servers.json`. Legacy files are left intact as a backup.
+fn migrate_legacy_forge_store(data_dir: &Path, target_path: &Path) {
+    let legacy_servers_path = data_dir.join("mcp-servers.json");
+    if target_path.exists() || legacy_servers_path == target_path {
+        return;
+    }
+    if let (Ok(legacy_parent), Some(Ok(target_parent))) = (
+        std::fs::canonicalize(data_dir),
+        target_path.parent().map(std::fs::canonicalize),
+    ) && legacy_parent == target_parent
+        && target_path.file_name().and_then(|n| n.to_str()) == Some("mcp-servers.json")
+    {
+        return;
+    }
+
+    let raw_servers = match std::fs::read(&legacy_servers_path) {
+        Ok(bytes) => bytes,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return,
+        Err(err) => {
+            tracing::warn!(
+                path = %legacy_servers_path.display(),
+                error = %err,
+                "mcp_servers: failed to read legacy mcp-servers.json"
+            );
+            return;
+        }
+    };
+
+    let root: serde_json::Value = match serde_json::from_slice(&raw_servers) {
+        Ok(value) => value,
+        Err(err) => {
+            tracing::warn!(
+                path = %legacy_servers_path.display(),
+                error = %err,
+                "mcp_servers: failed to parse legacy mcp-servers.json"
+            );
+            return;
+        }
+    };
+    let Some(obj) = root.as_object() else {
+        return;
+    };
+    // Legacy Forge files have no `version` field; `LocalStoreFile` always does.
+    if obj.contains_key("version") {
+        return;
+    }
+    let Some(raw_list) = obj.get("servers").and_then(|v| v.as_array()) else {
+        return;
+    };
+    if raw_list.is_empty() {
+        return;
+    }
+    let has_legacy_kind = raw_list.iter().any(|item| {
+        item.get("kind")
+            .and_then(|k| k.as_str())
+            .is_some_and(|k| matches!(k, "network" | "oauth" | "stdio" | "local"))
+    });
+    if !has_legacy_kind {
+        return;
+    }
+
+    let legacy_secrets_path = data_dir.join("mcp-secrets.json");
+    let secrets_map: HashMap<String, LegacyServerSecrets> =
+        match std::fs::read(&legacy_secrets_path) {
+            Ok(bytes) => match serde_json::from_slice::<LegacySecretsFile>(&bytes) {
+                Ok(file) => file.servers,
+                Err(err) => {
+                    tracing::warn!(
+                        path = %legacy_secrets_path.display(),
+                        error = %err,
+                        "mcp_servers: failed to parse legacy mcp-secrets.json; migrating server configs without secrets"
+                    );
+                    HashMap::new()
+                }
+            },
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(err) => {
+                tracing::warn!(
+                    path = %legacy_secrets_path.display(),
+                    error = %err,
+                    "mcp_servers: failed to read legacy mcp-secrets.json; migrating server configs without secrets"
+                );
+                HashMap::new()
+            }
+        };
+
+    let updated_at = now_ms();
+    let mut migrated = Vec::with_capacity(raw_list.len());
+    for item in raw_list {
+        let Ok(rec) = serde_json::from_value::<LegacyServerRecord>(item.clone()) else {
+            continue;
+        };
+        let sec = secrets_map.get(&rec.id);
+        if let Some(server) = map_legacy_server(rec, sec, updated_at) {
+            migrated.push(server);
+        }
+    }
+    if migrated.is_empty() {
+        return;
+    }
+
+    let payload = LocalStoreFile {
+        version: STORE_VERSION,
+        servers: migrated,
+    };
+    let Ok(mut bytes) = serde_json::to_vec_pretty(&payload) else {
+        return;
+    };
+    bytes.push(b'\n');
+    match write_private_atomic(target_path, &bytes) {
+        Ok(()) => {
+            tracing::info!(
+                count = payload.servers.len(),
+                target = %target_path.display(),
+                "mcp_servers: migrated legacy Forge MCP servers to LocalStore"
+            );
+        }
+        Err(err) => {
+            tracing::warn!(
+                target = %target_path.display(),
+                error = %err,
+                "mcp_servers: failed to persist migrated legacy MCP servers"
+            );
         }
     }
 }
@@ -656,7 +1058,15 @@ fn format_oauth_header(oauth: &LocalOAuthState) -> String {
     let token_type = oauth
         .token_type
         .as_deref()
-        .filter(|t| !t.trim().is_empty())
+        .map(str::trim)
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            if t.eq_ignore_ascii_case("bearer") {
+                "Bearer"
+            } else {
+                t
+            }
+        })
         .unwrap_or("Bearer");
     format!("{token_type} {}", oauth.access_token)
 }
@@ -918,5 +1328,368 @@ mod tests {
 
         assert!(reloaded.delete("my-tool").unwrap());
         assert!(reloaded.list_views().is_empty());
+    }
+
+    #[test]
+    fn migrates_legacy_forge_servers_and_secrets_to_local_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_servers = serde_json::json!({
+            "servers": [
+                {
+                    "id": "slack-spacexaifte",
+                    "name": "Slack - SpaceXAIFTE",
+                    "enabled": true,
+                    "kind": "network",
+                    "transport": "streamable-http",
+                    "url": "https://slack-mcp.example.test/mcp"
+                },
+                {
+                    "id": "ora-browser",
+                    "name": "Ora Browser",
+                    "enabled": true,
+                    "kind": "network",
+                    "url": "http://127.0.0.1:47100/mcp"
+                },
+                {
+                    "id": "custom-sse",
+                    "name": "Custom SSE",
+                    "enabled": true,
+                    "kind": "network",
+                    "transport": "sse",
+                    "url": "https://sse.example.test/events",
+                    "headers": {
+                        "X-Inline": "inline-val",
+                        "X-Override": "old-val"
+                    }
+                },
+                {
+                    "id": "linear",
+                    "name": "Linear",
+                    "enabled": true,
+                    "kind": "oauth",
+                    "transport": "streamable-http",
+                    "url": "https://mcp.linear.app/mcp"
+                },
+                {
+                    "id": "plain-reauth",
+                    "name": "Plain",
+                    "enabled": false,
+                    "kind": "oauth",
+                    "url": "https://mcp.plain.com/mcp",
+                    "lastError": "Token expired, please sign in again"
+                },
+                {
+                    "id": "stdio-tool",
+                    "name": "Stdio Tool",
+                    "enabled": true,
+                    "kind": "stdio",
+                    "command": "/usr/local/bin/mcp-tool",
+                    "args": ["--serve"],
+                    "env": { "BASE": "1", "TOKEN": "placeholder" }
+                },
+                {
+                    "id": "legacy-local-tool",
+                    "name": "Legacy Local",
+                    "enabled": true,
+                    "kind": "local",
+                    "command": "/usr/local/bin/legacy-mcp",
+                    "args": ["--stdio"]
+                }
+            ]
+        });
+        let legacy_secrets = serde_json::json!({
+            "servers": {
+                "slack-spacexaifte": {
+                    "bearer": "synth-slack-bearer-token"
+                },
+                "custom-sse": {
+                    "headers": {
+                        "X-Api-Key": "synth-header-secret",
+                        "X-Override": "secret-val"
+                    }
+                },
+                "linear": {
+                    "oauth": {
+                        "accessToken": "synth-linear-access",
+                        "refreshToken": "synth-linear-refresh",
+                        "expiresAtMs": 1_800_000_000_000i64,
+                        "tokenType": "bearer",
+                        "clientId": "linear-client-id",
+                        "clientSecret": "synth-linear-client-secret",
+                        "tokenEndpoint": "https://api.linear.app/oauth/token",
+                        "scopes": ["read", "write"],
+                        "resource": "https://mcp.linear.app/mcp"
+                    }
+                },
+                "stdio-tool": {
+                    "env": {
+                        "TOKEN": "synth-stdio-secret",
+                        "EXTRA": "2"
+                    }
+                },
+                "legacy-local-tool": {
+                    "env": {
+                        "LEGACY_KEY": "synth-legacy-env"
+                    }
+                }
+            }
+        });
+        std::fs::write(
+            dir.path().join("mcp-servers.json"),
+            serde_json::to_vec_pretty(&legacy_servers).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("mcp-secrets.json"),
+            serde_json::to_vec_pretty(&legacy_secrets).unwrap(),
+        )
+        .unwrap();
+
+        let profile = EngineProfile::synced(dir.path(), "org-self", "user-self");
+        let target = store_path_for(&profile, dir.path());
+        assert!(target.exists(), "migrated store should be written");
+
+        // Legacy backup files must remain intact on disk.
+        assert!(dir.path().join("mcp-servers.json").exists());
+        assert!(dir.path().join("mcp-secrets.json").exists());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&target).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let store = LocalStore::open(target);
+        assert_eq!(store.list_raw().len(), 7);
+
+        let slack = store.get("slack-spacexaifte").unwrap();
+        assert_eq!(slack.transport, McpTransport::Http);
+        assert_eq!(slack.auth_kind, McpAuthKind::Bearer);
+        assert_eq!(slack.bearer_token.as_deref(), Some("synth-slack-bearer-token"));
+        assert_eq!(slack.to_view().status, McpServerStatus::Connected);
+
+        let ora = store.get("ora-browser").unwrap();
+        assert_eq!(ora.transport, McpTransport::Http);
+        assert_eq!(ora.auth_kind, McpAuthKind::None);
+        assert_eq!(ora.url.as_deref(), Some("http://127.0.0.1:47100/mcp"));
+        assert_eq!(ora.to_view().status, McpServerStatus::Connected);
+
+        let sse = store.get("custom-sse").unwrap();
+        assert_eq!(sse.transport, McpTransport::Sse);
+        assert_eq!(sse.auth_kind, McpAuthKind::Headers);
+        assert_eq!(sse.headers.get("X-Inline").map(String::as_str), Some("inline-val"));
+        assert_eq!(sse.headers.get("X-Override").map(String::as_str), Some("secret-val"));
+        assert_eq!(sse.headers.get("X-Api-Key").map(String::as_str), Some("synth-header-secret"));
+        assert_eq!(sse.to_view().status, McpServerStatus::Connected);
+
+        let linear = store.get("linear").unwrap();
+        assert_eq!(linear.transport, McpTransport::Http);
+        assert_eq!(linear.auth_kind, McpAuthKind::OAuth);
+        assert!(!linear.reauth_required);
+        assert_eq!(linear.oauth_client_id.as_deref(), Some("linear-client-id"));
+        assert_eq!(
+            linear.oauth_client_secret.as_deref(),
+            Some("synth-linear-client-secret")
+        );
+        let oauth = linear.oauth.as_ref().expect("linear oauth state");
+        assert_eq!(oauth.access_token, "synth-linear-access");
+        assert_eq!(oauth.refresh_token.as_deref(), Some("synth-linear-refresh"));
+        assert_eq!(oauth.expires_at, Some(1_800_000_000_000));
+        assert_eq!(oauth.token_type.as_deref(), Some("bearer"));
+        assert_eq!(oauth.token_endpoint, "https://api.linear.app/oauth/token");
+        assert_eq!(oauth.client_id, "linear-client-id");
+        assert_eq!(
+            oauth.client_secret.as_deref(),
+            Some("synth-linear-client-secret")
+        );
+        assert_eq!(oauth.scopes, vec!["read", "write"]);
+        assert_eq!(oauth.resource.as_deref(), Some("https://mcp.linear.app/mcp"));
+        assert_eq!(format_oauth_header(oauth), "Bearer synth-linear-access");
+        assert_eq!(linear.to_view().status, McpServerStatus::Connected);
+
+        let plain = store.get("plain-reauth").unwrap();
+        assert!(!plain.enabled);
+        assert_eq!(plain.auth_kind, McpAuthKind::OAuth);
+        assert!(plain.oauth.is_none());
+        assert!(plain.reauth_required);
+        assert_eq!(
+            plain.last_error.as_deref(),
+            Some("Token expired, please sign in again")
+        );
+        assert_eq!(plain.to_view().status, McpServerStatus::Disabled);
+
+        let stdio = store.get("stdio-tool").unwrap();
+        assert_eq!(stdio.transport, McpTransport::Stdio);
+        assert_eq!(stdio.auth_kind, McpAuthKind::None);
+        assert_eq!(stdio.command.as_deref(), Some("/usr/local/bin/mcp-tool"));
+        assert_eq!(stdio.args, vec!["--serve"]);
+        assert_eq!(stdio.env.get("BASE").map(String::as_str), Some("1"));
+        assert_eq!(
+            stdio.env.get("TOKEN").map(String::as_str),
+            Some("synth-stdio-secret")
+        );
+        assert_eq!(stdio.env.get("EXTRA").map(String::as_str), Some("2"));
+
+        let legacy_local = store.get("legacy-local-tool").unwrap();
+        assert_eq!(legacy_local.transport, McpTransport::Stdio);
+        assert_eq!(legacy_local.auth_kind, McpAuthKind::None);
+        assert_eq!(
+            legacy_local.env.get("LEGACY_KEY").map(String::as_str),
+            Some("synth-legacy-env")
+        );
+
+        // Views must never leak any secret values.
+        let views_json = serde_json::to_string(&store.list_views()).unwrap();
+        for secret in [
+            "synth-slack-bearer-token",
+            "synth-header-secret",
+            "synth-linear-access",
+            "synth-linear-refresh",
+            "synth-linear-client-secret",
+            "synth-stdio-secret",
+            "synth-legacy-env",
+        ] {
+            assert!(!views_json.contains(secret), "view leaked secret {secret}");
+        }
+    }
+
+    #[test]
+    fn legacy_migration_is_idempotent_and_does_not_overwrite_existing_store() {
+        let dir = tempfile::tempdir().unwrap();
+        let legacy_servers = serde_json::json!({
+            "servers": [{
+                "id": "legacy-one",
+                "name": "Legacy One",
+                "enabled": true,
+                "kind": "network",
+                "url": "http://127.0.0.1:47100/mcp"
+            }]
+        });
+        std::fs::write(
+            dir.path().join("mcp-servers.json"),
+            serde_json::to_vec_pretty(&legacy_servers).unwrap(),
+        )
+        .unwrap();
+
+        let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+        let existing_path = profile.store_root().join("mcp-local-servers.json");
+        let existing_store = LocalStore::open(existing_path.clone());
+        existing_store
+            .upsert(LocalMcpServer {
+                id: "already-here".into(),
+                name: "Already Here".into(),
+                transport: McpTransport::Http,
+                url: Some("https://existing.example.test/mcp".into()),
+                auth_kind: McpAuthKind::None,
+                ..Default::default()
+            })
+            .unwrap();
+
+        // Calling store_path_for must NOT overwrite existing mcp-local-servers.json.
+        let resolved = store_path_for(&profile, dir.path());
+        assert_eq!(resolved, existing_path);
+        let reloaded = LocalStore::open(resolved);
+        assert_eq!(reloaded.list_raw().len(), 1);
+        assert!(reloaded.contains("already-here"));
+        assert!(!reloaded.contains("legacy-one"));
+
+        // Second profile that has no store yet DOES migrate once, and subsequent
+        // edits are not overwritten on reopen.
+        let second = EngineProfile::synced(dir.path(), "org-1", "user-2");
+        let second_path = store_path_for(&second, dir.path());
+        let second_store = LocalStore::open(second_path.clone());
+        assert!(second_store.contains("legacy-one"));
+        second_store.delete("legacy-one").unwrap();
+
+        let reopened = LocalStore::open(store_path_for(&second, dir.path()));
+        assert!(!reopened.contains("legacy-one"));
+    }
+
+    #[test]
+    fn legacy_migration_degrades_cleanly_with_missing_or_malformed_secrets() {
+        // 1. Missing mcp-secrets.json
+        let dir_missing = tempfile::tempdir().unwrap();
+        let legacy_servers = serde_json::json!({
+            "servers": [
+                {
+                    "id": "oauth-srv",
+                    "name": "OAuth Srv",
+                    "enabled": true,
+                    "kind": "oauth",
+                    "url": "https://oauth.example.test/mcp"
+                },
+                {
+                    "id": "net-srv",
+                    "name": "Net Srv",
+                    "enabled": true,
+                    "kind": "network",
+                    "url": "http://127.0.0.1:47100/mcp"
+                }
+            ]
+        });
+        std::fs::write(
+            dir_missing.path().join("mcp-servers.json"),
+            serde_json::to_vec_pretty(&legacy_servers).unwrap(),
+        )
+        .unwrap();
+
+        let profile = EngineProfile::local(dir_missing.path()).unwrap();
+        let store = LocalStore::open(store_path_for(&profile, dir_missing.path()));
+        assert_eq!(store.list_raw().len(), 2);
+        let oauth = store.get("oauth-srv").unwrap();
+        assert_eq!(oauth.auth_kind, McpAuthKind::OAuth);
+        assert!(oauth.oauth.is_none());
+        assert!(oauth.reauth_required);
+        assert_eq!(oauth.to_view().status, McpServerStatus::ReauthRequired);
+        let net = store.get("net-srv").unwrap();
+        assert_eq!(net.auth_kind, McpAuthKind::None);
+        assert_eq!(net.to_view().status, McpServerStatus::Connected);
+
+        // 2. Malformed mcp-secrets.json
+        let dir_corrupt = tempfile::tempdir().unwrap();
+        std::fs::write(
+            dir_corrupt.path().join("mcp-servers.json"),
+            serde_json::to_vec_pretty(&legacy_servers).unwrap(),
+        )
+        .unwrap();
+        std::fs::write(dir_corrupt.path().join("mcp-secrets.json"), "{not valid json").unwrap();
+
+        let profile2 = EngineProfile::synced(dir_corrupt.path(), "org-1", "user-1");
+        let store2 = LocalStore::open(store_path_for(&profile2, dir_corrupt.path()));
+        assert_eq!(store2.list_raw().len(), 2);
+        assert!(store2.get("oauth-srv").unwrap().reauth_required);
+        assert_eq!(store2.get("net-srv").unwrap().auth_kind, McpAuthKind::None);
+    }
+
+    #[test]
+    fn legacy_migration_skips_versioned_store_and_same_path_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        // A file with a `version` field is already LocalStoreFile, not legacy Forge.
+        let versioned = serde_json::json!({
+            "version": 1,
+            "servers": [{
+                "id": "v1-srv",
+                "name": "V1",
+                "kind": "network",
+                "url": "https://example.test/mcp"
+            }]
+        });
+        std::fs::write(
+            dir.path().join("mcp-servers.json"),
+            serde_json::to_vec_pretty(&versioned).unwrap(),
+        )
+        .unwrap();
+        let profile = EngineProfile::synced(dir.path(), "org-1", "user-1");
+        let target = store_path_for(&profile, dir.path());
+        assert!(!target.exists());
+
+        // Same-path collision guard: target == {data_dir}/mcp-servers.json
+        let dir2 = tempfile::tempdir().unwrap();
+        let raw_legacy = r#"{"servers":[{"id":"a","name":"A","kind":"network","url":"http://127.0.0.1:47100/mcp"}]}"#;
+        let same_path = dir2.path().join("mcp-servers.json");
+        std::fs::write(&same_path, raw_legacy).unwrap();
+        migrate_legacy_forge_store(dir2.path(), &same_path);
+        assert_eq!(std::fs::read_to_string(&same_path).unwrap(), raw_legacy);
     }
 }
