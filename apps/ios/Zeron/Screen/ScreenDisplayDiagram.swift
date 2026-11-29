@@ -115,18 +115,22 @@ struct ScreenDisplayDiagram: View {
             Path(CGRect(x: frame.minX, y: frame.minY, width: frame.width, height: unit * 0.085 * scale)),
             with: .color(furniture)
         )
-        let dock = CGSize(width: min(frame.width * 0.8, unit * 0.6 * scale), height: unit * 0.1 * scale)
-        context.fill(
-            Path(
-                roundedRect: CGRect(
-                    x: frame.midX - dock.width / 2,
-                    y: frame.maxY - dock.height - unit * 0.035 * scale,
-                    width: dock.width, height: dock.height
+        if desktop.appDockIcons > 0 {
+            paintAppDock(in: frame, icons: desktop.appDockIcons, activeIndex: desktop.activeAppIndex, context: context)
+        } else {
+            let dock = CGSize(width: min(frame.width * 0.8, unit * 0.6 * scale), height: unit * 0.1 * scale)
+            context.fill(
+                Path(
+                    roundedRect: CGRect(
+                        x: frame.midX - dock.width / 2,
+                        y: frame.maxY - dock.height - unit * 0.035 * scale,
+                        width: dock.width, height: dock.height
+                    ),
+                    cornerRadius: dock.height * 0.4
                 ),
-                cornerRadius: dock.height * 0.4
-            ),
-            with: .color(furniture)
-        )
+                with: .color(furniture)
+            )
+        }
         for window in desktop.windows {
             let radius = unit * 0.045 * scale
             context.fill(Path(roundedRect: window, cornerRadius: radius), with: .color(windowFill))
@@ -140,6 +144,65 @@ struct ScreenDisplayDiagram: View {
                 ),
                 with: .color(titleBar)
             )
+        }
+    }
+
+    private static let appDockFill = Color.black.opacity(0.45)
+    private static let appDockStroke = Color.white.opacity(0.28)
+    private static let appTileTints: [Color] = [
+        Color.white.opacity(0.75),
+        Color(Palette.accent).opacity(0.95),
+        Color.white.opacity(0.88),
+        Color.white.opacity(0.65),
+    ]
+
+    private static func paintAppDock(
+        in frame: CGRect,
+        icons: Int,
+        activeIndex: Int,
+        context: GraphicsContext
+    ) {
+        guard icons > 0, frame.width > 0, frame.height > 0 else { return }
+        let dockWidth = frame.width * 0.86
+        let dockHeight = min(frame.height * 0.17, dockWidth / CGFloat(icons) * 1.15)
+        let dockRect = CGRect(
+            x: frame.midX - dockWidth / 2,
+            y: frame.maxY - dockHeight - frame.height * 0.045,
+            width: dockWidth,
+            height: dockHeight
+        )
+        let capsule = Path(roundedRect: dockRect, cornerRadius: dockHeight * 0.42)
+        context.fill(capsule, with: .color(appDockFill))
+        context.stroke(capsule, with: .color(appDockStroke), lineWidth: max(0.5, dockHeight * 0.06))
+
+        let padX = dockWidth * 0.08
+        let gap = dockWidth * 0.045
+        let available = dockWidth - 2 * padX - gap * CGFloat(max(icons - 1, 0))
+        let iconSize = min(available / CGFloat(icons), dockHeight * 0.62)
+        let totalRow = iconSize * CGFloat(icons) + gap * CGFloat(max(icons - 1, 0))
+        let startX = dockRect.midX - totalRow / 2
+        let iconY = dockRect.midY - iconSize / 2 - dockHeight * 0.06
+
+        for i in 0..<icons {
+            let iconRect = CGRect(
+                x: startX + CGFloat(i) * (iconSize + gap),
+                y: iconY,
+                width: iconSize,
+                height: iconSize
+            )
+            let tile = Path(roundedRect: iconRect, cornerRadius: iconSize * 0.25)
+            context.fill(tile, with: .color(appTileTints[i % appTileTints.count]))
+            if i == activeIndex {
+                context.stroke(tile, with: .color(.white), lineWidth: max(0.75, iconSize * 0.12))
+                let dotSize = max(1.2, iconSize * 0.2)
+                let dotRect = CGRect(
+                    x: iconRect.midX - dotSize / 2,
+                    y: iconRect.maxY + max(0.8, dockHeight * 0.06),
+                    width: dotSize,
+                    height: dotSize
+                )
+                context.fill(Path(ellipseIn: dotRect), with: .color(.white))
+            }
         }
     }
 }

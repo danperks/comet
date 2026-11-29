@@ -80,6 +80,16 @@ final class ScreenShareSession: Identifiable {
     private(set) var displayChoice: ScreenDisplayChoice?
     /// The display the host made for this share, while it is on one.
     private(set) var virtualDisplay: ScreenVirtualDisplay?
+    /// App Mode state: running Mac apps, currently staged app/window, and
+    /// Accessibility permission / transient error feedback.
+    private(set) var runningApps: [ScreenApp] = []
+    private(set) var stagedAppPid: Int32?
+    private(set) var stagedWindowId: UInt32?
+    private(set) var stagedAppName: String?
+    private(set) var appAccessibilityGranted = true
+    private(set) var appModeError: String?
+    private(set) var isSwitchingApp = false
+    private(set) var switchingAppPid: Int32?
     private(set) var streamStats: ScreenStreamStats?
     private(set) var viewerPresented = true
     private(set) var pipPossible = false
@@ -102,6 +112,12 @@ final class ScreenShareSession: Identifiable {
     /// The viewport the host's display was last asked to fit.
     @ObservationIgnored private var sentViewport: CGSize?
     @ObservationIgnored private var resizeTask: Task<Void, Never>?
+    @ObservationIgnored private let appIconCache = ScreenAppIconCache()
+    @ObservationIgnored private var appRefreshTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAppRefreshID: UUID?
+    @ObservationIgnored private var appSwitchTask: Task<Void, Never>?
+    @ObservationIgnored private var activeAppSwitchID: UUID?
+    @ObservationIgnored private var appErrorClearTask: Task<Void, Never>?
     @ObservationIgnored private var statsAccumulator = ScreenStreamStatsAccumulator()
     @ObservationIgnored private var pip: ScreenPiPBridge?
     /// Set between PiP's restore request and its stop, so the stop reads as
@@ -162,6 +178,7 @@ final class ScreenShareSession: Identifiable {
         activeRunID = nil
         resizeTask?.cancel()
         resizeTask = nil
+        clearAppModeState()
         answerDisplayPrompt(nil)
         virtualDisplay = nil
         input.stop()
@@ -203,7 +220,7 @@ final class ScreenShareSession: Identifiable {
     }
 
     /// Switch between available display modes (`.mirror`, `.mirrorFitted`,
-    /// `.newDisplay`) on the fly during an active share.
+    /// `.newDisplay`, `.appMode`) on the fly during an active share.
     func switchDisplayMode(_ mode: ScreenDisplayChoice) {
         guard Self.canSwitchDisplayMode(
             to: mode,
@@ -219,6 +236,222 @@ final class ScreenShareSession: Identifiable {
             statsAccumulator.reset()
             streamStats = nil
             start()
+        }
+    }
+
+    // MARK: App mode
+
+    /// Cached icon image for `app`, keyed by `bundleId ?? "\(pid)"`.
+    func appIcon(for app: ScreenApp) -> UIImage? {
+        appIconCache.image(for: app)
+    }
+
+    /// Stage `app` (and optionally a specific `windowId`) onto the App Mode
+    /// virtual display, refreshing the app list afterward.
+    func selectApp(_ app: ScreenApp, windowId: UInt32? = nil) {
+        guard displayChoice == .appMode,
+              let currentSessionId = sessionId,
+              let signalling = model?.screenSignalling(for: deviceId)
+        else { return }
+        let targetWindowId = windowId ?? app.windows.first?.windowId
+        performAppFocus(
+            sessionId: currentSessionId,
+            signalling: signalling,
+            pid: app.pid,
+            windowId: targetWindowId,
+            fallbackApp: app
+        )
+    }
+
+    /// Unstage the currently focused app from the App Mode virtual display.
+    func unstageApp() {
+        guard displayChoice == .appMode,
+              let currentSessionId = sessionId,
+              let signalling = model?.screenSignalling(for: deviceId)
+        else { return }
+        performAppFocus(
+            sessionId: currentSessionId,
+            signalling: signalling,
+            pid: nil,
+            windowId: nil,
+            fallbackApp: nil
+        )
+    }
+
+    func dismissAppModeError() {
+        appErrorClearTask?.cancel()
+        appErrorClearTask = nil
+        appModeError = nil
+    }
+
+    private func performAppFocus(
+        sessionId currentSessionId: String,
+        signalling: ScreenSignalling,
+        pid: Int32?,
+        windowId: UInt32?,
+        fallbackApp: ScreenApp?
+    ) {
+        appSwitchTask?.cancel()
+        let switchID = UUID()
+        activeAppSwitchID = switchID
+        isSwitchingApp = true
+        switchingAppPid = pid
+        dismissAppModeError()
+
+        appSwitchTask = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                if self.activeAppSwitchID == switchID {
+                    self.activeAppSwitchID = nil
+                    self.isSwitchingApp = false
+                    self.switchingAppPid = nil
+                }
+            }
+            do {
+                let result = try await signalling.focusApp(
+                    sessionId: currentSessionId,
+                    pid: pid,
+                    windowId: windowId
+                )
+                guard !Task.isCancelled,
+                      self.sessionId == currentSessionId,
+                      self.displayChoice == .appMode
+                else { return }
+                self.applyFocusResult(result, fallbackApp: fallbackApp)
+                _ = await self.refreshApps(sessionId: currentSessionId)
+            } catch is CancellationError {
+                return
+            } catch {
+                guard !Task.isCancelled,
+                      self.sessionId == currentSessionId,
+                      self.displayChoice == .appMode
+                else { return }
+                self.setAppModeError(error.localizedDescription)
+            }
+        }
+    }
+
+    private func startAppRefreshLoopIfNeeded() {
+        guard displayChoice == .appMode,
+              let currentSessionId = sessionId,
+              viewerOnScreen,
+              appRefreshTask == nil
+        else { return }
+        let refreshID = UUID()
+        activeAppRefreshID = refreshID
+        appRefreshTask = Task { [weak self] in
+            defer {
+                if let self, self.activeAppRefreshID == refreshID {
+                    self.activeAppRefreshID = nil
+                    self.appRefreshTask = nil
+                }
+            }
+            while !Task.isCancelled {
+                guard let self,
+                      self.displayChoice == .appMode,
+                      self.sessionId == currentSessionId,
+                      self.viewerOnScreen
+                else { break }
+                let keepPolling = await self.refreshApps(sessionId: currentSessionId)
+                guard keepPolling, !Task.isCancelled else { break }
+                try? await Task.sleep(for: .seconds(5))
+            }
+        }
+    }
+
+    private func stopAppRefreshLoop() {
+        appRefreshTask?.cancel()
+        appRefreshTask = nil
+        activeAppRefreshID = nil
+    }
+
+    private func clearAppModeState() {
+        stopAppRefreshLoop()
+        appSwitchTask?.cancel()
+        appSwitchTask = nil
+        activeAppSwitchID = nil
+        appErrorClearTask?.cancel()
+        appErrorClearTask = nil
+        runningApps = []
+        stagedAppPid = nil
+        stagedWindowId = nil
+        stagedAppName = nil
+        appAccessibilityGranted = true
+        appModeError = nil
+        isSwitchingApp = false
+        switchingAppPid = nil
+    }
+
+    private func refreshApps(sessionId currentSessionId: String) async -> Bool {
+        guard let signalling = model?.screenSignalling(for: deviceId) else { return false }
+        do {
+            let result = try await signalling.listApps(sessionId: currentSessionId)
+            guard !Task.isCancelled,
+                  self.sessionId == currentSessionId,
+                  self.displayChoice == .appMode
+            else { return false }
+            applyAppsResult(result)
+            return true
+        } catch is CancellationError {
+            return false
+        } catch let RelayError.rpc(message) where message.hasPrefix("unknown method: ") {
+            guard !Task.isCancelled,
+                  self.sessionId == currentSessionId,
+                  self.displayChoice == .appMode
+            else { return false }
+            setAppModeError("Update Zeron on your Mac to use App mode.")
+            return false
+        } catch {
+            guard !Task.isCancelled,
+                  self.sessionId == currentSessionId,
+                  self.displayChoice == .appMode
+            else { return false }
+            setAppModeError(error.localizedDescription)
+            return true
+        }
+    }
+
+    private func applyAppsResult(_ result: ListScreenAppsResult) {
+        appIconCache.warm(apps: result.apps)
+        runningApps = result.apps
+        appAccessibilityGranted = result.accessibilityGranted
+
+        if let staged = result.apps.first(where: { app in app.windows.contains(where: \.staged) }),
+           let window = staged.windows.first(where: \.staged) {
+            stagedAppPid = staged.pid
+            stagedWindowId = window.windowId
+            stagedAppName = staged.name
+        } else if !isSwitchingApp {
+            let stillRunningWithoutWindow = stagedWindowId == nil
+                && stagedAppPid != nil
+                && result.apps.contains(where: { $0.pid == stagedAppPid })
+            if !stillRunningWithoutWindow {
+                stagedAppPid = nil
+                stagedWindowId = nil
+                stagedAppName = nil
+            }
+        }
+    }
+
+    private func applyFocusResult(_ result: FocusScreenAppResult, fallbackApp: ScreenApp?) {
+        if result.staged {
+            stagedAppPid = result.pid ?? fallbackApp?.pid
+            stagedWindowId = result.windowId
+            stagedAppName = result.appName ?? fallbackApp?.name
+        } else {
+            stagedAppPid = nil
+            stagedWindowId = nil
+            stagedAppName = nil
+        }
+    }
+
+    private func setAppModeError(_ message: String) {
+        appModeError = message
+        appErrorClearTask?.cancel()
+        appErrorClearTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled else { return }
+            self?.appModeError = nil
         }
     }
 
@@ -353,10 +586,12 @@ final class ScreenShareSession: Identifiable {
         pendingRestore?(true)
         pendingRestore = nil
         startRequestedPiP()
+        startAppRefreshLoopIfNeeded()
     }
 
     func viewerDisappeared() {
         viewerOnScreen = false
+        stopAppRefreshLoop()
     }
 
     func startPictureInPicture() {
@@ -505,6 +740,7 @@ final class ScreenShareSession: Identifiable {
             sentViewport = askedViewport
             // The view may have changed while the host was making the display.
             scheduleResize()
+            startAppRefreshLoopIfNeeded()
             try await client.connect(sdp: start.offer.sdp)
             try Task.checkCancellation()
             guard activeRunID == runID else { throw CancellationError() }
@@ -577,6 +813,7 @@ final class ScreenShareSession: Identifiable {
                 sessionId = nil
                 virtualDisplay = nil
             }
+            stopAppRefreshLoop()
             input.stop()
             controlling = false
             videoRenderer.invalidate()

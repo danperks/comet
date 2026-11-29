@@ -83,6 +83,8 @@ struct ScreenDisplayPromptLayout: Equatable {
 ///   bars. Then back.
 /// - New display: the monitor keeps its desktop. An empty one the phone's
 ///   shape comes out from behind it and into the phone.
+/// - App mode: the monitor keeps its desktop. The phone shows one focused app
+///   window at a time above a floating iOS-style app dock.
 struct ScreenDisplayDiagramScene: Equatable {
     struct Desktop: Equatable {
         var frame: CGRect
@@ -91,6 +93,11 @@ struct ScreenDisplayDiagramScene: Equatable {
         /// monitor's own, at the monitor's size.
         var scale: CGFloat
         var opacity: CGFloat = 1
+        /// When non-zero, paints a floating iOS-style app dock with this many
+        /// icon slots instead of the macOS Dock bar.
+        var appDockIcons: Int = 0
+        /// Highlighted icon slot in the floating app dock.
+        var activeAppIndex: Int = 0
     }
 
     /// The monitor's shape, width over height.
@@ -202,7 +209,38 @@ struct ScreenDisplayDiagramScene: Equatable {
             monitorDesktop = Desktop(frame: monitor, windows: Self.windows(in: monitor), scale: 1)
             // Made for the phone: its furniture is the size a fitted mirror's is.
             phoneDesktop = Desktop(frame: frame, windows: [], scale: frame.width / fitted.width, opacity: shown)
+
+        case .appMode:
+            // Smoothly breathes between two app window framings while cycling
+            // the active icon in the floating app dock below.
+            let phase = progress.map { CGFloat(0.5 - 0.5 * cos(2 * .pi * $0)) } ?? 0
+            let activeIndex = progress.map { $0 >= 0.5 ? 2 : 1 } ?? 1
+            let scale = fitted.width > 0 ? phone.width / fitted.width : 1
+            monitorDesktop = Desktop(frame: monitor, windows: Self.windows(in: monitor), scale: 1)
+            phoneDesktop = Desktop(
+                frame: phone,
+                windows: Self.focusedAppWindow(in: phone, phase: phase),
+                scale: scale,
+                opacity: 1,
+                appDockIcons: 4,
+                activeAppIndex: activeIndex
+            )
         }
+    }
+
+    /// A single focused app window inside `frame`, leaving room for the menu
+    /// bar above and the floating iOS-style app dock below.
+    static func focusedAppWindow(in frame: CGRect, phase: CGFloat = 0) -> [CGRect] {
+        guard frame.width > 0, frame.height > 0 else { return [] }
+        let first = CGRect(x: 0.08, y: 0.14, width: 0.84, height: 0.60)
+        let second = CGRect(x: 0.11, y: 0.16, width: 0.78, height: 0.56)
+        let unit = blend(first, second, phase)
+        return [CGRect(
+            x: frame.minX + unit.minX * frame.width,
+            y: frame.minY + unit.minY * frame.height,
+            width: unit.width * frame.width,
+            height: unit.height * frame.height
+        )]
     }
 
     /// A desktop's two windows. Side by side on one the monitor's shape,

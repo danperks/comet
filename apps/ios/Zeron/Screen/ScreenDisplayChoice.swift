@@ -15,12 +15,16 @@ enum ScreenDisplayChoice: String, Equatable, CaseIterable {
     case mirrorFitted
     /// A display made for the share, the shape of the viewer's view.
     case newDisplay
+    /// A virtual display showing one Mac app window at a time with a floating
+    /// iOS-style app dock at the bottom of the viewer.
+    case appMode
 
     var title: String {
         switch self {
         case .mirror: "Mirror"
         case .mirrorFitted: "Mirror to fit"
         case .newDisplay: "New display"
+        case .appMode: "App mode"
         }
     }
 
@@ -29,6 +33,7 @@ enum ScreenDisplayChoice: String, Equatable, CaseIterable {
         case .mirror: "display"
         case .mirrorFitted: "aspectratio"
         case .newDisplay: "plus.rectangle.on.rectangle"
+        case .appMode: "dock.rectangle"
         }
     }
 }
@@ -40,29 +45,29 @@ enum ScreenDisplayPlan: Equatable {
 
     /// - A host that can't make displays (another platform, or an engine from
     ///   before they existed) mirrors, as it always did.
-    /// - A host with no monitor has nothing to mirror: it gets a new display.
-    /// - Otherwise it's the user's call among `choices(for:)`: what they said
-    ///   to remember for this host, if the host can still do it, or a prompt.
-    ///   Where there's no viewer to ask in (a launch straight into Picture in
-    ///   Picture), mirror.
+    /// - A remembered choice is used when the host can still do it (including
+    ///   `.appMode` on headless virtual-display hosts).
+    /// - A host with no monitor has nothing to mirror: it defaults to a new display.
+    /// - Otherwise it's the user's call among `choices(for:)`. Where there's no
+    ///   viewer to ask in (a launch straight into Picture in Picture), mirror.
     static func plan(
         listed: ListDisplaysResult?,
         remembered: ScreenDisplayChoice?,
         canAsk: Bool
     ) -> ScreenDisplayPlan {
         guard let listed, listed.virtualDisplays == true else { return .use(.mirror) }
-        guard listed.displays.contains(where: { $0.isVirtual != true }) else { return .use(.newDisplay) }
         if let remembered, choices(for: listed).contains(remembered) { return .use(remembered) }
+        guard listed.displays.contains(where: { $0.isVirtual != true }) else { return .use(.newDisplay) }
         return canAsk ? .ask : .use(.mirror)
     }
 
     /// What this host can do, in order. Hosts without virtual displays can only
-    /// mirror; headless hosts with virtual displays can only make a new display;
-    /// a fitted mirror is offered only where the host says it can point a
-    /// monitor at a share's display.
+    /// mirror; headless hosts with virtual displays can make a new display or
+    /// use App mode; a fitted mirror is offered only where the host says it can
+    /// point a monitor at a share's display.
     static func choices(for listed: ListDisplaysResult?) -> [ScreenDisplayChoice] {
         guard let listed, listed.virtualDisplays == true else { return [.mirror] }
-        guard listed.displays.contains(where: { $0.isVirtual != true }) else { return [.newDisplay] }
+        guard listed.displays.contains(where: { $0.isVirtual != true }) else { return [.newDisplay, .appMode] }
         return ScreenDisplayChoice.allCases.filter { $0 != .mirrorFitted || listed.fittedMirror == true }
     }
 }

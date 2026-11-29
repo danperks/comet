@@ -4,11 +4,17 @@ struct ScreenViewerView: View {
     let session: ScreenShareSession
 
     @State private var keyboardVisible = false
+    /// Whether the App Mode bottom dock is tucked down into its compact pill.
+    @State private var appDockCollapsed = false
     /// The fold where it crosses the surface. Empty off an iPhone Duo.
     @State private var foldReading = ScreenFoldReading()
     @State private var posture = ScreenFoldPosture.unknown
     /// The safe area, less the keyboard while it is up, in global coordinates.
     @State private var safeFrame = CGRect.zero
+
+    private var showsAppDock: Bool {
+        session.displayChoice == .appMode && !session.choosingDisplay
+    }
 
     /// The mirrored monitor's number, when the host has another to show.
     private var mirroredDisplay: (number: Int, count: Int)? {
@@ -47,15 +53,26 @@ struct ScreenViewerView: View {
 
     var body: some View {
         let fold = self.fold
-        // Folded: what each half has to itself, and where the dock lives.
+        let controlHandle = ScreenDockLayout.handle + 2 * ScreenDockLayout.margin
+        // Folded: what each half has to itself, and where the docks live.
         let displayRoom = fold.map { inSafeArea(ScreenFoldPanes.room(in: $0.display, safeArea: safeArea)) }
-        let trackpad = fold.map { inSafeArea(ScreenFoldPanes.room(in: $0.controls, safeArea: safeArea)) }
-        let dockArea = fold.map {
-            inSafeArea($0.dockArea(
+        let foldedAppPanes = fold.flatMap { fold -> ScreenAppDockLayout.FoldedPanes? in
+            guard showsAppDock else { return nil }
+            return ScreenAppDockLayout.foldedPanes(
+                fold: fold,
                 safeArea: safeArea,
-                handle: ScreenDockLayout.handle + 2 * ScreenDockLayout.margin
-            ))
+                controlHandle: controlHandle,
+                collapsed: appDockCollapsed
+            )
         }
+        let trackpad = foldedAppPanes.map { inSafeArea($0.trackpad) }
+            ?? fold.map { inSafeArea(ScreenFoldPanes.room(in: $0.controls, safeArea: safeArea)) }
+        let dockArea = foldedAppPanes.map { inSafeArea($0.controlDock) }
+            ?? fold.map { inSafeArea($0.dockArea(safeArea: safeArea, handle: controlHandle)) }
+        let appDockArea = foldedAppPanes.map { inSafeArea($0.appDock) }
+        let controlDockBottomInset = fold == nil
+            ? ScreenAppDockLayout.controlDockBottomInset(showsAppDock: showsAppDock, collapsed: appDockCollapsed)
+            : 0
         ZStack {
             RemoteScreenSurface(
                 renderer: session.renderer,
@@ -128,9 +145,24 @@ struct ScreenViewerView: View {
             }
         }
         .overlay {
-            if let trackpad, session.controlling, !session.choosingDisplay {
+            if let trackpad, !trackpad.isEmpty, session.controlling, !session.choosingDisplay {
                 ScreenTrackpadPane()
                     .screenPane(trackpad)
+            }
+        }
+        .overlay(alignment: .bottom) {
+            if showsAppDock, appDockArea == nil {
+                appDock
+            }
+        }
+        .overlay {
+            if showsAppDock, let appDockArea {
+                Color.clear
+                    .allowsHitTesting(false)
+                    .overlay(alignment: .bottom) {
+                        appDock
+                    }
+                    .screenPane(appDockArea)
             }
         }
         .overlay {
@@ -151,6 +183,7 @@ struct ScreenViewerView: View {
                     onSelectDisplayMode: session.switchDisplayMode,
                     onNextDisplay: session.showNextDisplay
                 )
+                .padding(.bottom, controlDockBottomInset)
                 .screenPane(dockArea)
             }
         }
@@ -161,8 +194,27 @@ struct ScreenViewerView: View {
         .onChange(of: session.controlling) { _, controlling in
             if !controlling { keyboardVisible = false }
         }
+        .onChange(of: session.displayChoice) { _, choice in
+            if choice != .appMode { appDockCollapsed = false }
+        }
         .onAppear { session.viewerAppeared() }
         .onDisappear { session.viewerDisappeared() }
+    }
+
+    private var appDock: some View {
+        ScreenAppDock(
+            apps: session.runningApps,
+            stagedAppPid: session.stagedAppPid,
+            stagedAppName: session.stagedAppName,
+            accessibilityGranted: session.appAccessibilityGranted,
+            errorMessage: session.appModeError,
+            isSwitchingApp: session.isSwitchingApp,
+            switchingAppPid: session.switchingAppPid,
+            collapsed: $appDockCollapsed,
+            iconForApp: { session.appIcon(for: $0) },
+            onSelectApp: { app, windowId in session.selectApp(app, windowId: windowId) },
+            onDismissError: { session.dismissAppModeError() }
+        )
     }
 
     private func close() {

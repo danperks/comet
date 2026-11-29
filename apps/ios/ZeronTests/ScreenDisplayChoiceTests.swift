@@ -38,16 +38,16 @@ final class ScreenDisplayChoiceTests: XCTestCase {
 
     func testAFittedMirrorIsOfferedOnlyWhereTheHostCanDoIt() throws {
         let fitted = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted),"virtualDisplays":true,"fittedMirror":true}"#)
-        XCTAssertEqual(ScreenDisplayPlan.choices(for: fitted), [.mirror, .mirrorFitted, .newDisplay])
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: fitted), [.mirror, .mirrorFitted, .newDisplay, .appMode])
         XCTAssertEqual(ScreenDisplayPlan.plan(listed: fitted, remembered: nil, canAsk: true), .ask)
         XCTAssertEqual(ScreenDisplayPlan.plan(listed: fitted, remembered: .mirrorFitted, canAsk: true), .use(.mirrorFitted))
 
         // A host from before fitted mirrors, or one that says it can't.
         let older = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted),"virtualDisplays":true}"#)
         XCTAssertNil(older.fittedMirror)
-        XCTAssertEqual(ScreenDisplayPlan.choices(for: older), [.mirror, .newDisplay])
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: older), [.mirror, .newDisplay, .appMode])
         let unable = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted),"virtualDisplays":true,"fittedMirror":false}"#)
-        XCTAssertEqual(ScreenDisplayPlan.choices(for: unable), [.mirror, .newDisplay])
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: unable), [.mirror, .newDisplay, .appMode])
         // Remembered where it worked, on a host that can no longer do it: ask.
         XCTAssertEqual(ScreenDisplayPlan.plan(listed: older, remembered: .mirrorFitted, canAsk: true), .ask)
         XCTAssertEqual(ScreenDisplayPlan.plan(listed: unable, remembered: .mirrorFitted, canAsk: false), .use(.mirror))
@@ -156,27 +156,45 @@ final class ScreenDisplayChoiceTests: XCTestCase {
         XCTAssertEqual(ScreenDisplayPlan.choices(for: unsupported), [.mirror])
         XCTAssertEqual(ScreenDisplayPlan.choices(for: nil), [.mirror])
 
-        // Headless or virtual-only host: new display only.
+        // Headless or virtual-only host: new display and App mode.
         let none = try listed(#"{"displays":[],"capability":\#(headless),"virtualDisplays":true,"fittedMirror":true}"#)
-        XCTAssertEqual(ScreenDisplayPlan.choices(for: none), [.newDisplay])
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: none), [.newDisplay, .appMode])
         let onlyVirtual = try listed(#"{"displays":[\#(shareMade)],"capability":\#(granted),"virtualDisplays":true}"#)
-        XCTAssertEqual(ScreenDisplayPlan.choices(for: onlyVirtual), [.newDisplay])
+        XCTAssertEqual(ScreenDisplayPlan.choices(for: onlyVirtual), [.newDisplay, .appMode])
+    }
+
+    func testAppModePlanAndPreferences() throws {
+        let monitorHost = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted),"virtualDisplays":true}"#)
+        XCTAssertEqual(ScreenDisplayPlan.plan(listed: monitorHost, remembered: .appMode, canAsk: true), .use(.appMode))
+
+        let headlessHost = try listed(#"{"displays":[],"capability":\#(headless),"virtualDisplays":true}"#)
+        XCTAssertEqual(ScreenDisplayPlan.plan(listed: headlessHost, remembered: .appMode, canAsk: true), .use(.appMode))
+
+        let noVirtual = try listed(#"{"displays":[\#(monitor)],"capability":\#(granted),"virtualDisplays":false}"#)
+        XCTAssertEqual(ScreenDisplayPlan.plan(listed: noVirtual, remembered: .appMode, canAsk: true), .use(.mirror))
+
+        ScreenDisplayPreferences.remember(.appMode, for: "mac-app", in: defaults)
+        XCTAssertEqual(ScreenDisplayPreferences.choice(for: "mac-app", in: defaults), .appMode)
+        XCTAssertEqual(defaults.dictionary(forKey: "screenShare.displayChoices")?["mac-app"] as? String, "appMode")
     }
 
     @MainActor
     func testCanSwitchDisplayModeGuards() {
-        let all: [ScreenDisplayChoice] = [.mirror, .mirrorFitted, .newDisplay]
+        let all: [ScreenDisplayChoice] = [.mirror, .mirrorFitted, .newDisplay, .appMode]
         XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: .mirror, available: all, preview: false))
         XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .mirrorFitted, from: .newDisplay, available: all, preview: false))
-        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .mirror, from: .mirrorFitted, available: all, preview: false))
+        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .appMode, from: .newDisplay, available: all, preview: false))
+        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .mirror, from: .appMode, available: all, preview: false))
+        XCTAssertTrue(ScreenShareSession.canSwitchDisplayMode(to: .appMode, from: .newDisplay, available: [.newDisplay, .appMode], preview: false))
 
         // Same mode is a no-op.
         XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .mirror, from: .mirror, available: all, preview: false))
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .appMode, from: .appMode, available: all, preview: false))
         // Preview never switches.
-        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: .mirror, available: all, preview: true))
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .appMode, from: .mirror, available: all, preview: true))
         // Unavailable mode is rejected.
-        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .mirrorFitted, from: .mirror, available: [.mirror, .newDisplay], preview: false))
-        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: .mirror, available: [.mirror], preview: false))
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .mirrorFitted, from: .mirror, available: [.mirror, .newDisplay, .appMode], preview: false))
+        XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .appMode, from: .mirror, available: [.mirror], preview: false))
         XCTAssertFalse(ScreenShareSession.canSwitchDisplayMode(to: .newDisplay, from: nil, available: [], preview: false))
     }
 
@@ -184,8 +202,84 @@ final class ScreenDisplayChoiceTests: XCTestCase {
         XCTAssertEqual(ScreenDisplayChoice.mirror.title, "Mirror")
         XCTAssertEqual(ScreenDisplayChoice.mirrorFitted.title, "Mirror to fit")
         XCTAssertEqual(ScreenDisplayChoice.newDisplay.title, "New display")
+        XCTAssertEqual(ScreenDisplayChoice.appMode.title, "App mode")
         let symbols = ScreenDisplayChoice.allCases.map(\.symbolName)
         XCTAssertEqual(Set(symbols).count, ScreenDisplayChoice.allCases.count)
         XCTAssertTrue(symbols.allSatisfy { !$0.isEmpty })
+    }
+
+    func testListScreenAppsAndFocusAppWireContract() throws {
+        let listJson = """
+        {
+          "accessibilityGranted": true,
+          "apps": [
+            {
+              "pid": 412,
+              "bundleId": "com.apple.Safari",
+              "name": "Safari",
+              "active": true,
+              "iconPng": "iVBORw0KGgo=",
+              "windows": [
+                { "windowId": 1001, "title": "Apple", "width": 1200.5, "height": 800.0, "minimized": false, "staged": true },
+                { "windowId": 1002, "title": "Docs", "width": 900.0, "height": 700.0, "minimized": true, "staged": false }
+              ]
+            },
+            {
+              "pid": 518,
+              "name": "Terminal",
+              "active": false,
+              "windows": []
+            }
+          ]
+        }
+        """
+        let listed = try JSONDecoder().decode(ListScreenAppsResult.self, from: Data(listJson.utf8))
+        XCTAssertTrue(listed.accessibilityGranted)
+        XCTAssertEqual(listed.apps.count, 2)
+        XCTAssertEqual(listed.apps[0].pid, 412)
+        XCTAssertEqual(listed.apps[0].bundleId, "com.apple.Safari")
+        XCTAssertEqual(listed.apps[0].name, "Safari")
+        XCTAssertTrue(listed.apps[0].active)
+        XCTAssertEqual(listed.apps[0].iconPng, "iVBORw0KGgo=")
+        XCTAssertEqual(listed.apps[0].iconCacheKey, "com.apple.Safari")
+        XCTAssertEqual(listed.apps[0].windows.count, 2)
+        XCTAssertTrue(listed.apps[0].windows[0].staged)
+        XCTAssertFalse(listed.apps[0].windows[0].minimized)
+        XCTAssertEqual(listed.apps[0].windows[1].windowId, 1002)
+        XCTAssertTrue(listed.apps[0].windows[1].minimized)
+        XCTAssertNil(listed.apps[1].bundleId)
+        XCTAssertNil(listed.apps[1].iconPng)
+        XCTAssertEqual(listed.apps[1].iconCacheKey, "518")
+
+        let focused = try JSONDecoder().decode(FocusScreenAppResult.self, from: Data(
+            #"{"staged":true,"pid":412,"windowId":1001,"title":"Apple","appName":"Safari"}"#.utf8
+        ))
+        XCTAssertEqual(focused, FocusScreenAppResult(staged: true, pid: 412, windowId: 1001, title: "Apple", appName: "Safari"))
+
+        let unstaged = try JSONDecoder().decode(FocusScreenAppResult.self, from: Data(
+            #"{"staged":false}"#.utf8
+        ))
+        XCTAssertEqual(unstaged, FocusScreenAppResult(staged: false, pid: nil, windowId: nil, title: nil, appName: nil))
+
+        // Parameter encoding matches the camelCase wire contract.
+        let withSession = ScreenSignalling.listAppsParams(sessionId: "sess-1")
+        XCTAssertEqual(withSession["sessionId"] as? String, "sess-1")
+        XCTAssertTrue(ScreenSignalling.listAppsParams(sessionId: nil).isEmpty)
+
+        let focusWithWindow = ScreenSignalling.focusAppParams(sessionId: "sess-1", pid: 412, windowId: 1001)
+        let focusJson = try HostRelay.encode(focusWithWindow)
+        let focusObj = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(focusJson.utf8)) as? [String: Any])
+        XCTAssertEqual(focusObj["sessionId"] as? String, "sess-1")
+        XCTAssertEqual((focusObj["pid"] as? NSNumber)?.int32Value, 412)
+        XCTAssertEqual((focusObj["windowId"] as? NSNumber)?.uint32Value, 1001)
+
+        let focusPidOnly = ScreenSignalling.focusAppParams(sessionId: "sess-1", pid: 412, windowId: nil)
+        XCTAssertNil(focusPidOnly["windowId"])
+        XCTAssertEqual(focusPidOnly["pid"] as? Int32, 412)
+
+        let unstageParams = ScreenSignalling.focusAppParams(sessionId: "sess-1", pid: nil, windowId: 99)
+        XCTAssertEqual(unstageParams["sessionId"] as? String, "sess-1")
+        XCTAssertNil(unstageParams["pid"])
+        XCTAssertNil(unstageParams["windowId"])
     }
 }

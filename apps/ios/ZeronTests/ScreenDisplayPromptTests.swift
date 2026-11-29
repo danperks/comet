@@ -4,10 +4,14 @@ import XCTest
 final class ScreenDisplayPromptTests: XCTestCase {
     // MARK: What is offered
 
-    func testTheChoicesAreMirrorThenFittedThenNew() {
-        XCTAssertEqual(ScreenDisplayChoice.allCases, [.mirror, .mirrorFitted, .newDisplay])
+    func testTheChoicesAreMirrorThenFittedThenNewThenAppMode() {
+        XCTAssertEqual(ScreenDisplayChoice.allCases, [.mirror, .mirrorFitted, .newDisplay, .appMode])
         XCTAssertEqual(ScreenDisplayChoice.mirrorFitted.rawValue, "mirrorFitted")
-        XCTAssertEqual(ScreenDisplayOffer(ScreenDisplayChoice.allCases).choices, [.mirror, .mirrorFitted, .newDisplay])
+        XCTAssertEqual(ScreenDisplayChoice.appMode.rawValue, "appMode")
+        XCTAssertEqual(
+            ScreenDisplayOffer(ScreenDisplayChoice.allCases).choices,
+            [.mirror, .mirrorFitted, .newDisplay, .appMode]
+        )
     }
 
     func testOnlyThePassedChoicesAreOfferedInTheSameOrderHoweverPassed() {
@@ -287,6 +291,23 @@ final class ScreenDisplayPromptTests: XCTestCase {
                     scene.monitor.union(scene.phone).insetBy(dx: -0.001, dy: -0.001).contains(scene.phoneDesktop.frame)
                 )
             }
+        }
+    }
+
+    func testAppModeShowsOneFocusedWindowAndAppDockInThePhone() {
+        let size = diagramSizes[1]
+        for aspect in viewerAspects {
+            let start = ScreenDisplayDiagramScene(.appMode, in: size, viewerAspect: aspect, at: 0)
+            let mid = ScreenDisplayDiagramScene(.appMode, in: size, viewerAspect: aspect, at: 0.5)
+            let still = ScreenDisplayDiagramScene(.appMode, in: size, viewerAspect: aspect, at: nil)
+
+            XCTAssertEqual(start.monitorDesktop.frame, start.monitor)
+            XCTAssertEqual(start.phoneDesktop.frame, start.phone)
+            XCTAssertEqual(start.phoneDesktop.windows.count, 1)
+            XCTAssertEqual(start.phoneDesktop.appDockIcons, 4)
+            XCTAssertEqual(start, still)
+            XCTAssertNotEqual(start.phoneDesktop.activeAppIndex, mid.phoneDesktop.activeAppIndex)
+            XCTAssertNotEqual(start.phoneDesktop.windows, mid.phoneDesktop.windows)
         }
     }
 

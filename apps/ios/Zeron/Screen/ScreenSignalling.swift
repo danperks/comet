@@ -63,6 +63,39 @@ struct ScreenSignalling {
         ]
         _ = try? await relay.call(method: "ScreenAnswer", params: params) as SessionDescription
     }
+
+    static func listAppsParams(sessionId: String?) -> [String: Any] {
+        var params: [String: Any] = [:]
+        if let sessionId { params["sessionId"] = sessionId }
+        return params
+    }
+
+    /// Running Mac apps and their windows for App Mode.
+    func listApps(sessionId: String? = nil) async throws -> ListScreenAppsResult {
+        try await relay.call(method: "ListScreenApps", params: Self.listAppsParams(sessionId: sessionId))
+    }
+
+    static func focusAppParams(sessionId: String, pid: Int32?, windowId: UInt32?) -> [String: Any] {
+        var params: [String: Any] = ["sessionId": sessionId]
+        if let pid {
+            params["pid"] = pid
+            if let windowId { params["windowId"] = windowId }
+        }
+        return params
+    }
+
+    /// Stage one app (or a specific window) onto the virtual display; omit
+    /// `pid` to unstage.
+    func focusApp(
+        sessionId: String,
+        pid: Int32?,
+        windowId: UInt32? = nil
+    ) async throws -> FocusScreenAppResult {
+        try await relay.call(
+            method: "FocusScreenApp",
+            params: Self.focusAppParams(sessionId: sessionId, pid: pid, windowId: windowId)
+        )
+    }
 }
 
 extension AppModel {

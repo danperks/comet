@@ -223,6 +223,7 @@ private extension ScreenDisplayChoice {
         case .mirror: "Its screen, as it is."
         case .mirrorFitted: "Its desktop, resized to fit."
         case .newDisplay: "An empty desktop that fits."
+        case .appMode: "One app at a time with an iOS-style app dock at the bottom."
         }
     }
 
@@ -231,6 +232,7 @@ private extension ScreenDisplayChoice {
         case .mirror: "Mirror the current display"
         case .mirrorFitted: "Mirror, fitted to this screen"
         case .newDisplay: "New display"
+        case .appMode: "App mode"
         }
     }
 
@@ -244,6 +246,9 @@ private extension ScreenDisplayChoice {
                 + "Its own monitor shows bars while you're connected."
         case .newDisplay:
             "Makes a separate, empty desktop the shape of this screen."
+        case .appMode:
+            "Shows one Mac app at a time on a display shaped like this screen, "
+                + "with an iOS-style app dock at the bottom to switch apps."
         }
     }
 }
