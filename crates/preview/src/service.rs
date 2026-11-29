@@ -439,11 +439,14 @@ impl PreviewService {
             self.0.scan_wake.clone(),
         ));
         let local = mux::local(connector.clone(), self.0.stop.child_token());
-        let (peers, output) = Peers::new(
+        let (mut peers, output) = Peers::new(
             self.0.catalog.device_id().into(),
             connector,
             self.0.stop.child_token(),
         );
+        if let Some(config) = &signaling {
+            let _ = peers.set_relay_config(config.clone());
+        }
         let _ = self.0.peers.set(peers.clone());
         let router = proxy::Router {
             catalog: self.0.catalog.clone(),

@@ -15,6 +15,7 @@ use zeron_proto::PreviewService;
 pub trait TokenSource: Send + Sync {
     async fn token(&self) -> anyhow::Result<String>;
 }
+#[derive(Clone)]
 pub struct Config {
     pub edge_url: String,
     pub org_id: String,

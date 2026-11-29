@@ -1,6 +1,11 @@
-//! Authenticated signaling supplies SDP/DTLS fingerprints. Preview bytes only
-//! use the resulting reliable, ordered DataChannel; there is no edge byte relay.
-use crate::mux::{Connector, Mux, PeerScoped, Stream, Transport};
+//! Authenticated signaling supplies SDP/DTLS fingerprints. Preview bytes prefer
+//! the resulting reliable, ordered DataChannel, and fall back transparently to
+//! the authenticated edge WSS relay when direct WebRTC cannot connect.
+use crate::{
+    mux::{Connector, Mux, PeerScoped, Stream, Transport},
+    relay::{EdgeRelayDialer, RelayDialer},
+    signaling,
+};
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -39,9 +44,11 @@ pub struct OutgoingSignal {
 }
 struct Peer {
     session: String,
-    pc: Arc<dyn PeerConnection>,
+    pc: Option<Arc<dyn PeerConnection>>,
     ready: watch::Receiver<Option<Mux>>,
     gathered: watch::Receiver<bool>,
+    relayed: bool,
+    failed: Arc<AtomicBool>,
     stop: CancellationToken,
 }
 impl Peer {
@@ -50,7 +57,9 @@ impl Peer {
     }
     async fn close(&self) {
         self.stop.cancel();
-        let _ = self.pc.close().await;
+        if let Some(pc) = &self.pc {
+            let _ = pc.close().await;
+        }
     }
 }
 struct Inner {
@@ -64,8 +73,16 @@ struct Inner {
     ice_servers: Vec<RTCIceServer>,
     /// Local sockets ICE gathers host candidates from.
     udp_addrs: Vec<String>,
+    /// Authenticated edge WSS relay dialer used when direct WebRTC fails.
+    relay: Option<Arc<dyn RelayDialer>>,
+    /// How long direct WebRTC is given before falling back to the edge relay.
+    direct_timeout: Duration,
 }
 const PAIR_INTERVAL: Duration = Duration::from_secs(10);
+/// Longest a direct WebRTC attempt waits before falling back to the edge WSS relay.
+const DIRECT_FALLBACK_TIMEOUT: Duration = Duration::from_secs(6);
+/// Longest a relay fallback attempt waits for pairing.
+const RELAY_CONNECT_TIMEOUT: Duration = Duration::from_secs(20);
 /// Longest a description waits on STUN before going out with the
 /// candidates it has. Signaling is not trickled, so every pairing pays this
 /// on both sides when STUN doesn't answer (a network that blocks it): host
@@ -98,9 +115,39 @@ impl Peers {
                     ..Default::default()
                 }],
                 udp_addrs: vec!["0.0.0.0:0".into()],
+                relay: None,
+                direct_timeout: DIRECT_FALLBACK_TIMEOUT,
             })),
             receiver,
         )
+    }
+    /// Configure the authenticated edge WSS relay fallback. Must be called before
+    /// the handle is shared.
+    pub fn set_relay(&mut self, dialer: Arc<dyn RelayDialer>) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.0).context("preview peers already shared")?;
+        inner.relay = Some(dialer);
+        Ok(())
+    }
+    /// Configure the edge WSS relay fallback from signaling coordinates. Must be
+    /// called before the handle is shared.
+    pub fn set_relay_config(&mut self, config: signaling::Config) -> anyhow::Result<()> {
+        self.set_relay(Arc::new(EdgeRelayDialer::new(config)))
+    }
+    /// Override how long direct WebRTC is attempted before falling back to relay
+    /// (tests). Must be called before the handle is shared.
+    pub fn set_direct_timeout(&mut self, timeout: Duration) -> anyhow::Result<()> {
+        let inner = Arc::get_mut(&mut self.0).context("preview peers already shared")?;
+        inner.direct_timeout = timeout;
+        Ok(())
+    }
+    /// Whether the active connection to `device` is currently using the edge WSS relay.
+    pub async fn is_relayed(&self, device: &str) -> bool {
+        self.0
+            .peers
+            .lock()
+            .await
+            .get(device)
+            .is_some_and(|peer| peer.relayed && peer.is_open())
     }
     /// Replace STUN servers; an empty list pairs over host candidates only.
     /// Must be called before the handle is shared.
@@ -137,6 +184,7 @@ impl Peers {
         let (ready, receiver) = watch::channel(None);
         let (gathered, gathering) = watch::channel(false);
         let stop = self.0.stop.child_token();
+        let failed = Arc::new(AtomicBool::new(false));
         let handler = Arc::new(Handler {
             ready,
             gathered,
@@ -145,6 +193,7 @@ impl Peers {
             // device (sign-in callbacks only serve the device that asked).
             connector: Arc::new(PeerScoped::new(device, self.0.connector.clone())),
             initiator,
+            failed: failed.clone(),
             stop: stop.clone(),
             changed: self.0.changed.clone(),
         });
@@ -171,20 +220,23 @@ impl Peers {
         tracing::debug!(initiator, "created preview peer");
         Ok(Arc::new(Peer {
             session,
-            pc,
+            pc: Some(pc),
             ready: receiver,
             gathered: gathering,
+            relayed: false,
+            failed,
             stop,
         }))
     }
     async fn description(&self, peer: &Peer, offer: bool) -> anyhow::Result<RTCSessionDescription> {
+        let pc = peer.pc.as_ref().context("relayed peer has no SDP")?;
         tracing::debug!(offer, "creating preview description");
         let description = if offer {
-            peer.pc.create_offer(None).await?
+            pc.create_offer(None).await?
         } else {
-            peer.pc.create_answer(None).await?
+            pc.create_answer(None).await?
         };
-        peer.pc.set_local_description(description).await?;
+        pc.set_local_description(description).await?;
         tracing::debug!(offer, "gathering preview candidates");
         // Include candidates gathered so far. Gathering counts as done at the
         // first server-reflexive candidate (the address another network can
@@ -201,8 +253,7 @@ impl Peers {
                 tracing::warn!("preview STUN discovery incomplete; trying available ICE candidates")
             }
         }
-        let description = peer
-            .pc
+        let description = pc
             .local_description()
             .await
             .context("missing local preview SDP")?;
@@ -291,8 +342,8 @@ impl Peers {
                     } else {
                         split_lan_candidates(&offer.sdp)
                     };
-                    peer.pc
-                        .set_remote_description(RTCSessionDescription::offer(kept)?)
+                    let pc = peer.pc.as_ref().context("relayed peer has no SDP")?;
+                    pc.set_remote_description(RTCSessionDescription::offer(kept)?)
                         .await?;
                     let sdp = self.description(&peer, false).await?;
                     if lan_may_reach(&public_addresses(&sdp.sdp), &their_public) {
@@ -301,7 +352,7 @@ impl Peers {
                                 candidate: candidate.trim_start_matches("a=").to_owned(),
                                 ..Default::default()
                             };
-                            if let Err(error) = peer.pc.add_ice_candidate(candidate).await {
+                            if let Err(error) = pc.add_ice_candidate(candidate).await {
                                 tracing::debug!(%error, "preview LAN candidate refused");
                             }
                         }
@@ -336,15 +387,76 @@ impl Peers {
                     .cloned()
                     .context("unexpected preview answer")?;
                 anyhow::ensure!(peer.session == signal.session, "stale preview answer");
+                let pc = peer.pc.as_ref().context("relayed peer has no SDP")?;
                 let mut answer = signal.sdp.context("missing answer")?;
-                let ours = peer.pc.local_description().await.map(|sdp| sdp.sdp);
+                let ours = pc.local_description().await.map(|sdp| sdp.sdp);
                 if !lan_may_reach(
                     &public_addresses(ours.as_deref().unwrap_or_default()),
                     &public_addresses(&answer.sdp),
                 ) {
                     answer = RTCSessionDescription::answer(split_lan_candidates(&answer.sdp).0)?;
                 }
-                peer.pc.set_remote_description(answer).await?;
+                pc.set_remote_description(answer).await?;
+            }
+            "relay" => {
+                anyhow::ensure!(signal.sdp.is_none(), "invalid preview relay signal");
+                let dialer = self
+                    .0
+                    .relay
+                    .clone()
+                    .context("preview relay fallback not configured")?;
+                let stop = self.0.stop.child_token();
+                let (ready_tx, ready_rx) = watch::channel(None);
+                let (_gathered_tx, gathered_rx) = watch::channel(true);
+                let session = signal.session;
+                let peer = Arc::new(Peer {
+                    session: session.clone(),
+                    pc: None,
+                    ready: ready_rx,
+                    gathered: gathered_rx,
+                    relayed: true,
+                    failed: Arc::new(AtomicBool::new(false)),
+                    stop: stop.clone(),
+                });
+                {
+                    let mut peers = self.0.peers.lock().await;
+                    anyhow::ensure!(
+                        peers.len() < 16 || peers.contains_key(device),
+                        "too many preview peers"
+                    );
+                    if let Some(old) = peers.insert(device.into(), peer.clone()) {
+                        old.close().await;
+                    }
+                }
+                match dialer
+                    .dial(&session, "host", &self.0.device, stop.clone())
+                    .await
+                {
+                    Ok(transport) => {
+                        let mux = Mux::start(
+                            transport,
+                            Arc::new(PeerScoped::new(device, self.0.connector.clone())),
+                            false,
+                            stop,
+                        );
+                        ready_tx.send_replace(Some(mux));
+                        tracing::info!(
+                            %device,
+                            %session,
+                            "accepted preview peer via edge WSS relay"
+                        );
+                    }
+                    Err(error) => {
+                        peer.close().await;
+                        let mut peers = self.0.peers.lock().await;
+                        if peers.get(device).is_some_and(|p| p.session == session) {
+                            peers.remove(device);
+                        }
+                        drop(peers);
+                        self.0.changed.notify_waiters();
+                        return Err(error);
+                    }
+                }
             }
             _ => anyhow::bail!("unknown preview signaling message"),
         }
@@ -360,29 +472,208 @@ impl Peers {
         self.connect(device).await?.open(service, websocket).await
     }
     /// The live connection to `device`, pairing first when there is none.
+    /// Prefers direct WebRTC P2P; falls back transparently to the authenticated
+    /// edge WSS relay when configured and direct WebRTC fails or times out.
     pub async fn connect(&self, device: &str) -> anyhow::Result<Mux> {
         let device = device.to_owned();
-        let result = tokio::time::timeout(Duration::from_secs(30), async {
+        if let Some(mux) = self.ready(&device).await {
+            return Ok(mux);
+        }
+        let Some(dialer) = self.0.relay.clone() else {
+            return self
+                .connect_direct(&device, Duration::from_secs(30), false)
+                .await;
+        };
+        // If another concurrent caller already started a relay session to
+        // `device`, wait on it instead of retrying WebRTC.
+        if self
+            .0
+            .peers
+            .lock()
+            .await
+            .get(&device)
+            .is_some_and(|p| p.relayed && !p.stop.is_cancelled())
+        {
+            return self.connect_relay(&device, dialer).await;
+        }
+        match self
+            .connect_direct(&device, self.0.direct_timeout, true)
+            .await
+        {
+            Ok(mux) => Ok(mux),
+            Err(direct_err) => {
+                if self.0.stop.is_cancelled() {
+                    return Err(direct_err);
+                }
+                tracing::info!(
+                    %device,
+                    %direct_err,
+                    "direct WebRTC connection failed; falling back to edge WSS relay"
+                );
+                self.connect_relay(&device, dialer).await
+            }
+        }
+    }
+    async fn connect_direct(
+        &self,
+        device: &str,
+        budget: Duration,
+        fail_fast: bool,
+    ) -> anyhow::Result<Mux> {
+        let result = tokio::time::timeout(budget, async {
             // A failed or transport-dead peer is closed here; the loop below
             // pairs afresh.
-            let stale = self.0.peers.lock().await.get(&device).cloned().filter(|p| {
+            let stale = self.0.peers.lock().await.get(device).cloned().filter(|p| {
                 p.stop.is_cancelled() || p.ready.borrow().as_ref().is_some_and(Mux::is_closed)
             });
-            if let Some(peer) = stale { peer.close().await; }
+            if let Some(peer) = stale {
+                peer.close().await;
+            }
             loop {
                 let changed = self.0.changed.notified();
-                if let Some(mux) = self.ready(&device).await { return Ok(mux); }
+                if let Some(mux) = self.ready(device).await {
+                    return Ok(mux);
+                }
+                if fail_fast {
+                    let peers = self.0.peers.lock().await;
+                    if let Some(peer) = peers.get(device) {
+                        if peer.relayed && !peer.stop.is_cancelled() {
+                            anyhow::bail!("relay fallback already in progress");
+                        }
+                        if !peer.relayed && peer.failed.load(Ordering::SeqCst) {
+                            anyhow::bail!("direct WebRTC peer connection failed");
+                        }
+                    }
+                }
                 // Pairing is re-attempted while waiting, so one lost signal or
                 // a stalled attempt costs at most the pacing interval rather
                 // than the whole timeout.
-                self.pair(&device).await?;
+                self.pair(device).await?;
                 tokio::select! { _ = self.0.stop.cancelled() => anyhow::bail!("preview networking stopped"), _ = changed => {}, _ = tokio::time::sleep(Duration::from_millis(100)) => {} }
             }
-        }).await;
+        })
+        .await;
         if result.is_err() {
-            self.remove(&device).await;
+            // Don't tear down a live relay session started by a concurrent caller.
+            let is_live_relay = self
+                .0
+                .peers
+                .lock()
+                .await
+                .get(device)
+                .is_some_and(|p| p.relayed && !p.stop.is_cancelled());
+            if !is_live_relay {
+                self.remove(device).await;
+            }
         }
         result.context("Could not connect directly to this device. Check that both devices are online and their networks allow WebRTC.")?
+    }
+    async fn connect_relay(
+        &self,
+        device: &str,
+        dialer: Arc<dyn RelayDialer>,
+    ) -> anyhow::Result<Mux> {
+        let existing_wait = {
+            let peers = self.0.peers.lock().await;
+            if let Some(existing) = peers.get(device) {
+                if let Some(mux) = existing
+                    .ready
+                    .borrow()
+                    .clone()
+                    .filter(|m| !m.is_closed())
+                {
+                    return Ok(mux);
+                }
+                if existing.relayed && !existing.stop.is_cancelled() {
+                    Some((existing.ready.clone(), existing.stop.clone()))
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        if let Some((mut ready, peer_stop)) = existing_wait {
+            return tokio::time::timeout(RELAY_CONNECT_TIMEOUT, async {
+                tokio::select! {
+                    _ = self.0.stop.cancelled() => anyhow::bail!("preview networking stopped"),
+                    _ = peer_stop.cancelled() => anyhow::bail!("preview relay connection failed"),
+                    res = ready.wait_for(|m| m.is_some()) => {
+                        res.context("preview relay cancelled")?
+                            .clone()
+                            .context("preview relay unavailable")
+                    }
+                }
+            })
+            .await
+            .context("Timed out waiting for edge WSS relay connection")?;
+        }
+
+        let session = uuid::Uuid::new_v4().to_string();
+        let stop = self.0.stop.child_token();
+        let (ready_tx, ready_rx) = watch::channel(None);
+        let (_gathered_tx, gathered_rx) = watch::channel(true);
+        let peer = Arc::new(Peer {
+            session: session.clone(),
+            pc: None,
+            ready: ready_rx,
+            gathered: gathered_rx,
+            relayed: true,
+            failed: Arc::new(AtomicBool::new(false)),
+            stop: stop.clone(),
+        });
+        {
+            let mut peers = self.0.peers.lock().await;
+            anyhow::ensure!(
+                peers.len() < 16 || peers.contains_key(device),
+                "too many preview peers"
+            );
+            if let Some(old) = peers.insert(device.to_owned(), peer.clone()) {
+                old.close().await;
+            }
+        }
+        self.0.changed.notify_waiters();
+
+        let setup = async {
+            self.send(
+                device,
+                Signal {
+                    kind: "relay".into(),
+                    session: session.clone(),
+                    sdp: None,
+                },
+            )
+            .await?;
+            let transport = dialer
+                .dial(&session, "viewer", &self.0.device, stop.clone())
+                .await?;
+            let mux = Mux::start(
+                transport,
+                Arc::new(PeerScoped::new(device, self.0.connector.clone())),
+                true,
+                stop,
+            );
+            ready_tx.send_replace(Some(mux.clone()));
+            self.0.changed.notify_waiters();
+            tracing::info!(
+                %device,
+                %session,
+                "connected to preview peer via edge WSS relay"
+            );
+            Ok(mux)
+        }
+        .await;
+
+        if setup.is_err() {
+            peer.close().await;
+            let mut peers = self.0.peers.lock().await;
+            if peers.get(device).is_some_and(|p| p.session == session) {
+                peers.remove(device);
+            }
+            drop(peers);
+            self.0.changed.notify_waiters();
+        }
+        setup
     }
     /// The open connection to `device`, without pairing.
     pub async fn ready(&self, device: &str) -> Option<Mux> {
@@ -546,6 +837,7 @@ struct Handler {
     gathered: watch::Sender<bool>,
     connector: Arc<dyn Connector>,
     initiator: bool,
+    failed: Arc<AtomicBool>,
     stop: CancellationToken,
     changed: Arc<Notify>,
 }
@@ -612,6 +904,9 @@ impl PeerConnectionEventHandler for Handler {
         }
     }
     async fn on_connection_state_change(&self, state: RTCPeerConnectionState) {
+        if state == RTCPeerConnectionState::Failed {
+            self.failed.store(true, Ordering::SeqCst);
+        }
         if matches!(
             state,
             RTCPeerConnectionState::Failed
@@ -874,6 +1169,259 @@ mod tests {
         forward_b.abort();
         result.expect("re-pairing test stalled");
     }
+
+    #[tokio::test]
+    async fn falls_back_to_wss_relay_when_webrtc_fails() {
+        use futures::{SinkExt, StreamExt};
+        use std::sync::Mutex as StdMutex;
+        use std::sync::atomic::AtomicUsize;
+        use tokio::net::TcpListener;
+        use tokio_tungstenite::tungstenite::{
+            Message,
+            handshake::server::{Request, Response},
+        };
+
+        struct StaticToken;
+        #[async_trait::async_trait]
+        impl signaling::TokenSource for StaticToken {
+            async fn token(&self) -> anyhow::Result<String> {
+                Ok("test-token".into())
+            }
+        }
+
+        struct ProxyEcho {
+            seen: Arc<StdMutex<Vec<(Option<String>, String)>>>,
+        }
+        #[async_trait::async_trait]
+        impl Connector for ProxyEcho {
+            async fn connect(&self, service: &str) -> anyhow::Result<crate::mux::BoxIo> {
+                self.connect_from(None, service).await
+            }
+            async fn connect_from(
+                &self,
+                peer: Option<&str>,
+                service: &str,
+            ) -> anyhow::Result<crate::mux::BoxIo> {
+                anyhow::ensure!(peer.is_some(), "proxy requires authenticated peer");
+                anyhow::ensure!(service.starts_with("proxy:"), "expected proxy service");
+                self.seen
+                    .lock()
+                    .unwrap()
+                    .push((peer.map(str::to_owned), service.to_owned()));
+                let (client, server) = tokio::io::duplex(65536);
+                tokio::spawn(async move {
+                    let (mut r, mut w) = tokio::io::split(server);
+                    let _ = tokio::io::copy(&mut r, &mut w).await;
+                });
+                Ok(Box::new(client))
+            }
+        }
+
+        // Local WebSocket relay server pairing connections by `session` query param.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let relay_pairs = Arc::new(AtomicUsize::new(0));
+        let pairs_counter = relay_pairs.clone();
+        let server_task = tokio::spawn(async move {
+            type Ws = tokio_tungstenite::WebSocketStream<tokio::net::TcpStream>;
+            let waiting: Arc<tokio::sync::Mutex<HashMap<String, Ws>>> =
+                Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+            while let Ok((tcp, _)) = listener.accept().await {
+                let waiting = waiting.clone();
+                let pairs_counter = pairs_counter.clone();
+                tokio::spawn(async move {
+                    let session_cell = Arc::new(StdMutex::new(String::new()));
+                    let cell = session_cell.clone();
+                    let Ok(ws) = tokio_tungstenite::accept_hdr_async(
+                        tcp,
+                        move |req: &Request, resp: Response| {
+                            let url = reqwest::Url::parse(&format!("http://edge{}", req.uri()))
+                                .unwrap();
+                            for (k, v) in url.query_pairs() {
+                                if k == "session" {
+                                    *cell.lock().unwrap() = v.into_owned();
+                                }
+                            }
+                            Ok(resp)
+                        },
+                    )
+                    .await
+                    else {
+                        return;
+                    };
+                    let session = session_cell.lock().unwrap().clone();
+                    let peer_ws = {
+                        let mut map = waiting.lock().await;
+                        if let Some(other) = map.remove(&session) {
+                            Some(other)
+                        } else {
+                            map.insert(session, ws);
+                            return;
+                        }
+                    };
+                    let Some(other) = peer_ws else { return };
+                    pairs_counter.fetch_add(1, Ordering::SeqCst);
+                    let (mut w1, mut r1) = ws.split();
+                    let (mut w2, mut r2) = other.split();
+                    let _ = w1.send(Message::Text("ready".into())).await;
+                    let _ = w2.send(Message::Text("ready".into())).await;
+                    let a_to_b = async {
+                        while let Some(Ok(msg)) = r1.next().await {
+                            if let Message::Binary(data) = msg {
+                                if w2.send(Message::Binary(data)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    let b_to_a = async {
+                        while let Some(Ok(msg)) = r2.next().await {
+                            if let Message::Binary(data) = msg {
+                                if w1.send(Message::Binary(data)).await.is_err() {
+                                    break;
+                                }
+                            }
+                        }
+                    };
+                    tokio::select! {
+                        _ = a_to_b => {}
+                        _ = b_to_a => {}
+                    }
+                });
+            }
+        });
+
+        let stop = CancellationToken::new();
+        let seen = Arc::new(StdMutex::new(Vec::new()));
+        let config = signaling::Config {
+            edge_url: format!("http://{addr}"),
+            org_id: "org-1".into(),
+            tokens: Arc::new(StaticToken),
+        };
+        let (mut host, mut host_out) = Peers::new(
+            "dan-srv".into(),
+            Arc::new(ProxyEcho { seen: seen.clone() }),
+            stop.clone(),
+        );
+        let (mut viewer, mut viewer_out) =
+            Peers::new("iphone-1".into(), Arc::new(Echo), stop.clone());
+        host.set_ice_servers(Vec::new()).unwrap();
+        viewer.set_ice_servers(Vec::new()).unwrap();
+        host.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        viewer.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        host.set_relay_config(config.clone()).unwrap();
+        viewer.set_relay_config(config).unwrap();
+        viewer
+            .set_direct_timeout(Duration::from_millis(300))
+            .unwrap();
+
+        // Simulate blocked WebRTC: drop offer/answer/connect, only forward `relay`.
+        let host_clone = host.clone();
+        let forward_v = tokio::spawn(async move {
+            while let Some(msg) = viewer_out.recv().await {
+                if msg.signal.kind == "relay" {
+                    let h = host_clone.clone();
+                    tokio::spawn(async move {
+                        let _ = h.signal("iphone-1", msg.signal).await;
+                    });
+                }
+            }
+        });
+        let forward_h = tokio::spawn(async move {
+            while host_out.recv().await.is_some() {}
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            // Burst of concurrent proxy streams must trigger only one relay pair.
+            futures::future::join_all((0..4).map(|i| {
+                let viewer = viewer.clone();
+                async move {
+                    let svc = format!("proxy:localhost:{}", 3000 + i);
+                    let mut stream = viewer.open("dan-srv", &svc, false).await.unwrap();
+                    let body = format!("req-{i}");
+                    stream.write_all(body.as_bytes()).await.unwrap();
+                    stream.shutdown().await.unwrap();
+                    let mut reply = Vec::new();
+                    stream.read_to_end(&mut reply).await.unwrap();
+                    assert_eq!(reply, body.as_bytes());
+                }
+            }))
+            .await;
+            assert!(viewer.is_relayed("dan-srv").await);
+            assert!(host.is_relayed("iphone-1").await);
+            assert_eq!(relay_pairs.load(Ordering::SeqCst), 1);
+            let recorded = seen.lock().unwrap().clone();
+            assert_eq!(recorded.len(), 4);
+            assert!(recorded.iter().all(|(p, _)| p.as_deref() == Some("iphone-1")));
+        })
+        .await;
+
+        stop.cancel();
+        host.clear().await;
+        viewer.clear().await;
+        forward_v.abort();
+        forward_h.abort();
+        server_task.abort();
+        result.expect("relay fallback timed out");
+    }
+
+    #[tokio::test]
+    async fn keeps_direct_webrtc_primary_when_p2p_succeeds() {
+        use std::sync::atomic::AtomicUsize;
+
+        struct CountingDialer(Arc<AtomicUsize>);
+        #[async_trait::async_trait]
+        impl RelayDialer for CountingDialer {
+            async fn dial(
+                &self,
+                _session: &str,
+                _role: &str,
+                _device: &str,
+                _stop: CancellationToken,
+            ) -> anyhow::Result<Arc<dyn Transport>> {
+                self.0.fetch_add(1, Ordering::SeqCst);
+                anyhow::bail!("relay should not be called when P2P succeeds")
+            }
+        }
+
+        let stop = CancellationToken::new();
+        let dials = Arc::new(AtomicUsize::new(0));
+        let (mut a, mut a_out) = Peers::new("a".into(), Arc::new(Echo), stop.clone());
+        let (mut b, mut b_out) = Peers::new("b".into(), Arc::new(Echo), stop.clone());
+        a.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        b.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+        a.set_ice_servers(Vec::new()).unwrap();
+        b.set_ice_servers(Vec::new()).unwrap();
+        a.set_relay(Arc::new(CountingDialer(dials.clone()))).unwrap();
+        b.set_relay(Arc::new(CountingDialer(dials.clone()))).unwrap();
+        let peer_b = b.clone();
+        let forward_a = tokio::spawn(async move {
+            while let Some(m) = a_out.recv().await {
+                let _ = peer_b.signal("a", m.signal).await;
+            }
+        });
+        let peer_a = a.clone();
+        let forward_b = tokio::spawn(async move {
+            while let Some(m) = b_out.recv().await {
+                let _ = peer_a.signal("b", m.signal).await;
+            }
+        });
+
+        let result = tokio::time::timeout(Duration::from_secs(10), async {
+            echo_round(&b, "a").await;
+            assert!(!b.is_relayed("a").await);
+            assert_eq!(dials.load(Ordering::SeqCst), 0);
+        })
+        .await;
+
+        stop.cancel();
+        a.clear().await;
+        b.clear().await;
+        forward_a.abort();
+        forward_b.abort();
+        result.expect("direct P2P timed out");
+    }
+
     #[tokio::test]
     async fn actual_webrtc_pair_streams_in_both_directions() {
         let stop = CancellationToken::new();

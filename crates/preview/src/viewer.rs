@@ -145,10 +145,11 @@ impl ViewerPeers {
     ) -> anyhow::Result<Self> {
         let catalog = Catalog::open(catalog_file, device_id.clone(), device_name)?;
         let stop = CancellationToken::new();
-        let (peers, outgoing) = {
+        let (mut peers, outgoing) = {
             let _entered = runtime.enter();
             Peers::new(device_id, Arc::new(Refuse), stop.child_token())
         };
+        let _ = peers.set_relay_config(signaling.clone());
         let wake = Arc::new(Notify::new());
         let (wanted_tx, wanted_rx) = watch::channel(false);
         let demand = Arc::new(Demand {

@@ -331,3 +331,202 @@ async fn socks5_loopback_end_to_end_over_mux() {
     stop.cancel();
     echo_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn socks5_browser_proxy_falls_back_to_wss_relay_when_webrtc_unavailable() {
+    use futures::{SinkExt, StreamExt};
+    use std::collections::HashMap;
+    use std::time::Duration;
+    use tokio_tungstenite::tungstenite::{
+        Message,
+        handshake::server::{Request, Response},
+    };
+    use zeron_preview::peer::Peers;
+    use zeron_preview::signaling;
+
+    struct StaticToken;
+    #[async_trait::async_trait]
+    impl signaling::TokenSource for StaticToken {
+        async fn token(&self) -> anyhow::Result<String> {
+            Ok("relay-jwt".into())
+        }
+    }
+
+    struct PeersOpener(Peers);
+    #[async_trait::async_trait]
+    impl StreamOpener for PeersOpener {
+        async fn open(&self, device: &str, service: &str) -> anyhow::Result<BoxIo> {
+            Ok(Box::new(self.0.open(device, service, false).await?))
+        }
+        fn warm(&self, _device: &str) {}
+    }
+
+    let (echo_port, echo_task) = spawn_echo_server("127.0.0.1:0").await;
+
+    // Minimal local WS relay server mimicking PreviewRoom /preview/<org>/relay.
+    let relay_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let relay_addr = relay_listener.local_addr().unwrap();
+    let relay_server = tokio::spawn(async move {
+        type Ws = tokio_tungstenite::WebSocketStream<TcpStream>;
+        let waiting: Arc<tokio::sync::Mutex<HashMap<String, Ws>>> =
+            Arc::new(tokio::sync::Mutex::new(HashMap::new()));
+        while let Ok((tcp, _)) = relay_listener.accept().await {
+            let waiting = waiting.clone();
+            tokio::spawn(async move {
+                let session_cell = Arc::new(Mutex::new(String::new()));
+                let cell = session_cell.clone();
+                let Ok(ws) = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    move |req: &Request, resp: Response| {
+                        let url =
+                            reqwest::Url::parse(&format!("http://edge{}", req.uri())).unwrap();
+                        for (k, v) in url.query_pairs() {
+                            if k == "session" {
+                                *cell.lock().unwrap() = v.into_owned();
+                            }
+                        }
+                        Ok(resp)
+                    },
+                )
+                .await
+                else {
+                    return;
+                };
+                let session = session_cell.lock().unwrap().clone();
+                let peer_ws = {
+                    let mut map = waiting.lock().await;
+                    if let Some(other) = map.remove(&session) {
+                        Some(other)
+                    } else {
+                        map.insert(session, ws);
+                        return;
+                    }
+                };
+                let Some(other) = peer_ws else { return };
+                let (mut w1, mut r1) = ws.split();
+                let (mut w2, mut r2) = other.split();
+                let _ = w1.send(Message::Text("ready".into())).await;
+                let _ = w2.send(Message::Text("ready".into())).await;
+                let a_to_b = async {
+                    while let Some(Ok(msg)) = r1.next().await {
+                        if let Message::Binary(data) = msg {
+                            if w2.send(Message::Binary(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                };
+                let b_to_a = async {
+                    while let Some(Ok(msg)) = r2.next().await {
+                        if let Message::Binary(data) = msg {
+                            if w1.send(Message::Binary(data)).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                };
+                tokio::select! {
+                    _ = a_to_b => {}
+                    _ = b_to_a => {}
+                }
+            });
+        }
+    });
+
+    let stop = CancellationToken::new();
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let config = signaling::Config {
+        edge_url: format!("http://{relay_addr}"),
+        org_id: "org-1".into(),
+        tokens: Arc::new(StaticToken),
+    };
+    let (mut host, mut host_out) = Peers::new(
+        "dan-srv".into(),
+        Arc::new(HostProxyConnector {
+            seen: seen.clone(),
+            domain_override: "internal.dan-srv.test".into(),
+        }),
+        stop.child_token(),
+    );
+    let (mut viewer, mut viewer_out) = Peers::new(
+        "iphone-1".into(),
+        Arc::new(RefuseConnector),
+        stop.child_token(),
+    );
+    host.set_ice_servers(Vec::new()).unwrap();
+    viewer.set_ice_servers(Vec::new()).unwrap();
+    host.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+    viewer.set_udp_addrs(vec!["127.0.0.1:0".into()]).unwrap();
+    host.set_relay_config(config.clone()).unwrap();
+    viewer.set_relay_config(config).unwrap();
+    viewer
+        .set_direct_timeout(Duration::from_millis(300))
+        .unwrap();
+
+    // Drop WebRTC SDP/connect signaling to force fallback; only deliver `relay`.
+    let host_sig = host.clone();
+    let forward_v = tokio::spawn(async move {
+        while let Some(msg) = viewer_out.recv().await {
+            if msg.signal.kind == "relay" {
+                let h = host_sig.clone();
+                tokio::spawn(async move {
+                    let _ = h.signal("iphone-1", msg.signal).await;
+                });
+            }
+        }
+    });
+    let forward_h = tokio::spawn(async move {
+        while host_out.recv().await.is_some() {}
+    });
+
+    let proxy = start_with_opener(
+        Arc::new(PeersOpener(viewer.clone())),
+        "dan-srv".into(),
+        None,
+        stop.child_token(),
+        &tokio::runtime::Handle::current(),
+    )
+    .await
+    .unwrap();
+    let info = proxy.info().clone();
+
+    let mut s = TcpStream::connect(("127.0.0.1", info.port)).await.unwrap();
+    assert_eq!(
+        socks5_auth(&mut s, &info.username, &info.password).await,
+        USERPASS_OK
+    );
+    let domain = b"internal.dan-srv.test";
+    let mut req = vec![SOCKS_VERSION, CMD_CONNECT, 0x00, ATYP_DOMAIN, domain.len() as u8];
+    req.extend_from_slice(domain);
+    req.extend_from_slice(&echo_port.to_be_bytes());
+    s.write_all(&req).await.unwrap();
+
+    let mut rep = [0u8; 10];
+    s.read_exact(&mut rep).await.unwrap();
+    assert_eq!(rep[1], REP_SUCCEEDED);
+
+    let payload = b"GET /health HTTP/1.1\r\nHost: internal.dan-srv.test\r\n\r\n";
+    s.write_all(payload).await.unwrap();
+    let mut echoed = vec![0u8; payload.len()];
+    s.read_exact(&mut echoed).await.unwrap();
+    assert_eq!(echoed, payload);
+
+    assert!(viewer.is_relayed("dan-srv").await);
+    assert!(host.is_relayed("iphone-1").await);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![(
+            Some("iphone-1".into()),
+            format!("proxy:internal.dan-srv.test:{echo_port}")
+        )]
+    );
+
+    drop(proxy);
+    stop.cancel();
+    host.clear().await;
+    viewer.clear().await;
+    forward_v.abort();
+    forward_h.abort();
+    relay_server.abort();
+    echo_task.abort();
+}
