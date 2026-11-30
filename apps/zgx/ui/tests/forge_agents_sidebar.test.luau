@@ -7,6 +7,8 @@
 
 local SIDE = "#shell-sidebar"
 local CALLS = "forge_agents_stub.luau::forge_agents_stub_calls"
+local ORDER = "screens/shell/forge_agents.luau::forge_agents_order"
+local rules = require("@account/forge_agent_rules")
 
 local function settle(app: any)
 	app:frames(30)
@@ -169,4 +171,128 @@ test("Forge Agents: a name past the Agents' sixty characters is refused, and the
 	settle(app)
 	expect(app:has("#forge-agent-name-ada")).to_be(false)
 	expect(app:tree("#forge-agent-ada")).to_contain("Ada")
+end)
+
+local function order(app: any): string
+	return table.concat((app:state(ORDER) :: any) or {}, ",")
+end
+
+local function ids_of(list: { { id: string } }): string
+	local out: { string } = {}
+	for _, a in list do
+		table.insert(out, a.id)
+	end
+	return table.concat(out, ",")
+end
+
+test("Forge Agents: pure ordering rules keep saved order, skip stale ids, append unseen agents, and move cleanly", function()
+	local base = { { id = "ada" }, { id = "bo" }, { id = "cy" } }
+	expect(ids_of(rules.ordered_agents(base, {}))).to_be("ada,bo,cy")
+	expect(ids_of(rules.ordered_agents(base, nil))).to_be("ada,bo,cy")
+	expect(ids_of(rules.ordered_agents(base, { "bo", "stale", "ada", "bo" }))).to_be("bo,ada,cy")
+	expect(table.concat(rules.move_agent({ "ada", "bo", "cy" }, "cy", "ada"), ",")).to_be("cy,ada,bo")
+	expect(table.concat(rules.move_agent({ "ada", "bo", "cy" }, "ada", "cy"), ",")).to_be("bo,cy,ada")
+	expect(table.concat(rules.move_agent({ "ada", "bo" }, "bo", "ada"), ",")).to_be("bo,ada")
+	expect(table.concat(rules.move_agent({ "bo", "ada" }, "bo", "ada"), ",")).to_be("ada,bo")
+	expect(table.concat(rules.move_agent({ "ada", "bo" }, "missing", "ada"), ",")).to_be("ada,bo")
+end)
+
+test("Forge Agents: drag reorders up and down, persists order, and keeps workers under their Agent", function()
+	local app = open()
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-worker-ada-w1")).to_be(true)
+	expect(top(app, "#forge-agent-worker-ada-w2") < top(app, "#forge-agent-bo")).to_be(true)
+	-- Drag Bo (bottom, single row) up onto Ada (top, with 2 workers).
+	app:drag("#forge-agent-bo", "#forge-agent-ada")
+	settle(app)
+	expect(order(app)).to_be("bo,ada")
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	-- Ada's worker sub-rows stay beneath Ada.
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-worker-ada-w1")).to_be(true)
+	expect(top(app, "#forge-agent-worker-ada-w1") < top(app, "#forge-agent-worker-ada-w2")).to_be(true)
+	-- Drag Bo (now top) back down onto Ada's row restores Ada above Bo.
+	app:drag("#forge-agent-bo", "#forge-agent-ada")
+	settle(app)
+	expect(order(app)).to_be("ada,bo")
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
+	expect(top(app, "#forge-agent-worker-ada-w2") < top(app, "#forge-agent-bo")).to_be(true)
+	-- Drag Ada (tall block with workers) down onto Bo also swaps them.
+	app:drag("#forge-agent-ada", "#forge-agent-bo")
+	settle(app)
+	expect(order(app)).to_be("bo,ada")
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-worker-ada-w1")).to_be(true)
+	-- Click still opens the coordinator chat after reordering.
+	app:click("#forge-agent-bo")
+	settle(app)
+	expect(app:state("shell_route_path")).to_be("/session/bo-chat")
+	expect(app:error()).to_be_nil()
+end)
+
+test("Forge Agents: Option+Up and Option+Down reorder the focused Agent", function()
+	local app = open()
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
+	-- First click opens Bo's chat (moving focus to composer); second click
+	-- on the already-open row focuses the row itself.
+	app:click("#forge-agent-bo")
+	settle(app)
+	app:click("#forge-agent-bo")
+	settle(app)
+	app:key("alt+ArrowUp")
+	settle(app)
+	expect(order(app)).to_be("bo,ada")
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	-- Option+Down moves Bo back below Ada.
+	app:key("alt+ArrowDown")
+	settle(app)
+	expect(order(app)).to_be("ada,bo")
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
+	expect(app:error()).to_be_nil()
+end)
+
+test("Forge Agents: saved order ignores stale ids and appends unseen new Agents after saved positions", function()
+	local app = open()
+	app:set_state(ORDER, { "archived-agent", "bo", "ada" })
+	settle(app)
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	-- Registry update (Ada asks a question) keeps the custom order.
+	app:command("forge_agents_stub.asks")
+	settle(app)
+	expect(app:tree("#forge-agent-ada")).to_contain("Needs you")
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	-- Create a third Agent ("Cy"): appended after the saved Bo, Ada order.
+	app:click("#forge-agents-new")
+	settle(app)
+	app:fill('role:textbox "Name"', "Cy")
+	settle(app)
+	app:click('role:button "Create Agent"')
+	settle(app)
+	expect(app:has("#forge-agent-cy")).to_be(true)
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-cy")).to_be(true)
+	-- Inline rename still works after reordering and keeps order intact.
+	app:right_click("#forge-agent-bo")
+	settle(app)
+	app:click('role:menuitem "Rename…"')
+	settle(app)
+	app:fill("#forge-agent-name-bo", "Bea")
+	app:key("Enter")
+	settle(app)
+	expect(app:tree("#forge-agent-bo")).to_contain("Bea")
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	expect(app:error()).to_be_nil()
+end)
+
+test("Forge Agents: dragging while inline renaming does not reorder", function()
+	local app = open()
+	app:right_click("#forge-agent-bo")
+	settle(app)
+	app:click('role:menuitem "Rename…"')
+	settle(app)
+	expect(app:has("#forge-agent-name-bo")).to_be(true)
+	app:drag("#forge-agent-bo", "#forge-agent-ada")
+	settle(app)
+	expect(order(app)).to_be("")
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
+	expect(app:error()).to_be_nil()
 end)

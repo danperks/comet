@@ -131,4 +131,48 @@ function M.sleep_turns_in(left: number): number?
 	return math.min(left % 60000, left - 90000) + 1
 end
 
+-- Agents in the sidebar's order: those named in `saved` first, in that order
+-- (skipping stale or archived ids and duplicates), followed by any unseen
+-- agents in their default registry order (oldest first).
+function M.ordered_agents<T>(list: { T }, saved: { string }?): { T }
+	if saved == nil or #saved == 0 then
+		return table.clone(list)
+	end
+	local by_id: { [string]: T } = {}
+	for _, a in list do
+		by_id[(a :: any).id] = a
+	end
+	local out: { T } = {}
+	local seen: { [string]: boolean } = {}
+	for _, id in saved do
+		local a = by_id[id]
+		if a ~= nil and not seen[id] then
+			seen[id] = true
+			table.insert(out, a)
+		end
+	end
+	for _, a in list do
+		local id = (a :: any).id
+		if not seen[id] then
+			seen[id] = true
+			table.insert(out, a)
+		end
+	end
+	return out
+end
+
+-- `ids` with `dragged_id` moved to `target_id`'s index; a new list, or a copy
+-- unchanged when either id is absent or already there.
+function M.move_agent(ids: { string }, dragged_id: string, target_id: string): { string }
+	local out = table.clone(ids)
+	local from = table.find(out, dragged_id)
+	local to = table.find(out, target_id)
+	if not from or not to or from == to then
+		return out
+	end
+	table.remove(out, from)
+	table.insert(out, to, dragged_id)
+	return out
+end
+
 return M

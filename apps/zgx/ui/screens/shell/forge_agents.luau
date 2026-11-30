@@ -36,6 +36,8 @@ local AgentTile = require("@ds/agent_tile")
 local ContextMenu = require("@ds/context_menu")
 local EditorMenu = require("@ds/editor_menu")
 local FadeText = require("@ds/fade_text")
+local Glass = require("@ds/glass")
+local motion = require("@ds/motion")
 local Surface = require("@ds/surface")
 -- (agent-row-sleep: the chats asleep, and the transcript's words for one.)
 local tools = require("@account/agent_tools")
@@ -71,6 +73,47 @@ end
 local refreshing = ui.state("forge_agents_refreshing", false)
 -- The Agent whose row's name is being edited.
 local renaming = ui.state("forge_agents_renaming", nil :: string?)
+-- Custom sidebar order of Agent ids, persisted locally.
+local saved_order = ui.persist("forge_agents_order", {} :: { string })
+-- The Agent currently being dragged to reorder.
+local dragging = ui.state("forge_agents_dragging", nil :: string?)
+-- Drag-session guards: whether a live swap has already happened in this drag,
+-- and the last swap's target/direction/pointer so variable-height blocks and
+-- layout animation never oscillate back and forth.
+local drag_swapped = false
+local swap_guard: { id: string, dir: number, y: number, at: number }? = nil
+
+local function current_ids(): { string }
+	local out: { string } = {}
+	for _, a in rules.ordered_agents(agents.now:peek().agents, saved_order:peek()) do
+		table.insert(out, a.id)
+	end
+	return out
+end
+
+local function move_agent(dragged_id: string, target_id: string): boolean
+	local ids = current_ids()
+	local from = table.find(ids, dragged_id)
+	local to = table.find(ids, target_id)
+	if not from or not to or from == to then
+		return false
+	end
+	saved_order:set(rules.move_agent(ids, dragged_id, target_id))
+	return true
+end
+
+local function move_agent_by(id: string, delta: number)
+	local ids = current_ids()
+	local from = table.find(ids, id)
+	if not from then
+		return
+	end
+	local to = from + delta
+	if to < 1 or to > #ids then
+		return
+	end
+	saved_order:set(rules.move_agent(ids, id, ids[to]))
+end
 
 -- Why the host refused, in words: its own, but for the ones known here.
 local function refusal(why: any): string?
@@ -356,6 +399,7 @@ local function agent_row(a: agents.Agent, cur: () -> agents.Agent): Node
 	local function asleep(): boolean
 		return rules.shows_sleep(state:get().kind, sleep:get())
 	end
+	local row_ref = ui.ref()
 	return ContextMenu {
 		label = locale.t("forge.agents.row.actions"),
 		ring = "$radius.md",
@@ -366,6 +410,7 @@ local function agent_row(a: agents.Agent, cur: () -> agents.Agent): Node
 		end,
 		Surface {
 			id = `forge-agent-{a.id}`,
+			ref = row_ref,
 			class = "forge-agent-row",
 			provide = { session = a.chat },
 			depth = "flat",
@@ -393,6 +438,71 @@ local function agent_row(a: agents.Agent, cur: () -> agents.Agent): Node
 						M.rename(a.id)
 					end)
 				end
+			end,
+			on_key = function(e: any): boolean?
+				if renaming:peek() == a.id then
+					return nil
+				end
+				if e.alt and (e.key == "ArrowUp" or e.key == "ArrowDown") then
+					move_agent_by(a.id, if e.key == "ArrowUp" then -1 else 1)
+					return true
+				end
+				return nil
+			end,
+			on_drag = function(): any
+				if renaming:peek() == a.id then
+					return nil
+				end
+				drag_swapped = false
+				swap_guard = nil
+				dragging:set(a.id)
+				return { forge_agent = a.id }
+			end,
+			drag_preview = function(): Node
+				local now = cur()
+				local s = state:peek()
+				local r = row_ref:peek()
+				local w = if r and r.width and r.width > 0 then r.width else ((ui.theme.get("zeron.menu.width") :: number?) or 232)
+				local card: { [any]: any } = {
+					w = w,
+					h = ROW,
+					px = "$space.2",
+					gap = "$space.2",
+					items = "center",
+					rounded = "$radius.md",
+					overflow = "hidden",
+					AgentTile {
+						glyph = now.glyph,
+						tint = now.tint,
+						size = TILE,
+					},
+					ui.column {
+						grow = 1,
+						min_w = 0,
+						gap = "$zeron.space.hair",
+						FadeText {
+							now.name,
+							literal = true,
+							w_full = true,
+							text_size = "$font.size.md",
+							weight = "$font.weight.medium",
+							color = "$text.primary",
+						},
+						FadeText {
+							rules.row_line(s.kind, says(s), sleep:peek()),
+							w_full = true,
+							text_size = "$font.size.xs",
+							color = if s.kind == "needs_you" then "$zeron.status.input" else "$text.tertiary",
+						},
+					},
+				}
+				Glass.style(card, "menu")
+				return ui.row(card)
+			end,
+			on_drag_end = function()
+				dragging:set(nil)
+				drag_swapped = false
+				swap_guard = nil
 			end,
 			ui.row {
 				w_full = true,
@@ -522,6 +632,55 @@ local function block(a: agents.Agent, cur: () -> agents.Agent): Node
 	return ui.column {
 		w_full = true,
 		gap = "$zeron.list.gap",
+		opacity = function(): number
+			return if dragging:get() == a.id then 0.35 else 1
+		end,
+		drop_when = function(payload: any): boolean
+			return type(payload) == "table" and payload.forge_agent ~= nil and payload.forge_agent ~= a.id
+		end,
+		on_drag_over = function(payload: any, e: any)
+			local dragged = payload.forge_agent
+			if type(dragged) ~= "string" or not e or not e.h or e.h <= 0 then
+				return
+			end
+			local ids = current_ids()
+			local from, here = table.find(ids, dragged), table.find(ids, a.id)
+			if not from or not here or from == here then
+				return
+			end
+			local dir = if from < here then 1 else -1
+			local mid = e.h / 2
+			local past = if dir > 0 then e.local_y >= mid else e.local_y <= mid
+			if not past then
+				return
+			end
+			if swap_guard and swap_guard.id == a.id and swap_guard.dir ~= dir then
+				local moved_back = if dir > 0 then (e.y or 0) > swap_guard.y + 4 else (e.y or 0) < swap_guard.y - 4
+				if not moved_back or (ui.now() - swap_guard.at) < motion.ms(motion.BASE) then
+					return
+				end
+			end
+			if move_agent(dragged, a.id) then
+				drag_swapped = true
+				swap_guard = { id = a.id, dir = dir, y = e.y or 0, at = ui.now() }
+			end
+		end,
+		on_drag_leave = function()
+			if swap_guard and swap_guard.id == a.id then
+				swap_guard = nil
+			end
+		end,
+		on_drop = function(payload: any)
+			local dragged = payload.forge_agent
+			if type(dragged) ~= "string" then
+				return
+			end
+			if not drag_swapped then
+				if move_agent(dragged, a.id) then
+					drag_swapped = true
+				end
+			end
+		end,
 		agent_row(a, cur),
 		ui.each(workers, function(c: sessions.Child, _i: number, row: State<sessions.Child>): Node
 			return worker_row(c, function(): sessions.Child
@@ -541,7 +700,7 @@ end
 -- alone: where the first Agent is made).
 function M.Section(project: (() -> string?)?): Node
 	local list = ui.computed(function(): { agents.Agent }
-		return agents.now:get().agents
+		return rules.ordered_agents(agents.now:get().agents, saved_order:get())
 	end)
 	return ui.show(
 		function(): boolean
@@ -579,9 +738,9 @@ function M.Section(project: (() -> string?)?): Node
 					end,
 				},
 			},
-			ui.each(list, function(a: agents.Agent, _i: number, row: State<agents.Agent>): Node
+			ui.each(list, function(a: agents.Agent, _i: number, row: State<agents.Agent>?): Node
 				return block(a, function(): agents.Agent
-					return row:get()
+					return (if row then row:get() else agents.by_id(a.id)) or a
 				end)
 			end, {
 				key = function(a: agents.Agent): string
@@ -589,6 +748,7 @@ function M.Section(project: (() -> string?)?): Node
 				end,
 				w_full = true,
 				gap = "$zeron.list.gap",
+				animate = motion.layout({ duration = motion.BASE, ease = motion.EASE }),
 			}),
 			-- (The sheet's dialog: there from the first time it's asked for.)
 			ui.presence(function(): string?
