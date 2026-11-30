@@ -343,6 +343,7 @@ export type Props = {
 	-- send).
 	on_mention: ((item: any, trigger: string, token: string) -> ())?,
 	mention_empty: { [string]: string }?,
+	mention_loading: ((trigger: string) -> boolean)?,
 	-- Whose draft it shows (a composer that moves between chats: the
 	-- chat), so a mention list put away is that draft's alone.
 	draft_key: (() -> any)?,
@@ -1310,6 +1311,7 @@ return ui.component(function(props: Props): Node
 		atoms = props.atoms,
 		sources = props.mentions or {},
 		enabled = props.mention_enabled,
+		loading = props.mention_loading,
 		empty = props.mention_empty,
 		on_choose = props.on_mention,
 		key = props.draft_key,

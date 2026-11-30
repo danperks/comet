@@ -1659,6 +1659,7 @@ local function Composer(): Node
 			on_mention = completions.on_mention,
 			mention_enabled = completions.enabled,
 			mention_empty = completions.empty,
+			mention_loading = completions.loading,
 			mention_sections = completions.sections,
 			draft_key = function(): any
 				return session_id:get() or ""

@@ -838,20 +838,48 @@ files_stub.search = function(target: any, query: string): any
 end
 
 -- The agent's `/` commands and `$` skills, as the host lists them
--- (screens/chat/invocations), each read noted.
+-- (screens/chat/invocations), each read noted. `slow_invocations` holds
+-- reads until `invocations_land` settles them.
 local Invocations = require("@app/screens/chat/invocations")
 local invocations_stub = Invocations :: any
+local INVOCATION_ROWS = {
+	{ kind = "command", name = "review", label = "/review", detail = "Review the diff · <branch>", link = "[/review](zeron-invoke:7b226b696e64223a22636f6d6d616e64222c226e616d65223a22726576696577227d)" },
+	{ kind = "command", name = "compact", label = "/compact", detail = "Summarize the conversation", link = "[/compact](zeron-invoke:7b7d)" },
+	-- (The agent's own `/new`: Zeron's is `/zeron:new` beside it.)
+	{ kind = "command", name = "new", label = "/new", detail = "The agent's new", link = "[/new](zeron-invoke:7b7d)" },
+	{ kind = "skill", name = "code-review", label = "Code Review", detail = "Careful review — /s/code-review/SKILL.md", link = "[$code-review](zeron-invoke:7b7d)" },
+}
+local SLOW_INVOCATIONS = ui.state("fixture_slow_invocations", false)
+local held_invocations: { (any) -> () } = {}
+ui.command {
+	id = "slow_invocations",
+	title = "The agent takes a while to list its commands and skills",
+	run = function()
+		SLOW_INVOCATIONS:set(true)
+	end,
+}
+ui.command {
+	id = "invocations_land",
+	title = "The agent's commands and skills arrive",
+	run = function()
+		local waiting = held_invocations
+		held_invocations = {}
+		SLOW_INVOCATIONS:set(false)
+		for _, ok in waiting do
+			ok({ rows = INVOCATION_ROWS })
+		end
+	end,
+}
 invocations_stub.read = function(harness: string, target: any): any
 	note(`invocations:{harness}:{target.chat or target.space or "?"}`)
-	return settled({
-		rows = {
-			{ kind = "command", name = "review", label = "/review", detail = "Review the diff · <branch>", link = "[/review](zeron-invoke:7b226b696e64223a22636f6d6d616e64222c226e616d65223a22726576696577227d)" },
-			{ kind = "command", name = "compact", label = "/compact", detail = "Summarize the conversation", link = "[/compact](zeron-invoke:7b7d)" },
-			-- (The agent's own `/new`: Zeron's is `/zeron:new` beside it.)
-			{ kind = "command", name = "new", label = "/new", detail = "The agent's new", link = "[/new](zeron-invoke:7b7d)" },
-			{ kind = "skill", name = "code-review", label = "Code Review", detail = "Careful review — /s/code-review/SKILL.md", link = "[$code-review](zeron-invoke:7b7d)" },
-		},
-	})
+	if SLOW_INVOCATIONS:peek() then
+		return {
+			after = function(_self: any, ok: (any) -> (), _err: any)
+				table.insert(held_invocations, ok)
+			end,
+		}
+	end
+	return settled({ rows = INVOCATION_ROWS })
 end
 
 -- The engine's copy of the prompt just sent landing: the same message (its

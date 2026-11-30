@@ -14,7 +14,7 @@ local locale = require("@ds/locale")
 
 local M = {}
 
-export type Command = { name: string, detail: string, chat: boolean, new_chat: boolean? }
+export type Command = { name: string, detail: string, chat: boolean, new_chat: boolean?, aliases: { string }? }
 
 M.CATALOG = {
 	{ name = "model", detail = "Zeron: choose agent, model, and reasoning", chat = false },
@@ -25,7 +25,7 @@ M.CATALOG = {
 	{ name = "terminal", detail = "Zeron: open a terminal", chat = true },
 	{ name = "rename", detail = "Zeron: rename this conversation", chat = true },
 	{ name = "stop", detail = "Zeron: stop the active run", chat = true },
-	{ name = "space", detail = "Zeron: start this conversation in another project", chat = false, new_chat = true },
+	{ name = "space", detail = "Zeron: start this conversation in another project", chat = false, new_chat = true, aliases = { "project" } },
 } :: { Command }
 
 -- The rows the `/` list ends with: Zeron's commands, named clear of the
@@ -46,6 +46,7 @@ function M.rows(taken: { [string]: boolean }, in_chat: boolean, where: boolean?)
 		table.insert(out, {
 			value = name,
 			label = `/{name}`,
+			aliases = c.aliases,
 			detail = locale.s(`chat.zeron_commands.{c.name}`),
 			icon = "command",
 			-- (Taken, its token goes: ds/mention_tokens.)

@@ -593,6 +593,7 @@ local function composer(chat: string, view: any, name: string, focus: State<numb
 		on_mention = completions.on_mention,
 		mention_enabled = completions.enabled,
 		mention_empty = completions.empty,
+		mention_loading = completions.loading,
 		mention_sections = completions.sections,
 		-- (Its own line first, else its Cloud machine's, on a chat with one.)
 		notice = ui.computed(function(): any

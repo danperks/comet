@@ -76,6 +76,9 @@ export type Use = {
 	-- Whether a trigger opens anything (an agent's "Use $ for skills"
 	-- off: `$` is ordinary text); by default, every one.
 	enabled: ((trigger: Trigger) -> boolean)?,
+	-- Whether a trigger's list is still loading (e.g. provider commands while
+	-- built-in commands already show).
+	loading: ((trigger: Trigger) -> boolean)?,
 	-- Whether its composer is in view (by default, it is).
 	in_view: (() -> boolean)?,
 	-- Whose draft it is (a composer that moves between chats: the chat): a
@@ -211,7 +214,7 @@ function M.use(opts: Use)
 	end)
 	local function loading(): boolean
 		local t = token:get()
-		return t ~= nil and sources()[t.trigger] == nil
+		return t ~= nil and (sources()[t.trigger] == nil or (opts.loading ~= nil and opts.loading(t.trigger)))
 	end
 	-- Whether the list could show at all: the field has the keys, the window
 	-- is at the front, and the composer is in view (Settings standing over
@@ -567,8 +570,14 @@ function M.use(opts: Use)
 					id = "mention-list",
 					before = {
 						Menu.Heading { title, first = true },
-						ui.show(loading, ui.column { gap = "$zeron.list.gap", table.unpack(skeleton) }),
-						ui.show(function()
+						ui.show(function(): boolean
+							return loading() and #shown:get() == 0
+						end, ui.column {
+							id = "mention-loading",
+							gap = "$zeron.list.gap",
+							table.unpack(skeleton),
+						}),
+						ui.show(function(): boolean
 							return not loading() and #shown:get() == 0
 						end, ui.row {
 							id = "mention-empty",
@@ -590,6 +599,32 @@ function M.use(opts: Use)
 					role = "listbox",
 					label = title,
 				},
+				ui.show(function(): boolean
+					return loading() and #shown:get() > 0
+				end, ui.column {
+					id = "mention-loading-more",
+					w_full = true,
+					shrink = 0,
+					gap = 0,
+					Menu.Rule(),
+					ui.row {
+						w_full = true,
+						p = "$space.1",
+						ui.row {
+							w_full = true,
+							h = "$zeron.menu.row",
+							px = "$space.2",
+							gap = "$space.2",
+							items = "center",
+							Skeleton.Bar { w = 14, h = 14, rounded = "$radius.md" },
+							ui.text {
+								locale.t("common.loading"),
+								text_size = "$font.size.sm",
+								color = "$text.tertiary",
+							},
+						},
+					},
+				}),
 			}),
 		}
 	end

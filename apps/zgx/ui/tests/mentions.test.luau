@@ -111,3 +111,25 @@ test("the draft's highlight styles a token in type alone", function()
 	expect(glyphs).to_be(2)
 	expect(names).to_be(2)
 end)
+
+test("filter matches item aliases after label/value prefix matches", function()
+	local items: { mentions.Item } = {
+		{ value = "space", label = "/space", aliases = { "project" } },
+		{ value = "project-init", label = "/project-init" },
+		{ value = "my-project", label = "/my-project" },
+		{ value = "model", label = "/model" },
+	}
+	-- Prefix on label/value comes ahead of alias prefix, which comes ahead of substring holds.
+	local proj = mentions.filter(items, "proj")
+	expect(#proj).to_be(3)
+	expect(proj[1].value).to_be("project-init")
+	expect(proj[2].value).to_be("space")
+	expect(proj[3].value).to_be("my-project")
+	-- Exact alias matches too; substring inside alias also matches.
+	local exact = mentions.filter({ items[1], items[4] }, "project")
+	expect(#exact).to_be(1)
+	expect(exact[1].value).to_be("space")
+	local sub = mentions.filter({ items[1], items[4] }, "ject")
+	expect(#sub).to_be(1)
+	expect(sub[1].value).to_be("space")
+end)

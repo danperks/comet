@@ -15,6 +15,8 @@ export type Item = {
 	-- What goes into the draft after the trigger (a path, a name).
 	value: string,
 	label: string,
+	-- Extra names that match the query (e.g. "project" for `/space`).
+	aliases: { string }?,
 	-- A line after the name: a file's folder, what a command does.
 	detail: string?,
 	-- A file's (its icon by its name), a folder's, or an icon of its own.
@@ -147,25 +149,51 @@ function M.pick(text: string, caret: number, item: Item, sources: Sources): (num
 	return t.from, t.to, replacement, token
 end
 
--- The items that match what was typed: those whose name or value holds it,
--- the ones starting with it first.
+-- The items that match what was typed: those whose name, value or alias holds
+-- it, the ones starting with it first (label/value prefixes ahead of aliases).
 function M.filter(items: { Item }, query: string): { Item }
 	local q = string.lower(query)
 	if q == "" then
 		return items
 	end
 	local starts: { Item } = {}
+	local alias_starts: { Item } = {}
 	local holds: { Item } = {}
+	local alias_holds: { Item } = {}
 	for _, it in items do
 		local label = string.lower(it.label)
 		local value = string.lower(it.value)
 		if string.sub(label, 1, #q) == q or string.sub(value, 1, #q) == q then
 			table.insert(starts, it)
-		elseif string.find(label, q, 1, true) or string.find(value, q, 1, true) then
-			table.insert(holds, it)
+		else
+			local a_start, a_hold = false, false
+			if it.aliases then
+				for _, raw in it.aliases do
+					local alias = string.lower(raw)
+					if string.sub(alias, 1, #q) == q then
+						a_start = true
+						break
+					elseif string.find(alias, q, 1, true) then
+						a_hold = true
+					end
+				end
+			end
+			if a_start then
+				table.insert(alias_starts, it)
+			elseif string.find(label, q, 1, true) or string.find(value, q, 1, true) then
+				table.insert(holds, it)
+			elseif a_hold then
+				table.insert(alias_holds, it)
+			end
 		end
 	end
+	for _, it in alias_starts do
+		table.insert(starts, it)
+	end
 	for _, it in holds do
+		table.insert(starts, it)
+	end
+	for _, it in alias_holds do
 		table.insert(starts, it)
 	end
 	return starts

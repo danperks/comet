@@ -4,7 +4,8 @@
 --
 --   local c = Completions.bind { key, text, agent, target, files, in_chat, run }
 --   ds.Composer { mentions = c.lists, on_mention = c.on_mention,
---     mention_enabled = c.enabled, mention_empty = c.empty }
+--     mention_enabled = c.enabled, mention_empty = c.empty,
+--     mention_loading = c.loading }
 --   c.command_of(draft)   the Zeron command a whole draft is, if any
 --
 -- `key` names what it keeps (so a reload reads nothing again), `text` is the
@@ -182,22 +183,19 @@ function M.bind(b: Bind): { [string]: any }
 		end
 		given["@"] = at
 		-- `/` the agent's commands, `$` its skills (nil while they come).
-		local catalog = Invocations.catalog(invocation_key())
-		given["/"] = Invocations.items(catalog, "command")
-		given["$"] = Invocations.items(catalog, "skill")
-		-- No agent to ask: Zeron's own alone. Its list still coming: nil.
-		if b.agent() == nil then
-			given["/"] = {}
-		elseif given["/"] == nil then
-			return given
-		end
-		local slash = table.clone(given["/"] or {})
+		-- Zeron's own `/` commands show at once without waiting on the agent.
+		local key = invocation_key()
+		local catalog = Invocations.catalog(key)
+		local commands = if b.agent() ~= nil and key ~= nil then Invocations.items(catalog, "command") else {}
+		local skills = if b.agent() ~= nil and key ~= nil then Invocations.items(catalog, "skill") else {}
+		given["$"] = skills
+		local slash = table.clone(commands or {})
 		local taken: { [string]: boolean } = {}
 		for _, c in slash do
 			taken[c.value] = true
 		end
 		if not prefs.completion(b.agent()).separate then
-			for _, skill in given["$"] or {} do
+			for _, skill in skills or {} do
 				table.insert(slash, skill)
 			end
 		end
@@ -312,6 +310,19 @@ function M.bind(b: Bind): { [string]: any }
 				return nil
 			end,
 		}) :: any,
+		-- Whether the agent's list for `trigger` is still on its way.
+		loading = function(trigger: string): boolean
+			local key = invocation_key()
+			if b.agent() == nil or key == nil then
+				return false
+			end
+			if trigger == "/" then
+				return Invocations.items(Invocations.catalog(key), "command") == nil
+			elseif trigger == "$" then
+				return Invocations.items(Invocations.catalog(key), "skill") == nil
+			end
+			return false
+		end,
 		-- A draft that is only one of Zeron's own commands (its token goes;
 		-- anything carried stays).
 		command_of = function(draft: string): string?
