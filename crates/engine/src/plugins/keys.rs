@@ -46,6 +46,27 @@ pub enum Lookup {
     Unknown,
 }
 
+/// Error returned by `/plugin-keys` directory operations.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DirectoryError {
+    /// HTTP 503 `{"error": "unavailable"}`: this edge has no user directory
+    /// (e.g. a self-hosted edge without `USER_DIRECTORY`).
+    Unavailable,
+    /// Any other (transient) network, auth, or HTTP error.
+    Other(String),
+}
+
+impl std::fmt::Display for DirectoryError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unavailable => {
+                f.write_str("plugin-keys unavailable: no user directory on this server")
+            }
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum RegisterError {
     /// 409 `key_revoked`: our own key, revoked — make a fresh one.
@@ -55,6 +76,8 @@ pub enum RegisterError {
     /// 403 `step_up_required`: a new key needs a fresh sign-in. Not
     /// retried until the next one.
     StepUp,
+    /// 503 `unavailable`: this edge has no user directory (self-hosted).
+    Unavailable,
     Other(String),
 }
 
@@ -77,15 +100,15 @@ pub struct KeyRow {
 /// The `/plugin-keys` routes, behind a trait so tests can stand in for the edge.
 #[async_trait]
 pub trait KeyDirectory: Send + Sync + 'static {
-    async fn lookup(&self, key: &str) -> Result<Lookup, String>;
+    async fn lookup(&self, key: &str) -> Result<Lookup, DirectoryError>;
     /// `step_up`: the ticket of the sign-in just made, which a new key needs.
     async fn register(&self, key: &str, device_id: &str, proof: &str, step_up: Option<&str>) -> Result<(), RegisterError>;
     /// Revoke one of the signed-in account's keys (done when it's revoked
     /// already, or isn't the account's).
-    async fn revoke(&self, key: &str) -> Result<(), String>;
+    async fn revoke(&self, key: &str) -> Result<(), DirectoryError>;
     /// The account's keys added or revoked after `since` (epoch ms), and
     /// the edge's now.
-    async fn keys_since(&self, since: i64) -> Result<(Vec<KeyRow>, i64), String>;
+    async fn keys_since(&self, since: i64) -> Result<(Vec<KeyRow>, i64), DirectoryError>;
 }
 
 /// The real edge, with the signed-in user's bearer.
@@ -120,21 +143,39 @@ struct LookupReply {
     verified: Option<bool>,
 }
 
+async fn http_error(action: &str, response: reqwest::Response) -> DirectoryError {
+    let status = response.status().as_u16();
+    if status == 503 {
+        let body: serde_json::Value = response.json().await.unwrap_or_default();
+        if body.get("error").and_then(|v| v.as_str()) == Some("unavailable") {
+            return DirectoryError::Unavailable;
+        }
+    }
+    DirectoryError::Other(format!("plugin-keys {action}: HTTP {status}"))
+}
+
 #[async_trait]
 impl KeyDirectory for EdgeDirectory {
-    async fn lookup(&self, key: &str) -> Result<Lookup, String> {
-        let token = self.token.token().await.map_err(|e| e.to_string())?;
+    async fn lookup(&self, key: &str) -> Result<Lookup, DirectoryError> {
+        let token = self
+            .token
+            .token()
+            .await
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         let response = self
             .http
             .get(format!("{}/plugin-keys/{key}", self.url))
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         match response.status().as_u16() {
             404 => Ok(Lookup::Unknown),
             200 => {
-                let reply: LookupReply = response.json().await.map_err(|e| e.to_string())?;
+                let reply: LookupReply = response
+                    .json()
+                    .await
+                    .map_err(|e| DirectoryError::Other(e.to_string()))?;
                 Ok(Lookup::Found {
                     username: reply.username,
                     mine: reply.mine,
@@ -142,7 +183,7 @@ impl KeyDirectory for EdgeDirectory {
                     verified: reply.verified,
                 })
             }
-            status => Err(format!("plugin-keys lookup: HTTP {status}")),
+            _ => Err(http_error("lookup", response).await),
         }
     }
 
@@ -176,27 +217,32 @@ impl KeyDirectory for EdgeDirectory {
             (409, "key_revoked") => RegisterError::Revoked,
             (409, _) => RegisterError::Taken,
             (403, "step_up_required") => RegisterError::StepUp,
+            (503, "unavailable") => RegisterError::Unavailable,
             _ => RegisterError::Other(format!("plugin-keys register: HTTP {status} {code}")),
         })
     }
 
-    async fn revoke(&self, key: &str) -> Result<(), String> {
-        let token = self.token.token().await.map_err(|e| e.to_string())?;
+    async fn revoke(&self, key: &str) -> Result<(), DirectoryError> {
+        let token = self
+            .token
+            .token()
+            .await
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         let response = self
             .http
             .delete(format!("{}/plugin-keys/{key}", self.url))
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         match response.status().as_u16() {
             // Revoked now or before; or not this account's to revoke.
             200..=299 | 404 => Ok(()),
-            status => Err(format!("plugin-keys revoke: HTTP {status}")),
+            _ => Err(http_error("revoke", response).await),
         }
     }
 
-    async fn keys_since(&self, since: i64) -> Result<(Vec<KeyRow>, i64), String> {
+    async fn keys_since(&self, since: i64) -> Result<(Vec<KeyRow>, i64), DirectoryError> {
         #[derive(Deserialize)]
         struct Reply {
             #[serde(default)]
@@ -204,18 +250,25 @@ impl KeyDirectory for EdgeDirectory {
             #[serde(default)]
             now: i64,
         }
-        let token = self.token.token().await.map_err(|e| e.to_string())?;
+        let token = self
+            .token
+            .token()
+            .await
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         let response = self
             .http
             .get(format!("{}/plugin-keys?since={since}", self.url))
             .bearer_auth(token)
             .send()
             .await
-            .map_err(|e| e.to_string())?;
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         if !response.status().is_success() {
-            return Err(format!("plugin-keys list: HTTP {}", response.status().as_u16()));
+            return Err(http_error("list", response).await);
         }
-        let reply: Reply = response.json().await.map_err(|e| e.to_string())?;
+        let reply: Reply = response
+            .json()
+            .await
+            .map_err(|e| DirectoryError::Other(e.to_string()))?;
         Ok((reply.keys, reply.now))
     }
 }
@@ -428,18 +481,38 @@ pub fn owe_revoke(data_dir: &Path, key: &str, account: &str) {
     }
 }
 
-/// Revoke the keys owed for `account` (signed in as it now).
-pub async fn settle_revokes(data_dir: &Path, directory: &dyn KeyDirectory, account: &str) {
+/// Revoke the keys owed for `account` (signed in as it now). Stops early on
+/// `DirectoryError::Unavailable` so a self-hosted edge without a user
+/// directory isn't hammered with revokes.
+pub async fn settle_revokes(
+    data_dir: &Path,
+    directory: &dyn KeyDirectory,
+    account: &str,
+) -> Result<(), DirectoryError> {
     let owed = owed_revokes(data_dir);
     let mut left = Vec::new();
+    let mut unavailable = false;
     for o in owed {
-        if o.account == account && directory.revoke(&o.key).await.is_ok() {
-            tracing::info!("plugins: an old signing key was revoked");
-            continue;
+        if o.account == account && !unavailable {
+            match directory.revoke(&o.key).await {
+                Ok(()) => {
+                    tracing::info!("plugins: an old signing key was revoked");
+                    continue;
+                }
+                Err(DirectoryError::Unavailable) => {
+                    unavailable = true;
+                }
+                Err(_) => {}
+            }
         }
         left.push(o);
     }
     save_owed(data_dir, &left);
+    if unavailable {
+        Err(DirectoryError::Unavailable)
+    } else {
+        Ok(())
+    }
 }
 
 /// This device's key retired: revoked on the edge for `account` (or owed,
@@ -458,13 +531,21 @@ pub async fn retire_key(data_dir: &Path, directory: Option<&dyn KeyDirectory>, a
         let revoked = match directory {
             Some(directory) => tokio::time::timeout(Duration::from_secs(5), directory.revoke(&key))
                 .await
-                .map_err(|_| "timed out".to_string())
+                .map_err(|_| DirectoryError::Other("timed out".into()))
                 .and_then(|r| r),
-            None => Err("no edge".into()),
+            None => Err(DirectoryError::Other("no edge".into())),
         };
-        if let Err(error) = revoked {
-            tracing::warn!(%error, "plugins: signing key not revoked yet; kept to revoke at the next sign-in");
-            owe_revoke(data_dir, &key, account);
+        match revoked {
+            Ok(()) => {}
+            Err(DirectoryError::Unavailable) => {
+                tracing::debug!(
+                    "plugins: key directory unavailable on this server; skipping signing key revoke"
+                );
+            }
+            Err(error) => {
+                tracing::warn!(%error, "plugins: signing key not revoked yet; kept to revoke at the next sign-in");
+                owe_revoke(data_dir, &key, account);
+            }
         }
     }
     super::signing::delete_key(data_dir);
@@ -483,8 +564,8 @@ pub async fn ensure_registered(
     device_id: &str,
     account: &str,
     step_up: Option<&str>,
-) -> Result<bool, String> {
-    let mut key = super::signing::load_or_create_key(data_dir)?;
+) -> Result<bool, DirectoryError> {
+    let mut key = super::signing::load_or_create_key(data_dir).map_err(DirectoryError::Other)?;
     let registration = Registration::load(data_dir);
     if registration.covers(&key.public(), account) {
         return Ok(false);
@@ -514,13 +595,16 @@ pub async fn ensure_registered(
                 {
                     owe_revoke(data_dir, &key.public(), other);
                 }
-                key = super::signing::rotate_key(data_dir)?;
+                key = super::signing::rotate_key(data_dir).map_err(DirectoryError::Other)?;
                 rotated = true;
             }
-            Err(err) => return Err(format!("{err:?}")),
+            Err(RegisterError::Unavailable) => return Err(DirectoryError::Unavailable),
+            Err(err) => return Err(DirectoryError::Other(format!("{err:?}"))),
         }
     }
-    Err("the new signing key couldn't be registered either".into())
+    Err(DirectoryError::Other(
+        "the new signing key couldn't be registered either".into(),
+    ))
 }
 
 /// `<data>/plugin-keys-seen.json`: the watermark per account.
@@ -552,7 +636,7 @@ pub async fn new_keys_elsewhere(
     directory: &dyn KeyDirectory,
     device_id: &str,
     account: &str,
-) -> Result<Vec<KeyRow>, String> {
+) -> Result<Vec<KeyRow>, DirectoryError> {
     let since = watermark(data_dir, account);
     let (rows, now) = directory.keys_since(since.unwrap_or(0)).await?;
     let since = since.unwrap_or_else(|| now.max(chrono::Utc::now().timestamp_millis()) - FIRST_LOOK_MS);
@@ -576,6 +660,10 @@ pub(crate) mod tests {
     pub struct FakeDirectory {
         pub keys: Mutex<BTreeMap<String, Lookup>>,
         pub unreachable: std::sync::atomic::AtomicBool,
+        pub unavailable: std::sync::atomic::AtomicBool,
+        pub lookup_calls: std::sync::atomic::AtomicUsize,
+        pub keys_since_calls: std::sync::atomic::AtomicUsize,
+        pub revoke_calls: std::sync::atomic::AtomicUsize,
         pub register_answers: Mutex<Vec<Result<(), RegisterError>>>,
         pub registered: Mutex<Vec<String>>,
         /// The step-up ticket each registration carried.
@@ -593,9 +681,13 @@ pub(crate) mod tests {
 
     #[async_trait]
     impl KeyDirectory for FakeDirectory {
-        async fn lookup(&self, key: &str) -> Result<Lookup, String> {
+        async fn lookup(&self, key: &str) -> Result<Lookup, DirectoryError> {
+            self.lookup_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(DirectoryError::Unavailable);
+            }
             if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("offline".into());
+                return Err(DirectoryError::Other("offline".into()));
             }
             Ok(self
                 .keys
@@ -615,20 +707,33 @@ pub(crate) mod tests {
             self.registered.lock().unwrap().push(key.to_owned());
             self.step_ups.lock().unwrap().push(step_up.map(str::to_owned));
             let mut answers = self.register_answers.lock().unwrap();
-            if answers.is_empty() {
-                Ok(())
-            } else {
-                answers.remove(0)
+            if !answers.is_empty() {
+                return answers.remove(0);
             }
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(RegisterError::Unavailable);
+            }
+            Ok(())
         }
-        async fn revoke(&self, key: &str) -> Result<(), String> {
+        async fn revoke(&self, key: &str) -> Result<(), DirectoryError> {
+            self.revoke_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(DirectoryError::Unavailable);
+            }
             if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
-                return Err("offline".into());
+                return Err(DirectoryError::Other("offline".into()));
             }
             self.revoked.lock().unwrap().push(key.to_owned());
             Ok(())
         }
-        async fn keys_since(&self, since: i64) -> Result<(Vec<KeyRow>, i64), String> {
+        async fn keys_since(&self, since: i64) -> Result<(Vec<KeyRow>, i64), DirectoryError> {
+            self.keys_since_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.unavailable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(DirectoryError::Unavailable);
+            }
+            if self.unreachable.load(std::sync::atomic::Ordering::SeqCst) {
+                return Err(DirectoryError::Other("offline".into()));
+            }
             let rows = self.rows.lock().unwrap().iter().filter(|r| r.created_at > since).cloned().collect();
             Ok((rows, self.now.load(std::sync::atomic::Ordering::SeqCst)))
         }
@@ -806,9 +911,9 @@ pub(crate) mod tests {
         fake.register_answers.lock().unwrap().push(Err(RegisterError::Taken));
         ensure_registered(dir.path(), &fake, "dev1", "u2", Some("t")).await.unwrap();
         assert_eq!(owed_revokes(dir.path()), vec![OwedRevoke { key: first.clone(), account: "u1".into() }]);
-        settle_revokes(dir.path(), &fake, "u2").await;
+        settle_revokes(dir.path(), &fake, "u2").await.unwrap();
         assert!(fake.revoked.lock().unwrap().is_empty(), "only u1 can revoke it");
-        settle_revokes(dir.path(), &fake, "u1").await;
+        settle_revokes(dir.path(), &fake, "u1").await.unwrap();
         assert_eq!(fake.revoked.lock().unwrap().clone(), vec![first]);
         assert!(owed_revokes(dir.path()).is_empty());
         // Sign-out: revoked on the edge, private key deleted.
@@ -842,5 +947,118 @@ pub(crate) mod tests {
         let seen = new_keys_elsewhere(dir.path(), &fake, "dev1", "u1").await.unwrap();
         assert_eq!(seen.iter().map(|r| r.key.as_str()).collect::<Vec<_>>(), vec!["NEW"]);
         assert!(new_keys_elsewhere(dir.path(), &fake, "dev1", "u1").await.unwrap().is_empty());
+    }
+
+    struct StaticBearer;
+    #[async_trait]
+    impl zeron_rpc::TokenSource for StaticBearer {
+        async fn token(&self) -> Result<String, zeron_rpc::TokenError> {
+            Ok("test-token".into())
+        }
+    }
+
+    /// Minimal HTTP/1.1 stub that replies with a fixed status + body to each
+    /// connection, returning its base URL and a task handle.
+    async fn spawn_http_stub(
+        status: u16,
+        content_type: &'static str,
+        body: &'static str,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    let mut buf = [0u8; 4096];
+                    let _ = stream.read(&mut buf).await;
+                    let response = format!(
+                        "HTTP/1.1 {status} Status\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                });
+            }
+        });
+        (format!("http://{addr}"), handle)
+    }
+
+    #[tokio::test]
+    async fn edge_directory_classifies_503_unavailable_vs_transient_errors() {
+        // Self-hosted edge without USER_DIRECTORY: 503 with error == "unavailable".
+        let (url, server) = spawn_http_stub(
+            503,
+            "application/json",
+            r#"{"error":"unavailable","message":"The user directory isn't set up on this server."}"#,
+        )
+        .await;
+        let dir = EdgeDirectory::new(&url, Arc::new(StaticBearer));
+        assert_eq!(dir.lookup("KEY1").await, Err(DirectoryError::Unavailable));
+        assert_eq!(dir.keys_since(0).await, Err(DirectoryError::Unavailable));
+        assert_eq!(dir.revoke("KEY1").await, Err(DirectoryError::Unavailable));
+        assert_eq!(
+            dir.register("KEY1", "dev1", "proof", None).await,
+            Err(RegisterError::Unavailable)
+        );
+        server.abort();
+
+        // A reverse-proxy 503 (non-unavailable body) stays transient, not Unavailable.
+        let (url, server) = spawn_http_stub(503, "text/html", "<html>503 Service Unavailable</html>").await;
+        let dir = EdgeDirectory::new(&url, Arc::new(StaticBearer));
+        assert!(matches!(dir.lookup("KEY1").await, Err(DirectoryError::Other(msg)) if msg.contains("503")));
+        assert!(matches!(dir.keys_since(0).await, Err(DirectoryError::Other(msg)) if msg.contains("503")));
+        assert!(matches!(dir.revoke("KEY1").await, Err(DirectoryError::Other(msg)) if msg.contains("503")));
+        assert!(matches!(
+            dir.register("KEY1", "dev1", "proof", None).await,
+            Err(RegisterError::Other(msg)) if msg.contains("503")
+        ));
+        server.abort();
+
+        // HTTP 502 and 500 are transient failures.
+        for status in [502u16, 500u16] {
+            let (url, server) = spawn_http_stub(status, "application/json", r#"{"error":"bad_gateway"}"#).await;
+            let dir = EdgeDirectory::new(&url, Arc::new(StaticBearer));
+            let code = status.to_string();
+            assert!(matches!(dir.lookup("KEY1").await, Err(DirectoryError::Other(msg)) if msg.contains(&code)));
+            assert!(matches!(dir.keys_since(0).await, Err(DirectoryError::Other(msg)) if msg.contains(&code)));
+            assert!(matches!(dir.revoke("KEY1").await, Err(DirectoryError::Other(msg)) if msg.contains(&code)));
+            assert!(matches!(
+                dir.register("KEY1", "dev1", "proof", None).await,
+                Err(RegisterError::Other(msg)) if msg.contains(&code)
+            ));
+            server.abort();
+        }
+    }
+
+    #[tokio::test]
+    async fn settle_revokes_stops_early_on_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        owe_revoke(dir.path(), "K1", "u1");
+        owe_revoke(dir.path(), "K2", "u1");
+        let fake = FakeDirectory::default();
+        fake.unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
+
+        assert_eq!(
+            settle_revokes(dir.path(), &fake, "u1").await,
+            Err(DirectoryError::Unavailable)
+        );
+        assert_eq!(
+            fake.revoke_calls.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "should stop after the first 503 unavailable instead of hammering remaining keys"
+        );
+        assert_eq!(owed_revokes(dir.path()).len(), 2);
+    }
+
+    #[tokio::test]
+    async fn ensure_registered_propagates_unavailable() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = FakeDirectory::default();
+        fake.unavailable.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert_eq!(
+            ensure_registered(dir.path(), &fake, "dev1", "u1", None).await,
+            Err(DirectoryError::Unavailable)
+        );
     }
 }

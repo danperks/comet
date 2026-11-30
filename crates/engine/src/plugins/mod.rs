@@ -103,8 +103,29 @@ pub const BUILTIN_AUTHOR: &str = "zeron";
 const NEW_KEYS_EVERY: Duration = Duration::from_secs(15 * 60);
 /// A peer's word (`CheckPluginKey`) looks this device's key up at most this often.
 const OWN_KEY_CHECK_APART: Duration = Duration::from_secs(5);
-/// Until those checks can run (auth not ready, the edge not answering).
+/// First retry after a transient failure; doubles each consecutive failure up
+/// to `NEW_KEYS_EVERY`.
 const KEYS_RETRY: Duration = Duration::from_secs(30);
+/// How long to wait before re-checking an edge that answered 503 `unavailable`
+/// (no user directory, e.g. self-hosted), unless auth or the directory changes
+/// sooner.
+const UNAVAILABLE_RETRY: Duration = Duration::from_secs(6 * 60 * 60);
+
+/// Next retry delay after a transient key-check failure: starts at
+/// `KEYS_RETRY` (30s) and doubles each consecutive failure, capped at
+/// `NEW_KEYS_EVERY` (15m).
+fn next_retry_backoff(current: Duration) -> Duration {
+    current.saturating_mul(2).min(NEW_KEYS_EVERY)
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum KeyCheck {
+    Ok,
+    /// The edge answered 503 `unavailable` (no user directory on this server).
+    Unavailable,
+    /// Transient failure (offline, 5xx, auth not ready).
+    Failed,
+}
 
 const RESCAN_DEBOUNCE: Duration = Duration::from_millis(200);
 const RESIGN_DEBOUNCE: Duration = Duration::from_millis(300);
@@ -225,6 +246,10 @@ struct Inner {
     /// Told when a directory is set or who is signed in may have changed:
     /// key checks wait for both.
     can_look_up: Arc<tokio::sync::Notify>,
+    /// The edge answered 503 `unavailable` (no user directory on this server):
+    /// logged once per stretch, cleared when auth/directory changes or a check
+    /// succeeds.
+    directory_unavailable: AtomicBool,
     /// Scans of every plugin folder (tests).
     #[cfg(test)]
     scans: std::sync::atomic::AtomicUsize,
@@ -516,6 +541,7 @@ impl Plugins {
                 workspace: Mutex::new(None),
                 directory: Mutex::new(None),
                 can_look_up: Arc::new(tokio::sync::Notify::new()),
+                directory_unavailable: AtomicBool::new(false),
                 #[cfg(test)]
                 scans: Default::default(),
                 account: Mutex::new(None),
@@ -603,12 +629,14 @@ impl Plugins {
     /// Where key lookups and registration go (the edge, or a stand-in).
     pub fn set_directory(&self, directory: Arc<dyn KeyDirectory>) {
         *lock(&self.inner.directory) = Some(directory);
+        self.clear_directory_unavailable();
         self.inner.can_look_up.notify_one();
     }
 
     /// Who is signed in (`None` = signed out). Key lookups are cached per account.
     pub fn set_account(&self, account: impl Fn() -> Option<String> + Send + Sync + 'static) {
         *lock(&self.inner.account) = Some(Arc::new(account));
+        self.clear_directory_unavailable();
         self.inner.can_look_up.notify_one();
     }
 
@@ -663,11 +691,14 @@ impl Plugins {
                 }
                 let Some(inner) = weak.upgrade() else { return };
                 let plugins = Plugins { inner };
+                plugins.clear_directory_unavailable();
                 plugins.inner.can_look_up.notify_one();
                 lock(&plugins.inner.lookup_failed).clear();
                 plugins.settle_revokes().await;
                 plugins.register_key().await;
-                plugins.check_keys().await;
+                if !plugins.inner.directory_unavailable.load(Ordering::SeqCst) {
+                    plugins.check_keys().await;
+                }
                 plugins.kick(Kick::Rescan);
             }
         });
@@ -745,26 +776,65 @@ impl Plugins {
             }
         });
         let weak = Arc::downgrade(&self.inner);
-        // At start (as soon as auth and the edge answer: retried every
-        // half minute until they do), then every 15 minutes. Signed out (no
-        // account, or no directory to ask), nothing until that changes:
-        // there are no keys to look for and no lookups to renew, and a
-        // rescan each half minute only hashed every plugin folder again.
+        // At start (as soon as auth and the edge answer), then every 15
+        // minutes. Signed out (no account, or no directory to ask), nothing
+        // until that changes. On a self-hosted edge with no user directory
+        // (HTTP 503 `unavailable`), park until auth/edge changes or a long
+        // fallback interval (`UNAVAILABLE_RETRY`), without rescanning. On
+        // transient failures, back off exponentially from `KEYS_RETRY` up to
+        // `NEW_KEYS_EVERY`, also without rescanning.
         let can_look_up = self.inner.can_look_up.clone();
         let new_keys = runtime.spawn(async move {
+            let mut retry_delay = KEYS_RETRY;
             loop {
+                let notified = can_look_up.notified();
+                tokio::pin!(notified);
+                // Consume any permit left before this check and arm the waiter
+                // so changes arriving during `check_keys` are not missed.
+                if notified.as_mut().enable() {
+                    notified.set(can_look_up.notified());
+                    notified.as_mut().enable();
+                }
+
                 let Some(inner) = weak.upgrade() else { return };
                 let plugins = Plugins { inner };
                 if plugins.directory().is_none() || plugins.account().is_none() {
                     drop(plugins);
-                    // (A change since the look left a permit: on at once.)
-                    can_look_up.notified().await;
+                    retry_delay = KEYS_RETRY;
+                    notified.await;
                     continue;
                 }
-                let checked = plugins.check_keys().await;
-                plugins.kick(Kick::Rescan);
+                let outcome = plugins.check_keys().await;
+                if outcome == KeyCheck::Ok {
+                    plugins.kick(Kick::Rescan);
+                }
                 drop(plugins);
-                tokio::time::sleep(if checked { NEW_KEYS_EVERY } else { KEYS_RETRY }).await;
+
+                let wait = match outcome {
+                    KeyCheck::Ok => {
+                        retry_delay = KEYS_RETRY;
+                        NEW_KEYS_EVERY
+                    }
+                    KeyCheck::Unavailable => {
+                        retry_delay = KEYS_RETRY;
+                        UNAVAILABLE_RETRY
+                    }
+                    KeyCheck::Failed => {
+                        let delay = retry_delay;
+                        retry_delay = next_retry_backoff(retry_delay);
+                        delay
+                    }
+                };
+
+                tokio::select! {
+                    _ = &mut notified => {
+                        retry_delay = KEYS_RETRY;
+                        if let Some(inner) = weak.upgrade() {
+                            Plugins { inner }.clear_directory_unavailable();
+                        }
+                    }
+                    _ = tokio::time::sleep(wait) => {}
+                }
             }
         });
         lock(&self.inner.tasks).extend([worker, setup, renew, new_keys]);
@@ -932,6 +1002,21 @@ impl Plugins {
         }
     }
 
+    /// Record that the edge answered 503 `unavailable` (no user directory):
+    /// log once per unavailable stretch until cleared by an auth/edge change
+    /// or a successful check.
+    fn note_directory_unavailable(&self) {
+        if !self.inner.directory_unavailable.swap(true, Ordering::SeqCst) {
+            tracing::info!(
+                "plugins: /plugin-keys is unavailable on this server (no user directory); pausing key checks"
+            );
+        }
+    }
+
+    fn clear_directory_unavailable(&self) {
+        self.inner.directory_unavailable.store(false, Ordering::SeqCst);
+    }
+
     /// Register this device's key for the signed-in account (retried next
     /// start, or next sign-in, when it fails).
     async fn register_key(&self) {
@@ -943,6 +1028,9 @@ impl Plugins {
     /// [`Self::register_key`] in the background, when this device's key
     /// isn't registered for the account signed in.
     fn spawn_register(&self) {
+        if self.inner.directory_unavailable.load(Ordering::SeqCst) {
+            return;
+        }
         let (Some(account), Ok(runtime)) = (self.account(), tokio::runtime::Handle::try_current()) else {
             return;
         };
@@ -975,11 +1063,15 @@ impl Plugins {
         .await
         {
             Ok(true) => {
+                self.clear_directory_unavailable();
                 let this = self.clone();
                 let _ = tokio::task::spawn_blocking(move || this.resign_all_own()).await;
                 self.kick(Kick::Rescan);
             }
             Ok(false) => {}
+            Err(keys::DirectoryError::Unavailable) => {
+                self.note_directory_unavailable();
+            }
             Err(error) => tracing::warn!(%error, "plugins: signing key not registered yet"),
         }
     }
@@ -987,7 +1079,12 @@ impl Plugins {
     /// Revoke the keys owed a revoke on the account signed in now.
     async fn settle_revokes(&self) {
         if let (Some(directory), Some(account)) = (self.directory(), self.account()) {
-            keys::settle_revokes(&self.inner.data_dir, directory.as_ref(), &account).await;
+            if matches!(
+                keys::settle_revokes(&self.inner.data_dir, directory.as_ref(), &account).await,
+                Err(keys::DirectoryError::Unavailable)
+            ) {
+                self.note_directory_unavailable();
+            }
         }
     }
 
@@ -1003,12 +1100,13 @@ impl Plugins {
 
     /// Look for signing keys added on the account's other devices since
     /// last time; each is posted as a notice and kept for `PluginSigningKey`.
-    async fn look_for_new_keys(&self) -> bool {
+    async fn look_for_new_keys(&self) -> KeyCheck {
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
-            return false;
+            return KeyCheck::Failed;
         };
         match keys::new_keys_elsewhere(&self.inner.data_dir, directory.as_ref(), &self.inner.device_id, &account).await {
             Ok(rows) => {
+                self.clear_directory_unavailable();
                 for row in &rows {
                     let named = self.device_name(&row.device_id);
                     let device = if named == row.device_id || named.trim().is_empty() { "another device".to_owned() } else { named };
@@ -1025,11 +1123,15 @@ impl Plugins {
                     );
                 }
                 lock(&self.inner.new_keys).extend(rows);
-                true
+                KeyCheck::Ok
+            }
+            Err(keys::DirectoryError::Unavailable) => {
+                self.note_directory_unavailable();
+                KeyCheck::Unavailable
             }
             Err(error) => {
                 tracing::info!(%error, "plugins: couldn't look for new signing keys yet");
-                false
+                KeyCheck::Failed
             }
         }
     }
@@ -1039,30 +1141,43 @@ impl Plugins {
     /// key is deleted, a fresh one made (registered with the next sign-in's
     /// ticket), plugins it signed checked again like anyone's, your own
     /// plugins re-signed and asked about again, and you're told.
-    async fn check_own_key(&self) -> bool {
+    async fn check_own_key(&self) -> KeyCheck {
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
-            return false;
+            return KeyCheck::Failed;
         };
         let Some(key) = signing::load_key(&self.inner.data_dir).map(|k| k.public()) else {
-            return true;
+            return KeyCheck::Ok;
         };
         let registered = keys::Registration::load(&self.inner.data_dir).covers(&key, &account);
         *lock(&self.inner.own_key_checked) = Some(Instant::now());
         let revoked = match directory.lookup(&key).await {
             // Revoked on this account (whatever this device's file says).
-            Ok(keys::Lookup::Found { revoked: true, mine: true, .. }) => true,
+            Ok(keys::Lookup::Found { revoked: true, mine: true, .. }) => {
+                self.clear_directory_unavailable();
+                true
+            }
             // Registered here, and now gone or someone else's.
-            Ok(keys::Lookup::Found { mine: false, .. }) | Ok(keys::Lookup::Unknown) => registered,
-            Ok(keys::Lookup::Found { .. }) => false,
+            Ok(keys::Lookup::Found { mine: false, .. }) | Ok(keys::Lookup::Unknown) => {
+                self.clear_directory_unavailable();
+                registered
+            }
+            Ok(keys::Lookup::Found { .. }) => {
+                self.clear_directory_unavailable();
+                false
+            }
+            Err(keys::DirectoryError::Unavailable) => {
+                self.note_directory_unavailable();
+                return KeyCheck::Unavailable;
+            }
             Err(error) => {
                 tracing::info!(%error, "plugins: couldn't check this device's signing key yet");
-                return false;
+                return KeyCheck::Failed;
             }
         };
         if revoked {
             self.own_key_revoked(&key).await;
         }
-        true
+        KeyCheck::Ok
     }
 
     async fn own_key_revoked(&self, key: &str) {
@@ -1158,11 +1273,18 @@ impl Plugins {
     }
 
     /// The account's key checks: this device's own key's standing, and keys
-    /// added on other devices. Whether they could run (signed in, edge up).
-    async fn check_keys(&self) -> bool {
+    /// added on other devices. If `check_own_key` gets 503 `unavailable`,
+    /// skip `look_for_new_keys` so we don't fire a second guaranteed 503.
+    async fn check_keys(&self) -> KeyCheck {
         let own = self.check_own_key().await;
-        let others = self.look_for_new_keys().await;
-        own && others
+        if own == KeyCheck::Unavailable {
+            return KeyCheck::Unavailable;
+        }
+        match self.look_for_new_keys().await {
+            KeyCheck::Unavailable => KeyCheck::Unavailable,
+            KeyCheck::Ok if own == KeyCheck::Ok => KeyCheck::Ok,
+            _ => KeyCheck::Failed,
+        }
     }
 
     // ── Scanning ────────────────────────────────────────────────────────────
@@ -1176,7 +1298,9 @@ impl Plugins {
         let failed = lock(&self.inner.lookup_failed).clone();
         let own_key = signing::load_key(&self.inner.data_dir).map(|k| k.public());
         let account = self.account();
-        let can_look_up = self.directory().is_some() && account.is_some();
+        let can_look_up = self.directory().is_some()
+            && account.is_some()
+            && !self.inner.directory_unavailable.load(Ordering::SeqCst);
         let now = now_secs();
         let mut owed = Vec::new();
         let mut entries: Vec<Entry> = scan::plugin_dirs(&self.inner.plugins_dir)
@@ -1379,6 +1503,9 @@ impl Plugins {
     }
 
     fn spawn_lookups(&self, keys_owed: Vec<String>) {
+        if self.inner.directory_unavailable.load(Ordering::SeqCst) {
+            return;
+        }
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
             return;
         };
@@ -1412,6 +1539,7 @@ impl Plugins {
     ) -> Option<CachedKey> {
         match directory.lookup(key).await {
             Ok(lookup) => {
+                self.clear_directory_unavailable();
                 let entry = CachedKey::from_lookup(&lookup, account, now_secs());
                 let cache = {
                     let mut cache = lock(&self.inner.cache);
@@ -1421,6 +1549,11 @@ impl Plugins {
                 cache.save(&self.inner.data_dir);
                 lock(&self.inner.lookup_failed).remove(key);
                 Some(entry)
+            }
+            Err(keys::DirectoryError::Unavailable) => {
+                self.note_directory_unavailable();
+                lock(&self.inner.lookup_failed).insert(key.to_owned(), Instant::now());
+                None
             }
             Err(error) => {
                 tracing::debug!(%error, "plugins: key lookup failed");
@@ -1440,6 +1573,7 @@ impl Plugins {
         let account = self.account();
         let gave_up = self.directory().is_none()
             || account.is_none()
+            || self.inner.directory_unavailable.load(Ordering::SeqCst)
             || lock(&self.inner.lookup_failed).contains_key(key);
         let resolved = keys::resolve_cached(&cache, key, own_key.as_deref(), account.as_deref(), now_secs(), gave_up);
         if resolved.is_err() {
@@ -1511,6 +1645,9 @@ impl Plugins {
         let (Some(directory), Some(account)) = (self.directory(), account) else {
             return Author::unknown(keys::COULD_NOT_CHECK);
         };
+        if self.inner.directory_unavailable.load(Ordering::SeqCst) {
+            return Author::unknown(keys::COULD_NOT_CHECK);
+        }
         match tokio::time::timeout(
             LOOKUP_NOW_TIMEOUT,
             self.look_up(directory.as_ref(), key, &account),
@@ -1529,7 +1666,7 @@ impl Plugins {
     /// cache: a key revoked a minute ago mustn't take a plugin over).
     /// Offline, signed out or slow: no.
     pub(super) async fn same_account(&self, old: &str, new: &str) -> bool {
-        if old == new {
+        if old == new || self.inner.directory_unavailable.load(Ordering::SeqCst) {
             return false;
         }
         let (Some(directory), Some(account)) = (self.directory(), self.account()) else {
@@ -3303,3 +3440,235 @@ mod service_tests;
 mod agents_service_tests;
 #[cfg(all(test, unix))]
 mod git_service_tests;
+
+#[cfg(test)]
+mod key_check_tests {
+    use super::*;
+    use super::keys::tests::FakeDirectory;
+
+    fn test_plugins() -> (tempfile::TempDir, Plugins) {
+        let dir = tempfile::tempdir().unwrap();
+        let plugins = Plugins::new(dir.path(), "dev-test");
+        (dir, plugins)
+    }
+
+    /// Wait until `pred` holds without advancing tokio's paused virtual clock
+    /// (giving `spawn_blocking` threads in `start()` time to finish).
+    async fn wait_blocking(mut pred: impl FnMut() -> bool) {
+        for _ in 0..200 {
+            if pred() {
+                return;
+            }
+            tokio::task::yield_now().await;
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        panic!("timed out waiting for background startup");
+    }
+
+    #[test]
+    fn transient_backoff_doubles_and_caps_at_new_keys_every() {
+        let mut d = KEYS_RETRY;
+        let mut seq = vec![d];
+        for _ in 0..7 {
+            d = next_retry_backoff(d);
+            seq.push(d);
+        }
+        assert_eq!(
+            seq,
+            vec![
+                Duration::from_secs(30),
+                Duration::from_secs(60),
+                Duration::from_secs(120),
+                Duration::from_secs(240),
+                Duration::from_secs(480),
+                Duration::from_secs(900),
+                Duration::from_secs(900),
+                Duration::from_secs(900),
+            ]
+        );
+        assert_eq!(seq[5], NEW_KEYS_EVERY);
+    }
+
+    #[tokio::test]
+    async fn check_keys_skips_list_when_own_key_is_unavailable() {
+        let (dir, plugins) = test_plugins();
+        signing::load_or_create_key(dir.path()).unwrap();
+        let fake = Arc::new(FakeDirectory::default());
+        fake.unavailable.store(true, Ordering::SeqCst);
+        plugins.set_directory(fake.clone());
+        plugins.set_account(|| Some("u1".into()));
+
+        assert_eq!(plugins.check_keys().await, KeyCheck::Unavailable);
+        assert_eq!(fake.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            fake.keys_since_calls.load(Ordering::SeqCst),
+            0,
+            "must not fire a second 503 for GET /plugin-keys?since=..."
+        );
+        assert!(plugins.inner.directory_unavailable.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_503_parks_loop_without_30s_poll_or_rescan() {
+        let (dir, plugins) = test_plugins();
+        signing::load_or_create_key(dir.path()).unwrap();
+        let fake = Arc::new(FakeDirectory::default());
+        fake.unavailable.store(true, Ordering::SeqCst);
+        plugins.set_directory(fake.clone());
+        plugins.set_account(|| Some("u1".into()));
+        plugins.start();
+
+        // Let startup finish its initial scan and initial key check.
+        wait_blocking(|| {
+            plugins.inner.scans.load(Ordering::SeqCst) >= 1
+                && fake.lookup_calls.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        // Advance past startup's one-shot update check (`FIRST_CHECK = 90s`).
+        tokio::time::sleep(lifecycle::FIRST_CHECK + Duration::from_secs(10)).await;
+        wait_blocking(|| plugins.inner.scans.load(Ordering::SeqCst) >= 3).await;
+        let scans_settled = plugins.inner.scans.load(Ordering::SeqCst);
+        let lookups_after_start = fake.lookup_calls.load(Ordering::SeqCst);
+        assert_eq!(lookups_after_start, 1, "must not re-poll during the first 100s");
+        assert_eq!(fake.keys_since_calls.load(Ordering::SeqCst), 0);
+        assert!(plugins.inner.directory_unavailable.load(Ordering::SeqCst));
+
+        // Advance 5 more minutes (10x the old 30s poll): zero new polls, zero rescans.
+        tokio::time::sleep(Duration::from_secs(300)).await;
+        assert_eq!(
+            fake.lookup_calls.load(Ordering::SeqCst),
+            lookups_after_start,
+            "must not re-poll on 30s when 503 unavailable"
+        );
+        assert_eq!(fake.keys_since_calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            plugins.inner.scans.load(Ordering::SeqCst),
+            scans_settled,
+            "must not trigger Kick::Rescan on 503 unavailable"
+        );
+
+        // Switching directory/edge wakes the parked loop immediately and clears unavailable.
+        let healthy = Arc::new(FakeDirectory::default());
+        plugins.set_directory(healthy.clone());
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        wait_blocking(|| plugins.inner.scans.load(Ordering::SeqCst) > scans_settled).await;
+        assert_eq!(healthy.lookup_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(healthy.keys_since_calls.load(Ordering::SeqCst), 1);
+        assert!(!plugins.inner.directory_unavailable.load(Ordering::SeqCst));
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn unavailable_503_rechecks_after_unavailable_retry() {
+        let (dir, plugins) = test_plugins();
+        signing::load_or_create_key(dir.path()).unwrap();
+        let fake = Arc::new(FakeDirectory::default());
+        fake.unavailable.store(true, Ordering::SeqCst);
+        plugins.set_directory(fake.clone());
+        plugins.set_account(|| Some("u1".into()));
+        plugins.start();
+
+        wait_blocking(|| {
+            plugins.inner.scans.load(Ordering::SeqCst) >= 1
+                && fake.lookup_calls.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        let lookups = fake.lookup_calls.load(Ordering::SeqCst);
+
+        // Just before UNAVAILABLE_RETRY: still parked.
+        tokio::time::sleep(UNAVAILABLE_RETRY - Duration::from_secs(2)).await;
+        assert_eq!(fake.lookup_calls.load(Ordering::SeqCst), lookups);
+
+        // Cross UNAVAILABLE_RETRY: re-checks once.
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(fake.lookup_calls.load(Ordering::SeqCst), lookups + 1);
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn transient_failures_backoff_exponentially_without_rescan_and_reset_on_ok() {
+        let (dir, plugins) = test_plugins();
+        signing::load_or_create_key(dir.path()).unwrap();
+        let fake = Arc::new(FakeDirectory::default());
+        fake.unreachable.store(true, Ordering::SeqCst);
+        plugins.set_directory(fake.clone());
+        plugins.set_account(|| Some("u1".into()));
+        plugins.start();
+
+        wait_blocking(|| {
+            plugins.inner.scans.load(Ordering::SeqCst) >= 1
+                && fake.lookup_calls.load(Ordering::SeqCst) >= 1
+        })
+        .await;
+        let mut expected_lookups = fake.lookup_calls.load(Ordering::SeqCst);
+        let mut scans_settled: Option<usize> = None;
+
+        // Expected backoff intervals: 30s, 60s, 120s, 240s, 480s, 900s (capped), 900s.
+        for (idx, delay) in [30u64, 60, 120, 240, 480, 900, 900].into_iter().enumerate() {
+            // 1s before the scheduled retry: still waiting.
+            tokio::time::sleep(Duration::from_secs(delay - 1)).await;
+            assert_eq!(
+                fake.lookup_calls.load(Ordering::SeqCst),
+                expected_lookups,
+                "fired before backoff {delay}s elapsed"
+            );
+            // Cross the boundary and let the woken task execute its check.
+            tokio::time::sleep(Duration::from_secs(1)).await;
+            for _ in 0..8 {
+                tokio::task::yield_now().await;
+            }
+            expected_lookups += 1;
+            assert_eq!(
+                fake.lookup_calls.load(Ordering::SeqCst),
+                expected_lookups,
+                "expected retry after {delay}s backoff"
+            );
+            // At t = 90s (idx == 1), lifecycle's one-shot FIRST_CHECK runs two rescans;
+            // once settled, no transient retry may ever trigger Kick::Rescan.
+            if idx == 1 {
+                wait_blocking(|| plugins.inner.scans.load(Ordering::SeqCst) >= 3).await;
+                scans_settled = Some(plugins.inner.scans.load(Ordering::SeqCst));
+            } else if let Some(settled) = scans_settled {
+                assert_eq!(
+                    plugins.inner.scans.load(Ordering::SeqCst),
+                    settled,
+                    "transient failure must not trigger Kick::Rescan"
+                );
+            }
+        }
+        let scans_before_ok = scans_settled.unwrap();
+
+        // Recover: next check (after 900s) succeeds, triggers a rescan, and resets backoff.
+        fake.unreachable.store(false, Ordering::SeqCst);
+        tokio::time::sleep(NEW_KEYS_EVERY).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        expected_lookups += 1;
+        assert_eq!(fake.lookup_calls.load(Ordering::SeqCst), expected_lookups);
+        // Debounce is 200ms; allow the kicked rescan to run.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        wait_blocking(|| plugins.inner.scans.load(Ordering::SeqCst) > scans_before_ok).await;
+
+        // Fail again after the next NEW_KEYS_EVERY interval: backoff must have reset to 30s.
+        fake.unreachable.store(true, Ordering::SeqCst);
+        tokio::time::sleep(NEW_KEYS_EVERY - Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        expected_lookups += 1;
+        assert_eq!(fake.lookup_calls.load(Ordering::SeqCst), expected_lookups);
+
+        tokio::time::sleep(KEYS_RETRY - Duration::from_secs(1)).await;
+        assert_eq!(fake.lookup_calls.load(Ordering::SeqCst), expected_lookups);
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
+        expected_lookups += 1;
+        assert_eq!(
+            fake.lookup_calls.load(Ordering::SeqCst),
+            expected_lookups,
+            "backoff must reset to KEYS_RETRY (30s) after a successful check"
+        );
+    }
+}
