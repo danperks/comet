@@ -751,8 +751,11 @@ fn release(root: &Path, entry: Entry, reason: &'static str) {
                 fff.stop_background_monitor();
                 drop(fff);
                 drop(guard);
-                // An index frees tens of MB in small blocks; glibc keeps them
-                // mapped unless asked to give them back.
+                // An index frees tens of MB in small blocks allocated on scan
+                // worker threads: ask the global allocator (mimalloc) to
+                // reclaim abandoned pages, and trim glibc for any C heaps on
+                // Linux.
+                crate::heap::trim();
                 #[cfg(all(target_os = "linux", target_env = "gnu"))]
                 // SAFETY: malloc_trim only walks the allocator's own arenas.
                 unsafe {

@@ -4,7 +4,7 @@
 //! subcommands that run the engine's code here (`zeron_cli::EngineCommand`).
 //! The command line itself, paths, logging and the rest are `zeron_cli`'s.
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 pub mod allocator;
 pub mod auth_cli;
 pub mod background;
@@ -20,14 +20,15 @@ pub use zeron_cli::{
     long_running_setup, open_log_file, paths, workos_client_id_from_env,
 };
 
-/// mimalloc, macOS only: libmalloc never returns the streaming churn's
-/// high-water pages, so transient allocation became permanent RSS
-/// (docs/memory-plan.md §1). Pinned to mimalloc v2 in the workspace manifest —
+/// mimalloc v2 on macOS and Linux: macOS libmalloc never returns streaming
+/// churn's high-water pages, so transient allocation became permanent RSS
+/// (docs/memory-plan.md §1), and glibc's multi-arena allocator retains
+/// hundreds of MiB of fragmented thread arenas in long-running headless
+/// engines on Linux servers. Pinned to mimalloc v2 in the workspace manifest —
 /// the crate's default v3 has the same pathology (churn retained as permanent
-/// RSS, ~6x glibc's growth on identical workloads, no idle recovery). Linux
-/// measured flat on glibc, so it keeps the system allocator. Its regions are
-/// tagged as heap, not GPU memory ([`allocator`]).
-#[cfg(target_os = "macos")]
+/// RSS, ~6x glibc's growth on identical workloads, no idle recovery). On macOS
+/// its regions are also tagged as heap, not GPU memory ([`allocator`]).
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 #[global_allocator]
 static ALLOC: allocator::Allocator = allocator::Allocator;
 
@@ -36,7 +37,7 @@ static ALLOC: allocator::Allocator = allocator::Allocator;
 /// operate on the exact session the daemon will load.
 pub fn engine_config_from_env() -> zeron_engine::EngineConfig {
     // (Every way an engine starts here resolves its configuration first.)
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "linux"))]
     zeron_engine::heap::set_trim(allocator::trim);
     // Dev-mode bearer (no WorkOS): an explicit token enables sync.
     let edge_token = std::env::var("ZERON_EDGE_TOKEN").ok();

@@ -38,13 +38,15 @@ open = "5"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
-# The custom allocator is macOS-only (see main.rs): glibc measured flat on the
-# same streaming/scroll workloads, so Linux keeps the system allocator.
-[target.'cfg(target_os = "macos")'.dependencies]
+# Global allocator on macOS and Linux (see src/lib.rs): macOS libmalloc never
+# returns streaming churn's high-water pages, and glibc's multi-arena allocator
+# fragments heavily in long-running headless engines on Linux servers.
+[target.'cfg(any(target_os = "macos", target_os = "linux"))'.dependencies]
 mimalloc.workspace = true
-# mimalloc's options (`mi_option_set`): the heap's VM tag (src/allocator.rs).
-# The same libmimalloc-sys mimalloc links (v2 comes from the workspace's
-# mimalloc feature).
+# mimalloc's options (`mi_option_set`, `mi_collect`): purge delay on macOS and
+# Linux, plus the heap's VM tag on macOS (src/allocator.rs). The same
+# libmimalloc-sys mimalloc links (v2 comes from the workspace's mimalloc
+# feature).
 libmimalloc-sys = { version = "0.1.49", features = ["extended"] }
 
 [target.'cfg(windows)'.dependencies]
