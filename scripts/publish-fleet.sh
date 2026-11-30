@@ -9,20 +9,36 @@
 # "Restart to update", or after 15 idle minutes; engine services restart into
 # it once their sessions are quiet; managed Linux engines apply it themselves.
 #
-#   scripts/publish-fleet.sh
+#   scripts/publish-fleet.sh [--prune-only]
 #
-# Env: FLEET_HOST      ssh target running the edge container (root@77.68.23.250)
-#      FLEET_EDGE      edge container                       (zeron-edge)
-#      FLEET_EDGE_URL  edge URL baked into the desktop bundle (https://zeron.danperks.dev)
-#      FLEET_BUCKET    release bucket the edge serves       (zeron-selfhost-releases)
-#      FLEET_SRC       source mirror on the host            (/opt/zeron-src)
-#      FLEET_TARGET    cargo target dir on the host         (/opt/zeron-cargo-target)
-#      FLEET_DATA_DIR  desktop ZERON_DATA_DIR               ($HOME/.zeron)
-#      FLEET_IPC_PORT  desktop ZERON_IPC_PORT               (27656)
-#      FLEET_DIST      1 = the release profile as written (thin LTO, no
-#                      incremental); default is the fast fleet build below
+# Env: FLEET_HOST           ssh target running the edge container (root@77.68.23.250)
+#      FLEET_EDGE           edge container                       (zeron-edge)
+#      FLEET_EDGE_URL       edge URL baked into the desktop bundle (https://zeron.danperks.dev)
+#      FLEET_BUCKET         release bucket the edge serves       (zeron-selfhost-releases)
+#      FLEET_SRC            source mirror on the host            (/opt/zeron-src)
+#      FLEET_TARGET         cargo target dir on the host         (/opt/zeron-cargo-target)
+#      FLEET_DATA_DIR       desktop ZERON_DATA_DIR               ($HOME/.zeron)
+#      FLEET_IPC_PORT       desktop ZERON_IPC_PORT               (27656)
+#      FLEET_KEEP_RELEASES  versions to keep in R2 (min 1; 0 disables) (3)
+#      FLEET_DIST           1 = the release profile as written (thin LTO, no
+#                           incremental); default is the fast fleet build below
 
 set -euo pipefail
+
+PRUNE_ONLY=0
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --prune-only) PRUNE_ONLY=1; shift ;;
+    -h|--help)
+      sed -n '2,/^set -euo/{/^set -euo/d;s/^# \{0,1\}//;p;}' "${BASH_SOURCE[0]}"
+      exit 0
+      ;;
+    *)
+      echo "publish-fleet: unknown option: $1 (see --help)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 HOST="${FLEET_HOST:-root@77.68.23.250}"
@@ -33,6 +49,55 @@ SRC="${FLEET_SRC:-/opt/zeron-src}"
 TARGET="${FLEET_TARGET:-/opt/zeron-cargo-target}"
 DATA_DIR="${FLEET_DATA_DIR:-$HOME/.zeron}"
 IPC_PORT="${FLEET_IPC_PORT:-27656}"
+KEEP_RELEASES="${FLEET_KEEP_RELEASES:-3}"
+
+if ! [[ "$KEEP_RELEASES" =~ ^[0-9]+$ ]]; then
+  echo "publish-fleet: FLEET_KEEP_RELEASES must be a non-negative integer (got '$KEEP_RELEASES')" >&2
+  exit 1
+fi
+
+log() { echo "$(date '+%H:%M:%S') $*"; }
+remote() { ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST" "$@"; }
+shell_quote() {
+  local sq="'"
+  printf "'%s'" "${1//$sq/$sq\\$sq$sq}"
+}
+
+prune_releases() {
+  local keep_version="${1:-}"
+  if (( KEEP_RELEASES == 0 )); then
+    log "pruning disabled (FLEET_KEEP_RELEASES=0)"
+    return 0
+  fi
+  log "pruning old R2 releases (keeping $KEEP_RELEASES)"
+  local args=(
+    --apply
+    --data-dir /data
+    --bucket "$BUCKET"
+    --keep "$KEEP_RELEASES"
+    --config wrangler.selfhost.jsonc
+  )
+  if [[ -n "$keep_version" ]]; then
+    args+=(--keep-version "$keep_version")
+  fi
+  local q_edge q_args="" arg out line
+  q_edge="$(shell_quote "$EDGE")"
+  for arg in "${args[@]}"; do
+    q_args+=" $(shell_quote "$arg")"
+  done
+  out="$(remote "docker exec -i -w /app $q_edge node --no-warnings --input-type=module -$q_args" \
+    < "$ROOT/scripts/prune-r2-releases.mjs")"
+  if [[ -n "$out" ]]; then
+    while IFS= read -r line; do
+      log "$line"
+    done <<< "$out"
+  fi
+}
+
+if (( PRUNE_ONLY == 1 )); then
+  prune_releases ""
+  exit 0
+fi
 
 WORKSPACE_VERSION="$(grep -m1 '^version' "$ROOT/Cargo.toml" | sed 's/.*"\(.*\)".*/\1/')"
 VERSION="$WORKSPACE_VERSION.$(date -u +%Y%m%d%H%M)"
@@ -51,9 +116,6 @@ if [[ -n "${FLEET_DIST:-}" ]]; then
   FAST_PROFILE="CARGO_PROFILE_RELEASE_LTO=thin CARGO_PROFILE_RELEASE_INCREMENTAL=false CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 CARGO_PROFILE_RELEASE_STRIP=symbols CARGO_INCREMENTAL=0"
 fi
 export CARGO_BUILD_JOBS="${CARGO_BUILD_JOBS:-$(sysctl -n hw.ncpu)}"
-
-log() { echo "$(date '+%H:%M:%S') $*"; }
-remote() { ssh -o BatchMode=yes -o ConnectTimeout=15 "$HOST" "$@"; }
 
 log "publishing $VERSION"
 mkdir -p "$OUT"
@@ -109,3 +171,5 @@ served="$(curl -fsS "$EDGE_URL/releases/manifest.json")"
 [[ "$served" == *"\"$VERSION\""* ]] ||
   { echo "publish-fleet: the feed still serves $served" >&2; exit 1; }
 log "published $VERSION"
+
+prune_releases "$VERSION"
