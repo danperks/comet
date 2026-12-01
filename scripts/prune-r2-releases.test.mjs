@@ -491,6 +491,7 @@ describe('CLI invocation and publish-fleet.sh integration', () => {
     const help = execFileSync('bash', [PUBLISH_SCRIPT, '--help'], { encoding: 'utf8' });
     assert.match(help, /--prune-only/);
     assert.match(help, /FLEET_KEEP_RELEASES/);
+    assert.match(help, /FLEET_PRUNE_TARGET_DAYS/);
 
     assert.throws(
       () =>
@@ -501,10 +502,183 @@ describe('CLI invocation and publish-fleet.sh integration', () => {
       /FLEET_KEEP_RELEASES must be a non-negative integer/,
     );
 
+    for (const bad of ['-1', 'abc', '1.5']) {
+      assert.throws(
+        () =>
+          execFileSync('bash', [PUBLISH_SCRIPT, '--prune-only'], {
+            env: { ...process.env, FLEET_KEEP_RELEASES: '0', FLEET_PRUNE_TARGET_DAYS: bad },
+            stdio: 'pipe',
+          }),
+        /FLEET_PRUNE_TARGET_DAYS must be a non-negative integer/,
+      );
+    }
+
+    const okZero = execFileSync('bash', [PUBLISH_SCRIPT, '--prune-only'], {
+      env: { ...process.env, FLEET_KEEP_RELEASES: '0', FLEET_PRUNE_TARGET_DAYS: '0' },
+      encoding: 'utf8',
+    });
+    assert.match(okZero, /pruning disabled \(FLEET_KEEP_RELEASES=0\)/);
+
+    // Leading zeros (e.g. "08") must not trigger Bash octal parsing errors
+    const okLeadingZero = execFileSync('bash', [PUBLISH_SCRIPT, '--prune-only'], {
+      env: { ...process.env, FLEET_KEEP_RELEASES: '0', FLEET_PRUNE_TARGET_DAYS: '08' },
+      encoding: 'utf8',
+    });
+    assert.match(okLeadingZero, /pruning disabled \(FLEET_KEEP_RELEASES=0\)/);
+
     assert.throws(
       () => execFileSync('bash', [PUBLISH_SCRIPT, '--bogus-flag'], { stdio: 'pipe' }),
       /unknown option: --bogus-flag/,
     );
+  });
+
+  it('publish-fleet.sh prune_remote_target prunes stale release artifacts while preserving warm caches and debug/', (t) => {
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'prune-target-test-'));
+    t.after(() => fs.rmSync(tmpRoot, { recursive: true, force: true }));
+
+    const binDir = path.join(tmpRoot, 'bin');
+    fs.mkdirSync(binDir);
+    const captureArgs = path.join(tmpRoot, 'ssh-args.txt');
+    const sshStub = path.join(binDir, 'ssh');
+    fs.writeFileSync(
+      sshStub,
+      `#!/bin/sh
+printf '%s\\n' "$@" >> "${captureArgs}"
+last=""
+for arg in "$@"; do last="$arg"; done
+exec sh -c "$last"
+`,
+      { mode: 0o755 },
+    );
+
+    // Disabled when FLEET_PRUNE_TARGET_DAYS=0: must not invoke ssh at all
+    const disabledOut = execFileSync(
+      'bash',
+      ['-c', 'source "$1" && prune_remote_target', '_', PUBLISH_SCRIPT],
+      {
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          FLEET_HOST: 'test@example.invalid',
+          FLEET_PRUNE_TARGET_DAYS: '0',
+        },
+        encoding: 'utf8',
+      },
+    );
+    assert.match(disabledOut, /remote target pruning disabled \(FLEET_PRUNE_TARGET_DAYS=0\)/);
+    assert.equal(fs.existsSync(captureArgs), false);
+
+    // Build a synthetic Cargo target dir (with a space + trailing slash to exercise quoting & normalization)
+    const targetDir = path.join(tmpRoot, 'cargo target');
+    const repoRoot = path.dirname(SCRIPTS_DIR);
+    const nowSec = Math.floor(Date.now() / 1000);
+    const oldSec = nowSec - 10 * 86400;
+    const recentSec = nowSec - 3600;
+
+    function touchFile(relPath, { atime = nowSec, mtime = nowSec } = {}) {
+      const full = path.join(targetDir, relPath);
+      fs.mkdirSync(path.dirname(full), { recursive: true });
+      fs.writeFileSync(full, 'x');
+      fs.utimesSync(full, atime, mtime);
+      return full;
+    }
+
+    // 1. release/incremental: one stale dir (delete), one recent dir (keep)
+    const staleIncDir = path.join(targetDir, 'release', 'incremental', 'stale_crate-abc123');
+    const freshIncDir = path.join(targetDir, 'release', 'incremental', 'fresh_crate-def456');
+    touchFile('release/incremental/stale_crate-abc123/s-old/dep-graph.bin', { atime: oldSec, mtime: oldSec });
+    fs.utimesSync(staleIncDir, oldSec, oldSec);
+    touchFile('release/incremental/fresh_crate-def456/s-new/dep-graph.bin', { atime: recentSec, mtime: recentSec });
+    fs.utimesSync(freshIncDir, recentSec, recentSec);
+
+    // 2. release/deps:
+    //    - stale hash aaaaaaaaaaaaaaaa: old mtime & old atime -> delete all
+    const staleRlib = touchFile('release/deps/libstale-aaaaaaaaaaaaaaaa.rlib', { atime: oldSec, mtime: oldSec });
+    const staleRmeta = touchFile('release/deps/libstale-aaaaaaaaaaaaaaaa.rmeta', { atime: oldSec, mtime: oldSec });
+    const staleDep = touchFile('release/deps/stale-aaaaaaaaaaaaaaaa.d', { atime: oldSec, mtime: oldSec });
+    const staleBin = touchFile('release/deps/zeron-1111111111111111', { atime: oldSec, mtime: oldSec });
+    //    - warm-by-atime hash bbbbbbbbbbbbbbbb: .rlib linked recently (fresh atime, old mtime),
+    //      sibling .rmeta & .d both old -> keep ALL siblings for hash bbbbbbbbbbbbbbbb
+    const warmRlib = touchFile('release/deps/libwarm-bbbbbbbbbbbbbbbb.rlib', { atime: recentSec, mtime: oldSec });
+    const warmRmeta = touchFile('release/deps/libwarm-bbbbbbbbbbbbbbbb.rmeta', { atime: oldSec, mtime: oldSec });
+    const warmDep = touchFile('release/deps/warm-bbbbbbbbbbbbbbbb.d', { atime: oldSec, mtime: oldSec });
+    //    - recent hash cccccccccccccccc: fresh mtime -> keep
+    const recentRlib = touchFile('release/deps/librecent-cccccccccccccccc.rlib', { atime: recentSec, mtime: recentSec });
+    //    - warm-by-fingerprint hash dddddddddddddddd: .so old, .fingerprint json accessed recently -> keep
+    const fpWarmSo = touchFile('release/deps/libfpwarm-dddddddddddddddd.so', { atime: oldSec, mtime: oldSec });
+    touchFile('release/.fingerprint/fpwarm-dddddddddddddddd/lib-fpwarm.json', { atime: recentSec, mtime: oldSec });
+
+    // 3. release/build:
+    //    - stale dir eeeeeeeeeeeeeeee: old dir & old inner files -> delete whole dir
+    const staleBuildDir = path.join(targetDir, 'release', 'build', 'stale-eeeeeeeeeeeeeeee');
+    touchFile('release/build/stale-eeeeeeeeeeeeeeee/out/gen.rs', { atime: oldSec, mtime: oldSec });
+    fs.utimesSync(path.join(staleBuildDir, 'out'), oldSec, oldSec);
+    fs.utimesSync(staleBuildDir, oldSec, oldSec);
+    //    - warm-by-inner-atime dir ffffffffffffffff: old dir, inner static lib accessed recently -> keep whole dir
+    const warmBuildDir = path.join(targetDir, 'release', 'build', 'luau-sys-ffffffffffffffff');
+    const warmBuildLib = touchFile('release/build/luau-sys-ffffffffffffffff/out/libluau.a', { atime: recentSec, mtime: oldSec });
+    const warmBuildOut = touchFile('release/build/luau-sys-ffffffffffffffff/output', { atime: oldSec, mtime: oldSec });
+    fs.utimesSync(path.join(warmBuildDir, 'out'), oldSec, oldSec);
+    fs.utimesSync(warmBuildDir, oldSec, oldSec);
+    //    - warm-by-fingerprint build dir 2222222222222222: old build dir, warm .fingerprint -> keep whole dir
+    const fpWarmBuildDir = path.join(targetDir, 'release', 'build', 'ring-2222222222222222');
+    const fpWarmBuildBin = touchFile('release/build/ring-2222222222222222/build-script-build', { atime: oldSec, mtime: oldSec });
+    fs.utimesSync(fpWarmBuildDir, oldSec, oldSec);
+    touchFile('release/.fingerprint/ring-2222222222222222/build-script-build-script-build.json', { atime: recentSec, mtime: oldSec });
+
+    // 4. debug/: deps & build must NEVER be touched (even if old); active debug/incremental stays
+    const debugDep = touchFile('debug/deps/libdbg-9999999999999999.rlib', { atime: oldSec, mtime: oldSec });
+    const debugBuildDir = path.join(targetDir, 'debug', 'build', 'dbg-8888888888888888');
+    touchFile('debug/build/dbg-8888888888888888/out/gen.rs', { atime: oldSec, mtime: oldSec });
+    fs.utimesSync(debugBuildDir, oldSec, oldSec);
+    const activeDebugInc = path.join(targetDir, 'debug', 'incremental', 'active_dbg-xyz');
+    touchFile('debug/incremental/active_dbg-xyz/s-now/dep-graph.bin', { atime: recentSec, mtime: recentSec });
+    fs.utimesSync(activeDebugInc, recentSec, recentSec);
+
+    const out = execFileSync(
+      'bash',
+      ['-c', 'source "$1" && prune_remote_target', '_', PUBLISH_SCRIPT],
+      {
+        env: {
+          ...process.env,
+          PATH: `${binDir}:${process.env.PATH}`,
+          FLEET_HOST: 'test@example.invalid',
+          FLEET_SRC: repoRoot,
+          FLEET_TARGET: `${targetDir}/`,
+          FLEET_PRUNE_TARGET_DAYS: '3',
+        },
+        encoding: 'utf8',
+      },
+    );
+
+    assert.match(out, /pruning stale remote Cargo target artifacts in test@example\.invalid:/);
+    assert.match(out, /target prune: removed 1 incremental dir\(s\), 4 release\/deps entry\(ies\), 1 release\/build dir\(s\)/);
+
+    // Stale release artifacts removed
+    assert.equal(fs.existsSync(staleIncDir), false);
+    assert.equal(fs.existsSync(staleRlib), false);
+    assert.equal(fs.existsSync(staleRmeta), false);
+    assert.equal(fs.existsSync(staleDep), false);
+    assert.equal(fs.existsSync(staleBin), false);
+    assert.equal(fs.existsSync(staleBuildDir), false);
+
+    // Warm / recent release artifacts preserved
+    assert.equal(fs.existsSync(freshIncDir), true);
+    assert.equal(fs.existsSync(warmRlib), true);
+    assert.equal(fs.existsSync(warmRmeta), true);
+    assert.equal(fs.existsSync(warmDep), true);
+    assert.equal(fs.existsSync(recentRlib), true);
+    assert.equal(fs.existsSync(fpWarmSo), true);
+    assert.equal(fs.existsSync(warmBuildDir), true);
+    assert.equal(fs.existsSync(warmBuildLib), true);
+    assert.equal(fs.existsSync(warmBuildOut), true);
+    assert.equal(fs.existsSync(fpWarmBuildDir), true);
+    assert.equal(fs.existsSync(fpWarmBuildBin), true);
+
+    // debug/ artifacts untouched
+    assert.equal(fs.existsSync(debugDep), true);
+    assert.equal(fs.existsSync(debugBuildDir), true);
+    assert.equal(fs.existsSync(activeDebugInc), true);
   });
 
   it('publish-fleet.sh --prune-only pipes prune-r2-releases.mjs into docker exec over ssh', (t) => {
