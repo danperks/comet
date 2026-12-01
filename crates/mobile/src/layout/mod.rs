@@ -368,7 +368,7 @@ enum Msg {
     /// A visual row's height changed (its key), or visuals got a source.
     Visual(Option<u64>),
     /// A pull request's state changed what its link's mark shows.
-    PrStates,
+    PrState(zeron_proto::pr::PrRef),
     /// The inbox of the Agent this chat coordinates, from its host.
     Prompts(Arc<Vec<zeron_proto::agents::InboxItem>>),
     Shutdown,
@@ -505,8 +505,8 @@ impl TranscriptView {
             }),
         ));
         let restyle = Mutex::new(tx.clone());
-        let prs = pr_marks::PrWatcher::new(move || {
-            let _ = restyle.lock().unwrap().send(Msg::PrStates);
+        let prs = pr_marks::PrWatcher::new(move |pr| {
+            let _ = restyle.lock().unwrap().send(Msg::PrState(pr));
         });
         let worker_shared = shared.clone();
         let worker_visuals = visuals.clone();
@@ -780,10 +780,10 @@ impl Worker {
                         self.builder.invalidate(row);
                         dirty = true;
                     }
-                    Msg::PrStates => {
-                        // Marks are part of prepared text: prepare it again.
-                        self.rebuild();
-                        dirty = true;
+                    Msg::PrState(pr) => {
+                        // Marks are part of prepared text: re-prepare only
+                        // the blocks that reference this PR.
+                        dirty |= self.builder.invalidate_pr(&pr);
                     }
                     Msg::Prompts(inbox) => {
                         // Entries with an ask card notice through their sigs.
@@ -922,6 +922,26 @@ impl Worker {
         self.heights = live;
         // Bottom breathing room below the last row.
         let total = y + px.v(16.0);
+        let unchanged = {
+            let prev = self.shared.frame.lock().unwrap();
+            self.revision > 0
+                && prev.width == self.width
+                && prev.scale == self.typo.scale
+                && prev.total == total
+                && prev.styles.len() == self.typo.table().len()
+                && prev.rows.len() == rows.len()
+                && prev.rows.iter().zip(&rows).all(|(a, b)| {
+                    Arc::ptr_eq(&a.core, &b.core)
+                        && a.gap == b.gap
+                        && a.epoch == b.epoch
+                        && a.visual == b.visual
+                        && a.y == b.y
+                        && a.height == b.height
+                })
+        };
+        if unchanged {
+            return self.shared.frame.lock().unwrap().clone();
+        }
         self.revision += 1;
         let frame = Arc::new(LayoutFrame {
             revision: self.revision,

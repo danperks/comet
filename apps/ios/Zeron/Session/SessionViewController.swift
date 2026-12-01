@@ -688,7 +688,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         landed = true
         app.openChatIds.insert(chatId)
         if !isCompanion { (splitViewController as? SplitRootController)?.sessionDidAppear(chatId) }
-        list.settleEdgeEffect()
+        if !holdingTranscript { list.settleEdgeEffect() }
         #if DEBUG
         // Screenshots: `-model-picker` opens the picker once.
         if ProcessInfo.processInfo.arguments.contains("-model-picker"), !Self.debugPickerShown, let picker = source.modelPicker() {

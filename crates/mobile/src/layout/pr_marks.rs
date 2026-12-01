@@ -133,14 +133,14 @@ fn settle(pr: &PrRef, reply: Option<PrStateReply>) -> bool {
 pub(crate) struct PrWatcher {
     source: Mutex<Option<(zeron_client::Client, String)>>,
     seen: Mutex<HashSet<PrRef>>,
-    /// Ask the transcript to lay its rows out again.
-    changed: Box<dyn Fn() + Send + Sync>,
+    /// Ask the transcript to lay out rows referencing this PR again.
+    changed: Box<dyn Fn(PrRef) + Send + Sync>,
     closed: AtomicBool,
     ticking: AtomicBool,
 }
 
 impl PrWatcher {
-    pub fn new(changed: impl Fn() + Send + Sync + 'static) -> Arc<Self> {
+    pub fn new(changed: impl Fn(PrRef) + Send + Sync + 'static) -> Arc<Self> {
         Arc::new(Self {
             source: Mutex::new(None),
             seen: Mutex::new(HashSet::new()),
@@ -211,7 +211,7 @@ impl PrWatcher {
                 && let Some(watcher) = weak.upgrade()
                 && !watcher.closed.load(Ordering::Acquire)
             {
-                (watcher.changed)();
+                (watcher.changed)(pr);
             }
         });
     }

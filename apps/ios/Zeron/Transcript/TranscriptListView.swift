@@ -358,6 +358,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
 
     override func adjustedContentInsetDidChange() {
         super.adjustedContentInsetDidChange()
+        refreshRunway()
+        // When safe-area or bottom insets settle after the first frame (e.g.
+        // nav bar / home indicator landing mid-push), keep the tail pinned
+        // instead of leaving an offset gap that later triggers a follow spring.
+        if following, !isTracking, !isSpringRunning, current != nil, abs(contentOffset.y - maxOffsetY) > 0.5 {
+            contentOffset.y = maxOffsetY
+        }
         setNeedsLayout()
     }
 
@@ -477,12 +484,51 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     /// the first frame positions us mid-transition, so settle once visible.
     func settleEdgeEffect() {
         guard current != nil else { return }
+        if following { stopSpring() }
         let target = following ? maxOffsetY : contentOffset.y
         contentOffset.y = target - 1
         contentOffset.y = target
     }
 
     // MARK: Frames
+
+    private struct ScrollAnchor {
+        let primary: (key: UInt64, y: CGFloat)
+        let fallback: (key: UInt64, y: CGFloat)?
+
+        func shift(in frame: LayoutFrame) -> CGFloat? {
+            if let i = frame.indexOf(key: primary.key), let p = frame.placement(index: i) {
+                return CGFloat(p.y) - primary.y
+            }
+            if let fallback, let i = frame.indexOf(key: fallback.key), let p = frame.placement(index: i) {
+                return CGFloat(p.y) - fallback.y
+            }
+            return nil
+        }
+    }
+
+    private func visibleAnchor(in frame: LayoutFrame, offsetY: CGFloat) -> ScrollAnchor? {
+        let visibleTop = offsetY + adjustedContentInset.top
+        let visibleBottom = offsetY + bounds.height - adjustedContentInset.bottom
+        guard let i = frame.indexAt(y: Float(max(0, visibleTop))),
+              let first = frame.placement(index: i)
+        else { return nil }
+        // If the topmost row starts above the viewport and isn't an expanding
+        // tool group or toggled disclosure, prefer the first row starting
+        // inside the viewport so height changes in its scrolled-off top don't
+        // shift the visible rows below it.
+        if CGFloat(first.y) < visibleTop - 1,
+           first.kind != .tools,
+           first.key != pendingFold,
+           let next = frame.placement(index: i + 1),
+           CGFloat(next.y) < visibleBottom {
+            return ScrollAnchor(
+                primary: (next.key, CGFloat(next.y)),
+                fallback: (first.key, CGFloat(first.y))
+            )
+        }
+        return ScrollAnchor(primary: (first.key, CGFloat(first.y)), fallback: nil)
+    }
 
     func apply(_ frame: LayoutFrame) {
         let state = Signposts.transcript.beginInterval("apply-frame")
@@ -493,12 +539,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         }
         if frame.styleCount() != fonts.count { fonts.update(frame.styles()) }
         let first = current == nil || current?.rowCount() == 0
-        var anchor: (key: UInt64, delta: CGFloat)?
-        if !following, let old = current {
-            let y = contentOffset.y + adjustedContentInset.top
-            if let i = old.indexAt(y: Float(max(0, y))), let p = old.placement(index: i) {
-                anchor = (p.key, contentOffset.y - CGFloat(p.y))
-            }
+        let oldOffsetY = contentOffset.y
+        let anchor: ScrollAnchor? = if !first, let old = current {
+            visibleAnchor(in: old, offsetY: oldOffsetY)
+        } else {
+            nil
         }
         let old = current
         current = frame
@@ -521,23 +566,39 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             if let old, old.width() != frame.width() {
                 stopSpring()
                 contentOffset.y = maxOffsetY
-            } else if !isTracking {
-                startSpring()
+            } else {
+                if !isVisibleOnScreen {
+                    for i in 0..<frame.rowCount() { if let p = frame.placement(index: i) { knownKeys.insert(p.key) } }
+                }
+                // Compensate synchronously for off-screen layout shifts above
+                // the viewport (PR marks, visuals, synced history) so visible
+                // rows stay pixel-locked instead of jumping and bouncing back.
+                if let shift = anchor?.shift(in: frame), abs(shift) > 0.5 {
+                    let minY = -adjustedContentInset.top
+                    contentOffset.y = min(maxOffsetY, max(minY, oldOffsetY + shift))
+                }
+                if !isTracking {
+                    startSpring()
+                }
             }
-        } else if let anchor, let i = frame.indexOf(key: anchor.key), let p = frame.placement(index: i) {
-            let target = CGFloat(p.y) + anchor.delta
+        } else if let shift = anchor?.shift(in: frame) {
+            let minY = -adjustedContentInset.top
+            let lower = (isTracking || isDecelerating) ? min(minY, oldOffsetY) : minY
+            let upper = (isTracking || isDecelerating) ? max(maxOffsetY, oldOffsetY) : maxOffsetY
+            let target = min(upper, max(lower, oldOffsetY + shift))
             if abs(target - contentOffset.y) > 0.5 {
                 // Shift bounds (not contentOffset) so momentum survives.
                 bounds.origin.y = target
             }
         }
-        layoutRows(animation: animation)
+        let offsetShift = contentOffset.y - oldOffsetY
+        layoutRows(animation: animation, offsetShift: offsetShift)
     }
 
     /// Fold toggles tween 140 ms ease-out; a visible tool group that grew
     /// (a new call arrived) reveals over 360 ms expo — desktop timings.
     private func rowAnimation(old: LayoutFrame?, new: LayoutFrame) -> UIViewPropertyAnimator? {
-        guard let old, !UIAccessibility.isReduceMotionEnabled else { return nil }
+        guard let old, isVisibleOnScreen, !UIAccessibility.isReduceMotionEnabled else { return nil }
         func height(_ f: LayoutFrame, _ key: UInt64) -> Float? {
             f.indexOf(key: key).flatMap { f.placement(index: $0)?.height }
         }
@@ -545,13 +606,18 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             pendingFold = nil
             return UIViewPropertyAnimator(duration: Motion.fold, curve: .easeOut)
         }
+        let visibleTop = contentOffset.y + adjustedContentInset.top
+        let visibleBottom = contentOffset.y + bounds.height - adjustedContentInset.bottom
         let grew = visible.contains { key, view in
-            view.kind == .tools && (height(new, key) ?? 0) > (height(old, key) ?? .greatestFiniteMagnitude)
+            view.kind == .tools
+                && view.frame.maxY > visibleTop
+                && view.frame.minY < visibleBottom
+                && (height(new, key) ?? 0) > (height(old, key) ?? .greatestFiniteMagnitude)
         }
         return grew ? UIViewPropertyAnimator(duration: Motion.rowReveal, timingParameters: Motion.expo) : nil
     }
 
-    private func layoutRows(animation: UIViewPropertyAnimator? = nil) {
+    private func layoutRows(animation: UIViewPropertyAnimator? = nil, offsetShift: CGFloat = 0) {
         guard let frame = current else { return }
         var moves: [(RowView, CGRect)] = []
         let state = Signposts.transcript.beginInterval("layout-rows")
@@ -593,6 +659,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
                 }
             }
             let rect = CGRect(x: 0, y: CGFloat(p.y), width: layoutWidth, height: CGFloat(p.height))
+            if animation != nil, abs(offsetShift) > 0.5, !view.frame.isEmpty, !stale || view.key == p.key {
+                // Keep existing rows at their pre-shift screen position before
+                // deciding whether any screen-space frame change animates.
+                view.frame.origin.y += offsetShift
+            }
             if view.frame != rect {
                 // Existing rows tween with the animation; new ones just land.
                 if animation != nil, !view.frame.isEmpty, !stale || view.key == p.key {
@@ -720,10 +791,16 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     /// 120 Hz for every token of a reply was the display's main cost. A
     /// user's own jump (`scrollToBottom(animated:)`) asks for the full
     /// ProMotion range for its short glide.
+    /// Whether the list is actually visible to the user (on screen, not hidden
+    /// behind the opening loader, not backgrounded).
+    private var isVisibleOnScreen: Bool {
+        window != nil && !isHidden && alpha > 0.01 && !Self.backgrounded
+    }
+
     private func startSpring(fast: Bool = false) {
         let delta = maxOffsetY - contentOffset.y
         guard abs(delta) >= 0.5 else { return stopSpring() }
-        guard window != nil, !Self.backgrounded else {
+        guard isVisibleOnScreen else {
             stopSpring()
             contentOffset.y = maxOffsetY
             return

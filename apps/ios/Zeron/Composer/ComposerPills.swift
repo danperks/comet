@@ -48,6 +48,7 @@ final class ComposerPills {
     }
 
     private func refresh() {
+        let newlyInstalled = row == nil
         guard let installed = row ?? install() else { return }
         let snapshot = tracker.view()
         resolveSlack(snapshot.slack)
@@ -83,10 +84,15 @@ final class ComposerPills {
         applyQueue(snapshot.queueCount)
         let hidden = installed.isEmpty
         guard installed.isHidden != hidden else { return }
-        UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+        if newlyInstalled || installed.window == nil {
             installed.isHidden = hidden
             installed.alpha = hidden ? 0 : 1
-            installed.superview?.layoutIfNeeded()
+        } else {
+            UIView.animate(withDuration: 0.25, delay: 0, options: [.beginFromCurrentState, .allowUserInteraction]) {
+                installed.isHidden = hidden
+                installed.alpha = hidden ? 0 : 1
+                installed.superview?.layoutIfNeeded()
+            }
         }
     }
 

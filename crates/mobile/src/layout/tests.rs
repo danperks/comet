@@ -1961,3 +1961,79 @@ fn agent_replies_link_a_chat_the_reader_can_open() {
     let links: Vec<&str> = d.links.iter().map(|l| l.url.as_str()).collect();
     assert_eq!(links, ["zeron-chat:c-1"]);
 }
+
+#[test]
+fn pr_state_update_only_rebuilds_blocks_referencing_that_pr() {
+    let url = "https://github.com/layout-test/surgical-pr/pull/99";
+    let pr = zeron_proto::pr::parse_pr_url(url).unwrap();
+    let mut w = worker(390.0);
+    w.input = debug_input(
+        vec![
+            DebugEntry {
+                id: "m1".into(),
+                user: false,
+                text: format!("First paragraph without links.\n\nSee [#99]({url})."),
+                streaming: false,
+            },
+            DebugEntry {
+                id: "m2".into(),
+                user: false,
+                text: "Visible tail message with no PR link.".into(),
+                streaming: false,
+            },
+        ],
+        false,
+    );
+    let first = w.pass();
+    assert_eq!(first.row_count(), 3);
+    let p0_v1 = first.placement(0).unwrap().version;
+    let p1_v1 = first.placement(1).unwrap().version;
+    let p2_v1 = first.placement(2).unwrap().version;
+
+    // Resolving a PR state invalidates only the paragraph referencing it.
+    pr_marks::insert_for_test(&pr, zeron_proto::pr::PrState::Open);
+    assert!(w.builder.invalidate_pr(&pr));
+    let second = w.pass();
+    assert_eq!(second.revision(), first.revision() + 1);
+    assert_eq!(second.placement(0).unwrap().version, p0_v1, "sibling paragraph keeps its version");
+    assert_ne!(second.placement(1).unwrap().version, p1_v1, "PR paragraph rebuilds with its mark");
+    assert_eq!(second.placement(2).unwrap().version, p2_v1, "unrelated tail message keeps its version");
+    assert!(
+        second.display(1).unwrap().widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == pr_marks::ICON)),
+        "resolved PR mark appears"
+    );
+
+    // A PR not referenced anywhere invalidates nothing.
+    let other = zeron_proto::pr::parse_pr_url("https://github.com/layout-test/surgical-pr/pull/100").unwrap();
+    assert!(!w.builder.invalidate_pr(&other));
+}
+
+#[test]
+fn identical_pass_does_not_publish_redundant_frame() {
+    struct Counter(Arc<std::sync::atomic::AtomicUsize>);
+    impl LayoutListener for Counter {
+        fn frame_ready(&self, _revision: u64) {
+            self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        }
+    }
+    let count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let mut w = worker(390.0);
+    w.listener = Some(Arc::new(Counter(count.clone())));
+    w.input = debug_input(
+        vec![DebugEntry {
+            id: "a".into(),
+            user: false,
+            text: "Hello world".into(),
+            streaming: false,
+        }],
+        false,
+    );
+    let first = w.pass();
+    assert_eq!(first.revision(), 1);
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let second = w.pass();
+    assert_eq!(second.revision(), 1, "no-op pass keeps revision");
+    assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "no-op pass does not notify listener");
+}
+

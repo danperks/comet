@@ -17,6 +17,7 @@ use zeron_client::workspace::WorkspaceSnapshot;
 use zeron_doc::schema::{MessageRole, SessionMessageEntry};
 use zeron_markdown::parser::{IncrementalParser, TopBlock};
 use zeron_proto::agents::{InboxItem, PromptCard, prompt_card};
+use zeron_proto::pr::PrRef;
 use zeron_text::WhiteSpace;
 
 use super::display::{ColorRole, DisplayBuilder, FadeEdge, TextRun, WidgetKind};
@@ -224,7 +225,7 @@ struct PartState {
     source_len: usize,
     source_hash: u64,
     streaming: bool,
-    blocks: Vec<(Arc<TopBlock>, Arc<RowCore>)>,
+    blocks: Vec<(Arc<TopBlock>, Option<Arc<RowCore>>, Vec<PrRef>)>,
 }
 
 struct EntryState {
@@ -362,6 +363,32 @@ impl RowBuilder {
     pub fn invalidate(&mut self, key: u64) {
         self.entries.retain(|_, s| !s.rows.iter().any(|p| p.core.key == key));
         self.pending.retain(|_, (_, row)| row.key != key);
+    }
+
+    /// Drop only the markdown blocks that reference `pr`, so resolving one
+    /// pull-request mark never rebuilds unrelated rows or bumps their versions.
+    pub fn invalidate_pr(&mut self, pr: &PrRef) -> bool {
+        let mut invalidated_entries: HashSet<String> = HashSet::new();
+        for (pkey, state) in &mut self.parts {
+            let mut touched = false;
+            for (_, core, prs) in &mut state.blocks {
+                if prs.contains(pr) {
+                    *core = None;
+                    touched = true;
+                }
+            }
+            if touched {
+                state.source_len = usize::MAX;
+                if let Some(entry_id) = pkey.split('#').next() {
+                    invalidated_entries.insert(entry_id.to_owned());
+                }
+            }
+        }
+        if invalidated_entries.is_empty() {
+            return false;
+        }
+        self.entries.retain(|id, _| !invalidated_entries.contains(id));
+        true
     }
 
     /// Context outside the entry that changes its rows: gaps, and an agent
@@ -678,7 +705,11 @@ impl RowBuilder {
             blocks: Vec::new(),
         });
         if state.source_len == text.len() && state.source_hash == hash && state.streaming == streaming {
-            return state.blocks.clone();
+            return state
+                .blocks
+                .iter()
+                .filter_map(|(b, core, _)| core.as_ref().map(|c| (b.clone(), c.clone())))
+                .collect();
         }
         state.parser.set_text(text);
         state.source_len = text.len();
@@ -686,6 +717,7 @@ impl RowBuilder {
         state.streaming = streaming;
         let tree = if streaming { state.parser.display_tree() } else { state.parser.tree().clone() };
         let mut next = Vec::with_capacity(tree.blocks.len());
+        let mut out = Vec::with_capacity(tree.blocks.len());
         for (bi, block) in tree.blocks.iter().enumerate() {
             let copy = text.get(block.range.clone()).unwrap_or("").trim_end();
             // Same rendering isn't enough: the source can still differ (a
@@ -693,26 +725,50 @@ impl RowBuilder {
             let reuse = state
                 .blocks
                 .get(bi)
-                .filter(|(b, core)| (Arc::ptr_eq(b, block) || b.block == block.block) && core.copy_text == copy)
-                .map(|(_, core)| core.clone());
-            let core = reuse.unwrap_or_else(|| {
+                .and_then(|(b, core, prs)| {
+                    let core = core.as_ref()?;
+                    ((Arc::ptr_eq(b, block) || b.block == block.block) && core.copy_text == copy)
+                        .then(|| (core.clone(), prs.clone()))
+                });
+            let (core, block_prs) = reuse.unwrap_or_else(|| {
                 let id = format!("{pkey}.{bi}");
                 // Each block is its own row: its formulas share one budget.
                 ctx.math_area = 0.0;
-                let content = prepare_block(ctx, &block.block, 0, false);
-                Arc::new(RowCore {
+                let mut block_prs = Vec::new();
+                let content = {
+                    let mut local = Ctx {
+                        typo: ctx.typo,
+                        cache: ctx.cache,
+                        math: ctx.math,
+                        math_failures: ctx.math_failures,
+                        in_table: ctx.in_table,
+                        math_area: 0.0,
+                        prs: Some(&mut block_prs),
+                    };
+                    prepare_block(&mut local, &block.block, 0, false)
+                };
+                if let Some(all_prs) = ctx.prs.as_deref_mut() {
+                    for pr in &block_prs {
+                        if !all_prs.contains(pr) {
+                            all_prs.push(pr.clone());
+                        }
+                    }
+                }
+                let core = Arc::new(RowCore {
                     key: row_key(&id),
                     version: next_version(),
                     kind: RowKind::Markdown,
                     entry_id: Arc::from(pkey.split('#').next().unwrap_or("")),
                     content: Content::Block(content),
                     copy_text: copy.to_owned(),
-                })
+                });
+                (core, block_prs)
             });
-            next.push((block.clone(), core));
+            out.push((block.clone(), core.clone()));
+            next.push((block.clone(), Some(core), block_prs));
         }
-        state.blocks = next.clone();
-        next
+        state.blocks = next;
+        out
     }
 
     /// A message this chat's agent sent another (`send_message`): one line
