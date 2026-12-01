@@ -1,6 +1,7 @@
 import { env, runDurableObjectAlarm, runInDurableObject, SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import { AUTH_USER_HEADER } from "../../src/env";
+import { pendingNudges } from "../../src/device-nudges";
 import { decodeDeviceFrame, encodeDeviceFrame } from "../../src/device-room";
 import { pendingWebhooks } from "../../src/device-webhooks";
 import type { Op } from "../../src/registry-core";
@@ -250,6 +251,130 @@ describe("webhook channels end-to-end on real RegistryRoom + DeviceRoom + R2", (
     await seedAgent(user, org, agentId, deviceId, chatId, "paused");
     const pausedRes = await SELF.fetch(channel.url, { method: "POST", body: "while paused" });
     expect(pausedRes.status).toBe(409);
+
+    ws.close();
+  });
+
+  it("preserves webhookAck=1 and nudgeAck=1 through the Worker /device/:id/ws route", async () => {
+    const user = `wh-worker-${crypto.randomUUID()}`;
+    const org = "org-wh";
+    const deviceId = `dev-${crypto.randomUUID()}`;
+    const agentId = "agent-worker-ws";
+    const chatId = `chat-${crypto.randomUUID()}`;
+
+    await seedAgent(user, org, agentId, deviceId, chatId, "active");
+
+    const createRes = await SELF.fetch("https://edge.test/webhooks", {
+      method: "POST",
+      headers: { ...bearer(user, org), "content-type": "application/json" },
+      body: JSON.stringify({ name: "Worker WS Route", agentId })
+    });
+    expect(createRes.status, await createRes.clone().text()).toBe(201);
+    const { channel } = (await createRes.json()) as { channel: { id: string; url: string } };
+
+    // 1. Queue a webhook while the host is offline.
+    const queuedRes = await SELF.fetch(channel.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ phase: "queued" })
+    });
+    expect(queuedRes.status).toBe(202);
+    const queuedBody = (await queuedRes.json()) as { delivered: boolean; queued: boolean; deliveryId: string };
+    expect(queuedBody.delivered).toBe(false);
+    expect(queuedBody.queued).toBe(true);
+
+    // 2. Dial through the Worker /device/:id/ws route as host with webhookAck=1 & nudgeAck=1.
+    const wsRes = await SELF.fetch(
+      `https://edge.test/device/${deviceId}/ws?role=host&connId=host-conn-1&webhookAck=1&nudgeAck=1`,
+      { headers: { ...bearer(user, org), upgrade: "websocket" } }
+    );
+    expect(wsRes.status).toBe(101);
+    const ws = wsRes.webSocket!;
+    ws.accept();
+    ws.binaryType = "arraybuffer";
+
+    const receivedWebhooks: Array<{ deliveryId: string; body: string }> = [];
+    const receivedNudges: Array<{ chatId: string; token: string }> = [];
+    ws.addEventListener("message", (event) => {
+      const frame = decodeDeviceFrame(new Uint8Array(event.data as ArrayBuffer));
+      if (frame.header.k === "webhook") {
+        receivedWebhooks.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+      } else if (frame.header.k === "nudge") {
+        receivedNudges.push(JSON.parse(new TextDecoder().decode(frame.payload)));
+      }
+    });
+
+    // Queued webhook replays immediately on host join and stays durable until webhookAck.
+    const deviceRoom = env.DEVICE_ROOMS.get(env.DEVICE_ROOMS.idFromName(`d2/${deviceId}`));
+    await expect.poll(() => receivedWebhooks.length).toBe(1);
+    expect(receivedWebhooks[0].deliveryId).toBe(queuedBody.deliveryId);
+    expect(JSON.parse(receivedWebhooks[0].body)).toEqual({ phase: "queued" });
+    expect(
+      await runInDurableObject(deviceRoom, (_i, state) => pendingWebhooks(state.storage.sql).length)
+    ).toBe(1);
+
+    ws.send(
+      encodeDeviceFrame(
+        { s: agentId, k: "webhookAck" },
+        new TextEncoder().encode(JSON.stringify({ deliveryId: queuedBody.deliveryId }))
+      )
+    );
+    await expect
+      .poll(() => runInDurableObject(deviceRoom, (_i, state) => pendingWebhooks(state.storage.sql).length))
+      .toBe(0);
+
+    // 3. Fire a live webhook while the host is connected via the Worker route.
+    const liveRes = await SELF.fetch(channel.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ phase: "live" })
+    });
+    expect(liveRes.status).toBe(202);
+    const liveBody = (await liveRes.json()) as { delivered: boolean; queued: boolean; deliveryId: string };
+    expect(liveBody.delivered).toBe(true);
+    expect(liveBody.queued).toBe(true);
+
+    await expect.poll(() => receivedWebhooks.length).toBe(2);
+    expect(receivedWebhooks[1].deliveryId).toBe(liveBody.deliveryId);
+    expect(JSON.parse(receivedWebhooks[1].body)).toEqual({ phase: "live" });
+
+    ws.send(
+      encodeDeviceFrame(
+        { s: agentId, k: "webhookAck" },
+        new TextEncoder().encode(JSON.stringify({ deliveryId: liveBody.deliveryId }))
+      )
+    );
+    await expect
+      .poll(() => runInDurableObject(deviceRoom, (_i, state) => pendingWebhooks(state.storage.sql).length))
+      .toBe(0);
+
+    // 4. Send a nudge via the Worker route: with nudgeAck=1 preserved, the nudge stays
+    //    durable (and replays on alarm) instead of being auto-retired as a legacy host.
+    const nudgeRes = await SELF.fetch(`https://edge.test/device/${deviceId}/nudge`, {
+      method: "POST",
+      headers: { ...bearer(user, org), "content-type": "application/json" },
+      body: JSON.stringify({ chatId })
+    });
+    expect(nudgeRes.status).toBe(200);
+    await expect.poll(() => receivedNudges.length).toBe(1);
+    expect(receivedNudges[0].chatId).toBe(chatId);
+    expect(
+      await runInDurableObject(deviceRoom, (_i, state) => pendingNudges(state.storage.sql).length)
+    ).toBe(1);
+
+    await runDurableObjectAlarm(deviceRoom);
+    await expect.poll(() => receivedNudges.length).toBe(2);
+    expect(receivedNudges[1]).toEqual(receivedNudges[0]);
+
+    ws.send(
+      encodeDeviceFrame(
+        { s: chatId, k: "nudgeAck" },
+        new TextEncoder().encode(JSON.stringify(receivedNudges[0]))
+      )
+    );
+    await expect
+      .poll(() => runInDurableObject(deviceRoom, (_i, state) => pendingNudges(state.storage.sql).length))
+      .toBe(0);
 
     ws.close();
   });

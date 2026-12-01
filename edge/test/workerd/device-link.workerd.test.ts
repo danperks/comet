@@ -8,7 +8,7 @@ import { SELF, env } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { Verified } from "../../src/auth";
 import { b64urlEncode } from "../../src/cloud/crypto";
-import { callerDevice, deviceLinkMessage, MAX_SKEW_MS } from "../../src/device-link";
+import { callerDevice, deviceLinkMessage, dialDeviceRoom, MAX_SKEW_MS } from "../../src/device-link";
 import { decodeDeviceFrame, encodeDeviceFrame, type DeviceFrameHeader } from "../../src/device-room";
 import type { Env } from "../../src/env";
 import { PLUGIN_KEY_PROOF_PREFIX } from "../../src/plugin-keys";
@@ -135,5 +135,48 @@ describe("relay device stamp", () => {
     const runner: Verified = { userId: "user_r", kind: "runner", deviceId: "cloud-7" };
     expect(await callerDevice(env as unknown as Env, runner, url, "d", "c1")).toBe("cloud-7");
     expect(await callerDevice(env as unknown as Env, { userId: "user_r", kind: "user" }, url, "d", "c1")).toBeUndefined();
+  });
+
+  it("preserves host ack flags on dialDeviceRoom and strips client/unknown params", async () => {
+    const captureDial = async (urlStr: string) => {
+      let capturedUrl = "";
+      const fakeEnv = {
+        DEVICE_ROOMS: {
+          idFromName: (name: string) => name as unknown as DurableObjectId,
+          get: () =>
+            ({
+              fetch: async (req: Request) => {
+                capturedUrl = req.url;
+                return new Response("ok");
+              }
+            }) as unknown as DurableObjectStub
+        } as unknown as DurableObjectNamespace
+      } as unknown as Env;
+      const auth: Verified = { userId: "user_1", orgId: "org_1", kind: "user" };
+      await dialDeviceRoom(fakeEnv, auth, new Request(urlStr, { headers: { upgrade: "websocket" } }), new URL(urlStr), "dev-1");
+      return new URL(capturedUrl);
+    };
+
+    const both = await captureDial("https://edge.test/device/dev-1/ws?role=host&connId=c1&token=secret&nudgeAck=1&webhookAck=1");
+    expect(both.pathname).toBe("/ws");
+    expect(both.searchParams.get("role")).toBe("host");
+    expect(both.searchParams.get("connId")).toBe("c1");
+    expect(both.searchParams.get("nudgeAck")).toBe("1");
+    expect(both.searchParams.get("webhookAck")).toBe("1");
+    expect(both.searchParams.get("token")).toBeNull();
+
+    const onlyNudge = await captureDial("https://edge.test/device/dev-1/ws?role=host&connId=c1&nudgeAck=1&webhookAck=0");
+    expect(onlyNudge.searchParams.get("nudgeAck")).toBe("1");
+    expect(onlyNudge.searchParams.get("webhookAck")).toBeNull();
+
+    const onlyWebhook = await captureDial("https://edge.test/device/dev-1/ws?role=host&connId=c1&nudgeAck=true&webhookAck=1&extra=foo");
+    expect(onlyWebhook.searchParams.get("nudgeAck")).toBeNull();
+    expect(onlyWebhook.searchParams.get("webhookAck")).toBe("1");
+    expect(onlyWebhook.searchParams.get("extra")).toBeNull();
+
+    const client = await captureDial("https://edge.test/device/dev-1/ws?role=client&connId=c1&nudgeAck=1&webhookAck=1");
+    expect(client.searchParams.get("role")).toBe("client");
+    expect(client.searchParams.get("nudgeAck")).toBeNull();
+    expect(client.searchParams.get("webhookAck")).toBeNull();
   });
 });

@@ -65,8 +65,9 @@ export const callerDevice = async (
 
 /** A `/device/{deviceId}/ws` dial forwarded into the device's room (`d2/`,
  * the same staging→prod identity break as `s2/`), with the calling device
- * stamped when the dial proves it, and a runner's revocation epoch when its
- * reach is what admitted it (runner-revocation.ts). */
+ * stamped when the dial proves it, a runner's revocation epoch when its
+ * reach is what admitted it (runner-revocation.ts), and host ACK capability
+ * flags (`nudgeAck=1`, `webhookAck=1`) preserved for host dials. */
 export const dialDeviceRoom = async (
   env: Env,
   auth: Verified,
@@ -78,13 +79,17 @@ export const dialDeviceRoom = async (
   const role = url.searchParams.get("role") === "host" ? "host" : "client";
   const connId = url.searchParams.get("connId") ?? crypto.randomUUID();
   const caller = role === "client" ? await callerDevice(env, auth, url, deviceId, connId) : undefined;
+  const hostFlags =
+    role === "host"
+      ? `${url.searchParams.get("nudgeAck") === "1" ? "&nudgeAck=1" : ""}${url.searchParams.get("webhookAck") === "1" ? "&webhookAck=1" : ""}`
+      : "";
   return forward(
     env.DEVICE_ROOMS,
     `d2/${deviceId}`,
     request,
     auth,
     "/ws",
-    `?role=${role}&connId=${encodeURIComponent(connId)}`,
+    `?role=${role}&connId=${encodeURIComponent(connId)}${hostFlags}`,
     undefined,
     caller,
     runnerEpoch
