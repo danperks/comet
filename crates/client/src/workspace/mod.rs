@@ -100,6 +100,7 @@ pub(crate) struct WorkspaceStore {
     recompute: Mutex<()>,
     revision: AtomicU64,
     session_list: crate::session_list::SeenDisplay,
+    transcript_density: crate::transcript_density::SeenDensity,
 }
 
 impl WorkspaceStore {
@@ -115,6 +116,7 @@ impl WorkspaceStore {
             recompute: Mutex::new(()),
             revision: AtomicU64::new(0),
             session_list: Default::default(),
+            transcript_density: Default::default(),
         }
     }
 
@@ -352,9 +354,11 @@ impl WorkspaceStore {
             },
         );
         let display_moved = self.session_list.moved(&self.doc);
+        let density_moved = self.transcript_density.moved(&self.doc);
         if previous.revision > 0
             && next.content_hash() == previous.content_hash()
             && !display_moved
+            && !density_moved
         {
             return None;
         }

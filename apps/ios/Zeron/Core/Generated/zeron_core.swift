@@ -2158,6 +2158,17 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func slashMenu(chatId: String)  -> SlashMenuSource
     
     /**
+     * Write the account's transcript density (syncs across devices).
+     */
+    func setTranscriptDensity(density: TranscriptDensity) throws 
+    
+    /**
+     * The account's synced transcript density, or `None` when no device has
+     * written one yet.
+     */
+    func transcriptDensity()  -> TranscriptDensity?
+    
+    /**
      * Recovery for an open chat (`None` for an unknown one). Whatever was
      * sent before this call is not watched.
      */
@@ -4141,6 +4152,31 @@ open func slashMenu(chatId: String) -> SlashMenuSource  {
     uniffi_zeron_mobile_fn_method_coreclient_slash_menu(
             self.uniffiCloneHandle(),
         FfiConverterString.lower(chatId),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Write the account's transcript density (syncs across devices).
+     */
+open func setTranscriptDensity(density: TranscriptDensity)throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_set_transcript_density(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeTranscriptDensity_lower(density),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * The account's synced transcript density, or `None` when no device has
+     * written one yet.
+     */
+open func transcriptDensity() -> TranscriptDensity?  {
+    return try!  FfiConverterOptionTypeTranscriptDensity.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_transcript_density(
+            self.uniffiCloneHandle(),uniffiCallStatus
     )
 })
 }
@@ -7685,6 +7721,12 @@ public protocol TranscriptViewProtocol: AnyObject, Sendable {
     func setDebugEntries(entries: [DebugEntry], working: Bool) 
     
     /**
+     * How much of a turn's thinking and tool calls this transcript shows
+     * (Summary / In progress / Full / Expanded).
+     */
+    func setDensity(density: TranscriptDensity) 
+    
+    /**
      * Render formulas (in `face`, at `size_percent` of the text around
      * them, clamped to 75–200), or show them as their TeX source.
      */
@@ -7851,6 +7893,19 @@ open func setDebugEntries(entries: [DebugEntry], working: Bool)  {try! rustCall(
             self.uniffiCloneHandle(),
         FfiConverterSequenceTypeDebugEntry.lower(entries),
         FfiConverterBool.lower(working),uniffiCallStatus
+    )
+}
+}
+    
+    /**
+     * How much of a turn's thinking and tool calls this transcript shows
+     * (Summary / In progress / Full / Expanded).
+     */
+open func setDensity(density: TranscriptDensity)  {try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_transcriptview_set_density(
+            self.uniffiCloneHandle(),
+        FfiConverterTypeTranscriptDensity_lower(density),uniffiCallStatus
     )
 }
 }
@@ -24720,6 +24775,102 @@ public func FfiConverterTypeTodoPillStatus_lower(_ value: TodoPillStatus) -> Rus
 
 
 /**
+ * How much of a turn's thinking and tool calls a transcript shows.
+ * Keys match desktop `zeron_proto::density::DENSITY_KEYS`.
+ */
+
+public enum TranscriptDensity: Equatable, Hashable {
+    
+    /**
+     * `"compact"` — each turn's work folds into one summary line.
+     */
+    case summary
+    /**
+     * `"in-progress"` — groups stay closed, trailing group peeks its live/last tool.
+     */
+    case inProgress
+    /**
+     * `"default"` — tools fold into groups, and the latest one stays open.
+     */
+    case full
+    /**
+     * `"detailed"` — every group opens, with thinking and tool output expanded.
+     */
+    case expanded
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension TranscriptDensity: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeTranscriptDensity: FfiConverterRustBuffer {
+    typealias SwiftType = TranscriptDensity
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> TranscriptDensity {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .summary
+        
+        case 2: return .inProgress
+        
+        case 3: return .full
+        
+        case 4: return .expanded
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: TranscriptDensity, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case .summary:
+            writeInt(&buf, Int32(1))
+        
+        
+        case .inProgress:
+            writeInt(&buf, Int32(2))
+        
+        
+        case .full:
+            writeInt(&buf, Int32(3))
+        
+        
+        case .expanded:
+            writeInt(&buf, Int32(4))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTranscriptDensity_lift(_ buf: RustBuffer) throws -> TranscriptDensity {
+    return try FfiConverterTypeTranscriptDensity.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeTranscriptDensity_lower(_ value: TranscriptDensity) -> RustBuffer {
+    return FfiConverterTypeTranscriptDensity.lower(value)
+}
+
+
+
+/**
  * Why a transcript with nothing in it has nothing in it. Anything stored on this
  * device always shows, so this is only about a chat it has never loaded.
  */
@@ -27062,6 +27213,30 @@ fileprivate struct FfiConverterOptionTypeSendState: FfiConverterRustBuffer {
         switch try readInt(&buf) as Int8 {
         case 0: return nil
         case 1: return try FfiConverterTypeSendState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeTranscriptDensity: FfiConverterRustBuffer {
+    typealias SwiftType = TranscriptDensity?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeTranscriptDensity.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeTranscriptDensity.read(from: &buf)
         default: throw UniffiInternalError.unexpectedOptionalTag
         }
     }
@@ -29850,6 +30025,12 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_slash_menu() != 17383) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_set_transcript_density() != 32256) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_transcript_density() != 31288) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zeron_mobile_checksum_method_coreclient_turn_recovery() != 2187) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -30088,6 +30269,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_transcriptview_set_debug_entries() != 54762) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_transcriptview_set_density() != 16969) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_transcriptview_set_math() != 28799) {

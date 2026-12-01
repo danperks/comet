@@ -12,6 +12,8 @@ use zeron_markdown::parser::{Block, BlockTree, IncrementalParser, InlineRun, Inl
 use zeron_proto::ToolCall;
 use zeron_text::WhiteSpace;
 
+use crate::client_ffi::TranscriptDensity;
+
 use super::display::{ColorRole, Decoration, DisplayBuilder, FadeEdge, WidgetKind};
 use super::file_icons::{basename, file_icon_asset};
 use super::markdown::{Ctx, PText, Px, SpanPaint, place_text, prepare_plain};
@@ -75,6 +77,8 @@ pub(crate) struct ToolGroup {
     pub live: bool,
     /// Subagent spawns: bordered cards, no header, no rail.
     pub agents: bool,
+    /// In progress: closed trailing group peeks 1 tool/thought line below its header.
+    pub peek: bool,
 }
 
 pub(crate) enum DetailBlock {
@@ -110,6 +114,38 @@ pub(crate) struct DiffRowP {
 }
 
 // MARK: - Summary / invocation / detail (desktop ports)
+
+/// How long, as desktop says it (`apps/zgx/src/chat.rs::elapsed`).
+pub(crate) fn format_elapsed(secs: i64) -> String {
+    let secs = secs.max(0);
+    if secs < 60 {
+        format!("{secs}s")
+    } else if secs < 3_600 {
+        format!("{}m {}s", secs / 60, secs % 60)
+    } else if secs < 86_400 {
+        format!("{}h {}m", secs / 3_600, (secs % 3_600) / 60)
+    } else {
+        format!("{}d {}h", secs / 86_400, (secs % 86_400) / 3_600)
+    }
+}
+
+/// Which part a closed trailing group peeks under In progress: the streaming
+/// tail thought when the group is live and ends on reasoning, else the latest
+/// still-running tool, else the last part in the group (matches desktop
+/// `forge_density.luau::shown` + `apps/zgx/src/chat/density.rs::shown`).
+pub(crate) fn peek_index(parts: &[&MessagePart], live: bool) -> Option<usize> {
+    let last = parts.len().checked_sub(1)?;
+    if live && matches!(parts[last], MessagePart::Reasoning { .. }) {
+        return Some(last);
+    }
+    if let Some(at) = parts
+        .iter()
+        .rposition(|p| matches!(p, MessagePart::Tool { resolved: false, .. }))
+    {
+        return Some(at);
+    }
+    Some(last)
+}
 
 /// Desktop summary: thought segment first, then the shared tool summary.
 fn group_summary(thoughts: usize, calls: &[(ToolCall, bool)]) -> String {
@@ -800,8 +836,19 @@ impl RowBuilder {
         self.thoughts.get(key).and_then(|s| s.body.clone())
     }
 
-    /// One group of consecutive tool / thought parts (`{msg}#g{n}`).
-    pub(crate) fn tool_row(&mut self, ctx: &mut Ctx, entry_id: &str, id: &str, parts: &[&MessagePart], live: bool, agents: bool) -> RowCore {
+    /// One group of consecutive tool / thought parts (`{msg}#g{n}` or `{msg}#work`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn tool_row(
+        &mut self,
+        ctx: &mut Ctx,
+        entry_id: &str,
+        id: &str,
+        parts: &[&MessagePart],
+        live: bool,
+        agents: bool,
+        featured: bool,
+        summary_override: Option<&str>,
+    ) -> RowCore {
         let key = row_key(id);
         let calls: Vec<(ToolCall, bool)> = parts
             .iter()
@@ -811,14 +858,29 @@ impl RowBuilder {
             })
             .collect();
         let thoughts = parts.iter().filter(|p| matches!(p, MessagePart::Reasoning { .. })).count();
+        let default_open = if agents {
+            true
+        } else {
+            match self.density {
+                TranscriptDensity::Summary => false,
+                TranscriptDensity::InProgress => false,
+                TranscriptDensity::Full => live || featured,
+                TranscriptDensity::Expanded => true,
+            }
+        };
         let expanded = agents
             || if self.expanded.contains(&key) {
                 true
             } else if self.collapsed.contains(&key) {
                 false
             } else {
-                live // Auto-open while it's the live tail, like desktop.
+                default_open
             };
+        let peek = !agents
+            && self.density == TranscriptDensity::InProgress
+            && featured
+            && !expanded
+            && !parts.is_empty();
         let size = 12.0 * T;
         let st = Styles {
             label: ctx.typo.style(Family::Sans, Weight::Regular, false, size),
@@ -829,11 +891,23 @@ impl RowBuilder {
             out_lh: ctx.typo.px(OUT_LH * T),
         };
         let medium = ctx.typo.style(Family::Sans, Weight::Medium, false, size);
-        let summary = prepare_plain(ctx, &group_summary(thoughts, &calls), st.label, st.lh, ColorRole::TextSecondary, WhiteSpace::Pre);
+        let summary_text = summary_override
+            .map(str::to_owned)
+            .unwrap_or_else(|| group_summary(thoughts, &calls));
+        let summary = prepare_plain(ctx, &summary_text, st.label, st.lh, ColorRole::TextSecondary, WhiteSpace::Pre);
         let mut lines = Vec::new();
-        if expanded {
+        let indices: Vec<usize> = if expanded {
+            (0..parts.len()).collect()
+        } else if peek {
+            peek_index(parts, live).into_iter().collect()
+        } else {
+            Vec::new()
+        };
+        if !indices.is_empty() {
             let last = parts.len().saturating_sub(1);
-            for (i, part) in parts.iter().enumerate() {
+            let default_tool_open = self.density == TranscriptDensity::Expanded;
+            for i in indices {
+                let part = parts[i];
                 let dkey = row_key(&format!("{id}/{}", part.id()));
                 match part {
                     MessagePart::Tool { call, is_error, resolved, subagent_ref, subagent_status, .. } => {
@@ -859,7 +933,7 @@ impl RowBuilder {
                         };
                         let detail_color = if agents && !*is_error { ColorRole::TextSoft } else { color };
                         let detail = (badge.is_none() && !detail.is_empty()).then(|| prepare_plain(ctx, &detail, st.label, st.lh, detail_color, WhiteSpace::Pre));
-                        let open = !agents && self.detail_open.get(&dkey).copied().unwrap_or(false);
+                        let open = !agents && self.detail_open.get(&dkey).copied().unwrap_or(default_tool_open);
                         let agent = agents.then(|| AgentLink {
                             doc_id: subagent_ref.clone(),
                             title: agent_title,
@@ -886,12 +960,14 @@ impl RowBuilder {
                         });
                     }
                     MessagePart::Reasoning { text, .. } => {
-                        // A streaming thought opens by default (desktop). Live
+                        // A streaming thought opens by default (desktop), and
+                        // under Expanded every thought opens by default. Live
                         // only while it is the tail of a streaming reply:
                         // once anything follows, the thought is finished even
                         // though the entry still streams.
                         let tail = live && i == last;
-                        let open = self.detail_open.get(&dkey).copied().unwrap_or(tail);
+                        let default_thought_open = tail || self.density == TranscriptDensity::Expanded;
+                        let open = self.detail_open.get(&dkey).copied().unwrap_or(default_thought_open);
                         let body = if open && !text.trim().is_empty() {
                             // Same parse wiring as text parts: incremental while
                             // streaming, inline markers mended for display, the
@@ -922,7 +998,7 @@ impl RowBuilder {
             version: next_version(),
             kind: RowKind::Tools,
             entry_id: Arc::from(entry_id),
-            content: Content::Tools(ToolGroup { summary, lines, expanded, live, agents }),
+            content: Content::Tools(ToolGroup { summary, lines, expanded, live, agents, peek }),
             copy_text: String::new(),
         }
     }
@@ -948,7 +1024,7 @@ pub(crate) fn place_tools(t: &ToolGroup, px: Px, x: f32, y: f32, cw: f32, mut ou
         }
         o.widget(WidgetKind::Disclosure { expanded: t.expanded }, (x, y, (d(px, TITLE_X) + sw + d(px, 12.0)).min(cw), hh), None);
     }
-    if !t.expanded || t.lines.is_empty() {
+    if (!t.expanded && !t.peek) || t.lines.is_empty() {
         return hh;
     }
     let row_h = d(px, ROW_H);

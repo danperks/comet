@@ -101,6 +101,10 @@ final class AppModel {
     /// Their rows as the core has them (settings included).
     private(set) var agentRows: [AgentRowView] = []
     private(set) var connectivity: Connectivity?
+    /// Synced transcript density (Summary / In progress / Full / Expanded),
+    /// initialized from the local cache and kept in sync with desktop.
+    private(set) var transcriptDensity: TranscriptDensity = TranscriptDensitySettings.load()
+    private var seededTranscriptDensity = false
     /// Front-page sessions that are working / waiting on the user.
     private(set) var live = LiveCounts()
     private var rows: [String: SessionRow] = [:]
@@ -290,6 +294,7 @@ final class AppModel {
             client = try CoreClient(config: config, credentials: credentials, listener: bridge)
             // A new core counts revisions from 1 again.
             workspaceRevision = 0
+            seededTranscriptDensity = false
             rows = [:]
             // Only real accounts persist; dev bearers come from launch args
             // (and would be rejected by the production edge next launch).
@@ -412,6 +417,7 @@ final class AppModel {
         connectivity = nil
         live = LiveCounts()
         workspaceRevision = 0
+        seededTranscriptDensity = false
         lastDraft = NewSessionDraft()
         newSessionText = ""
         newSessionImages = []
@@ -545,6 +551,7 @@ final class AppModel {
         // layout names the rest by id (see `workspace_delta.rs`).
         let ws = client.workspaceDelta(sinceRevision: workspaceRevision)
         SessionListLook.refresh(client)
+        let densityChanged = syncTranscriptDensity(client: client, synced: ws.synced)
         workspaceRevision = ws.revision
         var store = ws.full ? [:] : rows
         for r in ws.rows { store[r.id] = r }
@@ -603,7 +610,7 @@ final class AppModel {
         if vmCache.count != all.count { vmCache = vmCache.filter { all[$0.key] != nil } }
         // Devices coming and going (Settings, host pickers) count as changes.
         let hosts = hostOptions
-        let changed = rowsChanged || page != frontPage || archivedVMs != archived || agentsChanged || counts != live || hosts != lastHosts
+        let changed = rowsChanged || page != frontPage || archivedVMs != archived || agentsChanged || counts != live || hosts != lastHosts || densityChanged
         lastHosts = hosts
         live = counts
         if !freshSideChats.isEmpty { sweepFreshSideChats() }
@@ -776,6 +783,45 @@ final class AppModel {
 
     func setPinned(_ id: String, _ pinned: Bool) {
         attempt("pin") { pinned ? try client?.pinSession(chatId: id) : try client?.unpinSession(chatId: id) }
+    }
+
+    /// Update transcript density locally, notify open transcripts immediately,
+    /// and sync to the account's registry (`preferences/transcript`).
+    func setTranscriptDensity(_ density: TranscriptDensity) {
+        let changed = transcriptDensity != density
+        transcriptDensity = density
+        seededTranscriptDensity = true
+        TranscriptDensitySettings.applyLocal(density)
+        attempt("transcript density") { try client?.setTranscriptDensity(density: density) }
+        if changed { observers.values.forEach { $0() } }
+    }
+
+    /// Reconcile local cached density with the account's synced value.
+    @discardableResult
+    private func syncTranscriptDensity(client: CoreClient, synced: Bool) -> Bool {
+        let remote = client.transcriptDensity()
+        let action = TranscriptDensitySettings.syncAction(
+            remote: remote,
+            local: transcriptDensity,
+            synced: synced,
+            alreadySeeded: seededTranscriptDensity
+        )
+        switch action {
+        case let .apply(level):
+            seededTranscriptDensity = true
+            transcriptDensity = level
+            TranscriptDensitySettings.applyLocal(level)
+            return true
+        case let .seed(local):
+            seededTranscriptDensity = true
+            attempt("seed transcript density") { try client.setTranscriptDensity(density: local) }
+            return false
+        case .none:
+            if synced && remote == nil {
+                seededTranscriptDensity = true
+            }
+            return false
+        }
     }
 
     func archive(_ id: String) {

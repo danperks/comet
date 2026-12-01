@@ -29,6 +29,7 @@ use zeron_text::WidthCache;
 
 use display::{DisplayBuilder, MathFace, RowDisplay};
 use markdown::{Ctx, MathFailures, MathSettings, Px};
+pub use crate::client_ffi::TranscriptDensity;
 pub use rows::{PendingUser, RowKind, TranscriptInput};
 use rows::{Gap, Placed, RowBuilder, RowCore, place_row};
 pub use style::{FaceRole, StyleDesc};
@@ -363,6 +364,7 @@ enum Msg {
     Input(TranscriptInput),
     Viewport { width: f32, scale: f32 },
     Math(MathSettings),
+    Density(TranscriptDensity),
     Toggle(u64),
     ToggleDetail { row: u64, detail: u64, open: bool },
     /// A visual row's height changed (its key), or visuals got a source.
@@ -626,6 +628,12 @@ impl TranscriptView {
         self.send(Msg::Math(MathSettings::new(enabled, face.into(), size_percent)));
     }
 
+    /// How much of a turn's thinking and tool calls this transcript shows
+    /// (Summary / In progress / Full / Expanded).
+    pub fn set_density(&self, density: TranscriptDensity) {
+        self.send(Msg::Density(density));
+    }
+
     /// Expand/collapse a disclosure (tool group, long user message).
     pub fn toggle(&self, key: u64) {
         self.send(Msg::Toggle(key));
@@ -775,6 +783,7 @@ impl Worker {
                         dirty = true;
                     }
                     Msg::Math(math) => dirty |= self.set_math(math),
+                    Msg::Density(density) => dirty |= self.set_density(density),
                     Msg::ToggleDetail { row, detail, open } => {
                         self.builder.detail_open.insert(detail, !open);
                         self.builder.invalidate(row);
@@ -836,10 +845,26 @@ impl Worker {
         true
     }
 
+    /// Change transcript density; clears manual per-group/per-detail overrides
+    /// and rebuilds rows so the new level takes immediate effect. No-op when
+    /// unchanged.
+    pub(crate) fn set_density(&mut self, density: TranscriptDensity) -> bool {
+        if density == self.builder.density {
+            return false;
+        }
+        self.builder.density = density;
+        self.builder.expanded.clear();
+        self.builder.collapsed.clear();
+        self.builder.detail_open.clear();
+        self.rebuild();
+        true
+    }
+
     /// Drop every prepared row so the next pass rebuilds them all (with new
     /// versions) — but what the user opened or folded stays so.
     fn rebuild(&mut self) {
         let old = std::mem::take(&mut self.builder);
+        self.builder.density = old.density;
         self.builder.expanded = old.expanded;
         self.builder.collapsed = old.collapsed;
         self.builder.detail_open = old.detail_open;

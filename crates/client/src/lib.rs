@@ -44,6 +44,7 @@ pub mod providers;
 mod forge_prs;
 pub mod machines;
 pub mod session_list;
+pub mod transcript_density;
 pub mod plan;
 pub mod rpc;
 pub mod runtime;

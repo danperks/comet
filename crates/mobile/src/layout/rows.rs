@@ -20,6 +20,8 @@ use zeron_proto::agents::{InboxItem, PromptCard, prompt_card};
 use zeron_proto::pr::PrRef;
 use zeron_text::WhiteSpace;
 
+use crate::client_ffi::TranscriptDensity;
+
 use super::display::{ColorRole, DisplayBuilder, FadeEdge, TextRun, WidgetKind};
 use super::file_icons::file_icon_asset;
 use super::markdown::{Ctx, PBlock, PText, Px, place, place_text, prepare_block, prepare_plain};
@@ -234,6 +236,10 @@ struct EntryState {
     rows: Vec<Placed>,
 }
 
+/// How many entries back from the transcript's end `Full` density looks for
+/// its latest non-subagent tool group (matches desktop `Density.REACH = 24`).
+const DENSITY_REACH: usize = 24;
+
 /// Builds rows incrementally across snapshots.
 #[derive(Default)]
 pub(crate) struct RowBuilder {
@@ -243,6 +249,8 @@ pub(crate) struct RowBuilder {
     entries: HashMap<String, EntryState>,
     pending: HashMap<String, (String, Arc<RowCore>)>,
     working: Option<Arc<RowCore>>,
+    /// How much of a turn's thinking and tool calls to show.
+    pub density: TranscriptDensity,
     pub expanded: HashSet<u64>,
     pub collapsed: HashSet<u64>,
     /// Per-tool inline detail overrides (row detail key → open).
@@ -253,6 +261,23 @@ pub(crate) struct RowBuilder {
     /// The inbox of the Agent this chat coordinates, as its host last sent
     /// it (`None` until then): what says whether an ask card is open.
     pub prompts: Option<Arc<Vec<InboxItem>>>,
+}
+
+/// Whether a user entry produces no visible rows (e.g. a subagent wake notice).
+fn is_hidden_entry(entry: &SessionMessageEntry) -> bool {
+    if entry.role != MessageRole::User {
+        return false;
+    }
+    let text: String = entry
+        .parts
+        .iter()
+        .filter_map(|p| match p {
+            MessagePart::Text { text, .. } => Some(text.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    zeron_proto::delegation::wake_notice(&text).is_some()
 }
 
 pub(crate) fn quick_hash(s: &str) -> u64 {
@@ -268,6 +293,7 @@ pub(crate) fn quick_hash(s: &str) -> u64 {
 impl RowBuilder {
     /// Rows for `input`, reusing every row whose source is unchanged.
     pub fn build(&mut self, ctx: &mut Ctx, input: &TranscriptInput) -> Vec<Placed> {
+        let featured_group = self.featured_group(input);
         let mut out: Vec<Placed> = Vec::with_capacity(self.entries.len() * 2 + 4);
         let mut live_entries: HashSet<&str> = HashSet::with_capacity(input.entries.len());
         let mut live_parts: HashSet<String> = HashSet::new();
@@ -275,7 +301,10 @@ impl RowBuilder {
         for entry in &input.entries {
             live_entries.insert(entry.id.as_str());
             let first = out.is_empty();
-            let sig = self.entry_sig(entry, first, prev_role, input.workspace.as_deref());
+            let featured = featured_group
+                .filter(|(id, _)| *id == entry.id.as_str())
+                .map(|(_, gix)| gix);
+            let sig = self.entry_sig(entry, first, prev_role, featured, input.workspace.as_deref());
             let reuse = self
                 .entries
                 .get(&entry.id)
@@ -291,7 +320,7 @@ impl RowBuilder {
                     rows
                 }
                 None => {
-                    let rows = self.entry_rows(ctx, entry, first, prev_role, input.workspace.as_deref(), &mut live_parts);
+                    let rows = self.entry_rows(ctx, entry, first, prev_role, featured, input.workspace.as_deref(), &mut live_parts);
                     self.entries.insert(
                         entry.id.clone(),
                         EntryState {
@@ -391,10 +420,172 @@ impl RowBuilder {
         true
     }
 
-    /// Context outside the entry that changes its rows: gaps, and an agent
-    /// message's sender as the workspace lists it (a rename, a provider).
-    fn entry_sig(&self, entry: &SessionMessageEntry, first: bool, prev: Option<MessageRole>, workspace: Option<&WorkspaceSnapshot>) -> u64 {
-        let gaps = (first as u64) | ((prev.map_or(0, |r| r as u64 + 1)) << 1);
+    /// The single non-subagent tool group singled out by the current density:
+    /// - `Full`: the latest non-subagent tool group within the last `DENSITY_REACH` entries (stays open).
+    /// - `InProgress`: the trailing non-subagent tool group at the very end of the transcript (peeks 1 row when closed).
+    /// - `Summary` / `Expanded`: none.
+    fn featured_group<'a>(&self, input: &'a TranscriptInput) -> Option<(&'a str, usize)> {
+        match self.density {
+            TranscriptDensity::Full => input
+                .entries
+                .iter()
+                .rev()
+                .take(DENSITY_REACH)
+                .find_map(|entry| {
+                    if entry.role != MessageRole::Assistant {
+                        return None;
+                    }
+                    let (gix, _) = self.last_ordinary_group(entry)?;
+                    Some((entry.id.as_str(), gix))
+                }),
+            TranscriptDensity::InProgress => {
+                let has_live_pending = input
+                    .pending
+                    .iter()
+                    .any(|p| !input.entries.iter().any(|e| e.id == p.id));
+                if has_live_pending {
+                    return None;
+                }
+                input
+                    .entries
+                    .iter()
+                    .rev()
+                    .find(|entry| !is_hidden_entry(entry))
+                    .and_then(|entry| {
+                        if entry.role != MessageRole::Assistant {
+                            return None;
+                        }
+                        let (gix, trailing) = self.last_ordinary_group(entry)?;
+                        trailing.then_some((entry.id.as_str(), gix))
+                    })
+            }
+            TranscriptDensity::Summary | TranscriptDensity::Expanded => None,
+        }
+    }
+
+    /// Whether `part` is ordinary work (ordinary tool call or non-empty
+    /// reasoning — excluding ask cards, outgoing messages, delegating,
+    /// started chats, subagent spawn cards, visuals, images, etc.).
+    fn is_ordinary_work(&self, part: &MessagePart) -> bool {
+        match part {
+            MessagePart::Tool { call, output, .. } => {
+                !call.is_subagent_spawn()
+                    && zeron_proto::agent_messages::outgoing_messages(call).is_none()
+                    && zeron_proto::delegation::delegating(call).is_none()
+                    && zeron_proto::agent_messages::started_chats(call, output.as_deref()).is_none()
+                    && self.ask_card(part).is_none()
+            }
+            MessagePart::Reasoning { text, .. } => !text.trim().is_empty(),
+            _ => false,
+        }
+    }
+
+    /// The last non-subagent tool group index in `entry` and whether nothing
+    /// visible follows it in `entry.parts`. Mirrors `entry_rows` grouping.
+    fn last_ordinary_group(&self, entry: &SessionMessageEntry) -> Option<(usize, bool)> {
+        if entry.role == MessageRole::User {
+            return None;
+        }
+        let mut group_ix = 0usize;
+        let mut pending_agents: Option<bool> = None;
+        let mut last_ordinary: Option<usize> = None;
+        let mut last_was_ordinary = false;
+        let flush = |group_ix: &mut usize,
+                     pending_agents: &mut Option<bool>,
+                     last_ordinary: &mut Option<usize>,
+                     last_was_ordinary: &mut bool| {
+            let Some(is_agents) = pending_agents.take() else {
+                return;
+            };
+            let ix = *group_ix;
+            *group_ix += 1;
+            if is_agents {
+                *last_was_ordinary = false;
+            } else {
+                *last_ordinary = Some(ix);
+                *last_was_ordinary = true;
+            }
+        };
+        for part in &entry.parts {
+            match part {
+                MessagePart::Tool { call, .. }
+                    if let Some(sent) = zeron_proto::agent_messages::outgoing_messages(call) =>
+                {
+                    flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    if !sent.is_empty() {
+                        last_was_ordinary = false;
+                    }
+                }
+                MessagePart::Tool { call, .. }
+                    if let Some((_, started)) = zeron_proto::delegation::delegating(call) =>
+                {
+                    flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    if !started.is_empty() {
+                        last_was_ordinary = false;
+                    }
+                }
+                MessagePart::Tool { call, output, .. }
+                    if let Some(started) = zeron_proto::agent_messages::started_chats(call, output.as_deref()) =>
+                {
+                    flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    if !started.is_empty() {
+                        last_was_ordinary = false;
+                    }
+                }
+                MessagePart::Tool { .. } if self.ask_card(part).is_some() => {
+                    flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    last_was_ordinary = false;
+                }
+                MessagePart::Tool { call, .. } => {
+                    let spawn = call.is_subagent_spawn();
+                    if pending_agents.is_some_and(|a| a != spawn) {
+                        flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    }
+                    pending_agents = Some(spawn);
+                }
+                MessagePart::Reasoning { text, .. } if !text.trim().is_empty() => {
+                    if pending_agents == Some(true) {
+                        flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    }
+                    pending_agents = Some(false);
+                }
+                MessagePart::Reasoning { .. } => {}
+                MessagePart::Text { text, .. } => {
+                    flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    if !text.trim().is_empty() {
+                        last_was_ordinary = false;
+                    }
+                }
+                MessagePart::Image { .. }
+                | MessagePart::Visual { .. }
+                | MessagePart::Input { .. }
+                | MessagePart::Error { .. }
+                | MessagePart::Fork { .. }
+                | MessagePart::Switch { .. } => {
+                    flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+                    last_was_ordinary = false;
+                }
+            }
+        }
+        flush(&mut group_ix, &mut pending_agents, &mut last_ordinary, &mut last_was_ordinary);
+        last_ordinary.map(|ix| (ix, last_was_ordinary))
+    }
+
+    /// Context outside the entry that changes its rows: gaps, density, featured
+    /// group, and an agent message's sender as the workspace lists it (a rename,
+    /// a provider).
+    fn entry_sig(
+        &self,
+        entry: &SessionMessageEntry,
+        first: bool,
+        prev: Option<MessageRole>,
+        featured: Option<usize>,
+        workspace: Option<&WorkspaceSnapshot>,
+    ) -> u64 {
+        let gaps = (first as u64)
+            | ((prev.map_or(0, |r| r as u64 + 1)) << 1)
+            | ((self.density as u64) << 4)
+            | ((featured.map_or(0, |ix| ix as u64 + 1)) << 8);
         use std::hash::{Hash, Hasher};
         if entry.role != MessageRole::User {
             // Messages this agent sent: each recipient as the workspace lists it.
@@ -467,12 +658,14 @@ impl RowBuilder {
         Some(prompt_card(self.prompts.as_ref().map(|inbox| inbox.as_slice()), asked.item_id.as_deref(), &asked.question, !*resolved))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn entry_rows(
         &mut self,
         ctx: &mut Ctx,
         entry: &SessionMessageEntry,
         first: bool,
         prev: Option<MessageRole>,
+        featured: Option<usize>,
         workspace: Option<&WorkspaceSnapshot>,
         live_parts: &mut HashSet<String>,
     ) -> Vec<Placed> {
@@ -518,17 +711,30 @@ impl RowBuilder {
             return rows;
         }
         let streaming = entry.status == Some(MessageStatus::Streaming);
+        if self.density == TranscriptDensity::Summary {
+            let work_tools: Vec<&MessagePart> = entry
+                .parts
+                .iter()
+                .filter(|p| self.is_ordinary_work(p))
+                .collect();
+            if !work_tools.is_empty() {
+                self.entry_rows_summary(ctx, entry, streaming, &work_tools, &gap_for, workspace, live_parts, &mut rows);
+                return rows;
+            }
+        }
         let mut tools: Vec<&MessagePart> = Vec::new();
         let mut group_ix = 0usize;
         let flush_tools = |this: &mut Self, ctx: &mut Ctx, rows: &mut Vec<Placed>, tools: &mut Vec<&MessagePart>, group_ix: &mut usize, tail: bool| {
             if tools.is_empty() {
                 return;
             }
-            let id = format!("{}#g{}", entry.id, group_ix);
+            let ix = *group_ix;
+            let id = format!("{}#g{}", entry.id, ix);
             *group_ix += 1;
             let gap = gap_for(rows, false);
             let agents = tools.iter().any(|p| matches!(p, MessagePart::Tool { call, .. } if call.is_subagent_spawn()));
-            let row = this.tool_row(ctx, &entry.id, &id, tools, streaming && tail, agents);
+            let is_featured = !agents && featured == Some(ix);
+            let row = this.tool_row(ctx, &entry.id, &id, tools, streaming && tail, agents, is_featured, None);
             rows.push(Placed { core: Arc::new(row), gap });
             tools.clear();
         };
@@ -537,62 +743,19 @@ impl RowBuilder {
             match part {
                 // Consecutive tools and thoughts share a group; subagent
                 // spawns never share one with ordinary tools (desktop genus).
-                MessagePart::Tool { id, call, is_error, resolved, .. }
-                    if let Some(sent) = zeron_proto::agent_messages::outgoing_messages(call) =>
-                {
-                    // A message to another chat reads as one line naming the
-                    // recipient, not a tool: it leaves the group, one line
-                    // per recipient.
-                    flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
-                    for (mi, message) in sent.iter().enumerate() {
-                        let gap = gap_for(&rows, false);
-                        let row = self.outgoing_row(ctx, &entry.id, &format!("{id}.m{mi}"), message, !*resolved, *is_error, workspace);
-                        rows.push(Placed { core: Arc::new(row), gap });
-                    }
-                }
-                MessagePart::Tool { id, call, is_error, resolved, chats, .. }
-                    if let Some((kind, started)) = zeron_proto::delegation::delegating(call) =>
-                {
-                    // Work handed to other chats, the same: a line each.
-                    flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
-                    for (mi, one) in started.iter().enumerate() {
-                        let gap = gap_for(&rows, false);
-                        let chat = chats.get(mi).filter(|chat| !chat.is_empty());
-                        let failed = *is_error || (!chats.is_empty() && chat.is_none());
-                        let lead = delegated_lead(kind, failed);
-                        let core = delegated_row_core(
-                            ctx,
-                            &entry.id,
-                            &format!("{id}.d{mi}"),
-                            lead,
-                            chat.or(one.chat.as_ref()),
-                            one,
-                            !*resolved,
-                            workspace,
-                        );
-                        rows.push(Placed { core: Arc::new(core), gap });
-                    }
-                }
-                // A chat this agent started (`start_worker`, `create_chat`)
-                // reads as one line naming it, out of the tool fold. The
-                // line opens the chat once the call returned its id.
-                MessagePart::Tool { id, call, is_error, resolved, output, .. }
-                    if let Some(started) = zeron_proto::agent_messages::started_chats(call, output.as_deref()) =>
+                MessagePart::Tool { call, .. }
+                    if zeron_proto::agent_messages::outgoing_messages(call).is_some()
+                        || zeron_proto::delegation::delegating(call).is_some()
+                        || self.ask_card(part).is_some() =>
                 {
                     flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
-                    for (ci, chat) in started.iter().enumerate() {
-                        let gap = gap_for(&rows, false);
-                        let row = self.started_row(ctx, &entry.id, &format!("{id}.c{ci}"), chat, !*resolved, *is_error, workspace);
-                        rows.push(Placed { core: Arc::new(row), gap });
-                    }
+                    self.emit_non_work_part(ctx, entry, part, pi, nparts, streaming, &gap_for, workspace, live_parts, &mut rows);
                 }
-                // A decision put to the user is a card they answer in place.
-                MessagePart::Tool { id, call, output, .. } if self.ask_card(part).is_some() => {
+                MessagePart::Tool { call, output, .. }
+                    if zeron_proto::agent_messages::started_chats(call, output.as_deref()).is_some() =>
+                {
                     flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
-                    if let (Some(asked), Some(state)) = (zeron_proto::agent_messages::asked_human(call, output.as_deref()), self.ask_card(part)) {
-                        let gap = gap_for(&rows, false);
-                        rows.push(Placed { core: Arc::new(ask_row(ctx, &entry.id, &format!("{id}.ask"), &asked, state)), gap });
-                    }
+                    self.emit_non_work_part(ctx, entry, part, pi, nparts, streaming, &gap_for, workspace, live_parts, &mut rows);
                 }
                 MessagePart::Tool { call, .. } => {
                     let spawn = call.is_subagent_spawn();
@@ -615,84 +778,245 @@ impl RowBuilder {
                 MessagePart::Reasoning { .. } => {}
                 _ => {
                     flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, false);
-                    match part {
-                        MessagePart::Text { id, text } => {
-                            let pkey = format!("{}#{}", entry.id, id);
-                            live_parts.insert(pkey.clone());
-                            let part_streaming = streaming && pi + 1 == nparts;
-                            let blocks = self.text_blocks(ctx, &pkey, text, part_streaming);
-                            for (bi, (_, core)) in blocks.iter().enumerate() {
-                                let heading = matches!(core.content, Content::Block(PBlock::Heading(_)));
-                                let gap = gap_for(&rows, heading && bi > 0);
-                                rows.push(Placed { core: core.clone(), gap });
-                            }
-                        }
-                        MessagePart::Image { id, path, .. } => {
-                            let gap = gap_for(&rows, false);
-                            let core = Arc::new(RowCore {
-                                key: row_key(&format!("{}#{}", entry.id, id)),
-                                version: next_version(),
-                                kind: RowKind::Image,
-                                entry_id: Arc::from(entry.id.as_str()),
-                                content: Content::Image { reference: path.clone() },
-                                copy_text: String::new(),
-                            });
-                            rows.push(Placed { core, gap });
-                        }
-                        MessagePart::Visual { id, path, title } => {
-                            let gap = gap_for(&rows, false);
-                            let slot = self
-                                .visual_slots
-                                .entry(id.clone())
-                                .or_insert_with(|| crate::visual::VisualSlot::new(id, path, title))
-                                .clone();
-                            let core = Arc::new(RowCore {
-                                key: row_key(&format!("{}#{}", entry.id, id)),
-                                version: next_version(),
-                                kind: RowKind::Visual,
-                                entry_id: Arc::from(entry.id.as_str()),
-                                content: Content::Visual(slot),
-                                copy_text: title.clone(),
-                            });
-                            rows.push(Placed { core, gap });
-                        }
-                        MessagePart::Input { id, questions, resolved, answers, .. } => {
-                            use zeron_proto::view::InputOutcome;
-                            let (text, white_space) = match zeron_proto::view::input_outcome(questions, *resolved, answers.as_deref()) {
-                                InputOutcome::Pending => (questions.first().map_or("Awaiting your answer…".to_owned(), |q| q.question.clone()), WhiteSpace::Normal),
-                                // Resolved before answers were recorded.
-                                InputOutcome::Unrecorded => ("Answered a question".to_owned(), WhiteSpace::Normal),
-                                InputOutcome::Closed(line) => (line.to_string(), WhiteSpace::Normal),
-                                // `Recherche → Deep dive`, one line per question: each
-                                // line is already single-line, so the breaks are the joins.
-                                InputOutcome::Answered(lines) => (lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"), WhiteSpace::PreLine),
-                            };
-                            let gap = gap_for(&rows, false);
-                            rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, id, "questionmark.bubble", ColorRole::Accent, &text, white_space)), gap });
-                        }
-                        MessagePart::Error { id, message } => {
-                            let gap = gap_for(&rows, false);
-                            rows.push(Placed { core: Arc::new(notice_row(ctx, &entry.id, id, message)), gap });
-                        }
-                        MessagePart::Fork { id, source_title, .. } => {
-                            let gap = gap_for(&rows, false);
-                            let text = format!("Forked from {source_title}");
-                            rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, id, "arrow.triangle.branch", ColorRole::TextTertiary, &text, WhiteSpace::Normal)), gap });
-                        }
-                        MessagePart::Switch { id, from, to, from_harness, to_harness } => {
-                            let gap = gap_for(&rows, false);
-                            rows.push(Placed {
-                                core: Arc::new(switch_row(ctx, &entry.id, id, (from, from_harness.as_deref()), (to, to_harness.as_deref()))),
-                                gap,
-                            });
-                        }
-                        _ => {}
-                    }
+                    self.emit_non_work_part(ctx, entry, part, pi, nparts, streaming, &gap_for, workspace, live_parts, &mut rows);
                 }
             }
         }
         flush_tools(self, ctx, &mut rows, &mut tools, &mut group_ix, true);
         rows
+    }
+
+    /// Summary (`compact`) layout for an assistant entry that has ordinary work:
+    /// fold all ordinary tools/thoughts (and intermediate text before the final
+    /// trailing text run when settled) into `{entry.id}#work` where the first
+    /// work item sits. Special tools, subagent spawn cards, visuals/images and
+    /// trailing settled text render outside the fold.
+    #[allow(clippy::too_many_arguments)]
+    fn entry_rows_summary<F>(
+        &mut self,
+        ctx: &mut Ctx,
+        entry: &SessionMessageEntry,
+        streaming: bool,
+        work_tools: &[&MessagePart],
+        gap_for: &F,
+        workspace: Option<&WorkspaceSnapshot>,
+        live_parts: &mut HashSet<String>,
+        rows: &mut Vec<Placed>,
+    ) where
+        F: Fn(&Vec<Placed>, bool) -> Gap,
+    {
+        let said = |p: &MessagePart| matches!(p, MessagePart::Text { text, .. } if !text.trim().is_empty());
+        let reply_start = if streaming {
+            None
+        } else {
+            entry.parts.iter().rposition(said).map(|mut start| {
+                while start > 0 && said(&entry.parts[start - 1]) {
+                    start -= 1;
+                }
+                start
+            })
+        };
+        for part in work_tools {
+            if matches!(part, MessagePart::Reasoning { .. }) {
+                live_parts.insert(format!("{}#{}", entry.id, part.id()));
+            }
+        }
+        let summary_override = (!streaming)
+            .then_some(entry.duration_ms)
+            .flatten()
+            .filter(|&ms| ms > 0)
+            .map(|ms| format!("Worked for {}", super::tools::format_elapsed((ms / 1000).max(1))));
+
+        let mut placed_work = false;
+        let mut agents_group: Vec<&MessagePart> = Vec::new();
+        let mut group_ix = 0usize;
+        let flush_agents = |this: &mut Self,
+                            ctx: &mut Ctx,
+                            rows: &mut Vec<Placed>,
+                            agents_group: &mut Vec<&MessagePart>,
+                            group_ix: &mut usize,
+                            tail: bool| {
+            if agents_group.is_empty() {
+                return;
+            }
+            let id = format!("{}#g{}", entry.id, *group_ix);
+            *group_ix += 1;
+            let gap = gap_for(rows, false);
+            let row = this.tool_row(ctx, &entry.id, &id, agents_group, streaming && tail, true, false, None);
+            rows.push(Placed { core: Arc::new(row), gap });
+            agents_group.clear();
+        };
+        let nparts = entry.parts.len();
+        for (pi, part) in entry.parts.iter().enumerate() {
+            let part_is_work = self.is_ordinary_work(part) || (said(part) && reply_start.is_none_or(|start| pi < start));
+            if part_is_work {
+                if !placed_work {
+                    flush_agents(self, ctx, rows, &mut agents_group, &mut group_ix, false);
+                    let id = format!("{}#work", entry.id);
+                    let gap = gap_for(rows, false);
+                    let row = self.tool_row(
+                        ctx,
+                        &entry.id,
+                        &id,
+                        work_tools,
+                        streaming,
+                        false,
+                        false,
+                        summary_override.as_deref(),
+                    );
+                    rows.push(Placed { core: Arc::new(row), gap });
+                    placed_work = true;
+                }
+                continue;
+            }
+            match part {
+                MessagePart::Tool { call, .. } if call.is_subagent_spawn() => {
+                    agents_group.push(part);
+                }
+                MessagePart::Reasoning { .. } => {}
+                _ => {
+                    flush_agents(self, ctx, rows, &mut agents_group, &mut group_ix, false);
+                    self.emit_non_work_part(ctx, entry, part, pi, nparts, streaming, gap_for, workspace, live_parts, rows);
+                }
+            }
+        }
+        flush_agents(self, ctx, rows, &mut agents_group, &mut group_ix, true);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_non_work_part<F>(
+        &mut self,
+        ctx: &mut Ctx,
+        entry: &SessionMessageEntry,
+        part: &MessagePart,
+        pi: usize,
+        nparts: usize,
+        streaming: bool,
+        gap_for: &F,
+        workspace: Option<&WorkspaceSnapshot>,
+        live_parts: &mut HashSet<String>,
+        rows: &mut Vec<Placed>,
+    ) where
+        F: Fn(&Vec<Placed>, bool) -> Gap,
+    {
+        match part {
+            MessagePart::Tool { id, call, is_error, resolved, .. }
+                if let Some(sent) = zeron_proto::agent_messages::outgoing_messages(call) =>
+            {
+                for (mi, message) in sent.iter().enumerate() {
+                    let gap = gap_for(rows, false);
+                    let row = self.outgoing_row(ctx, &entry.id, &format!("{id}.m{mi}"), message, !*resolved, *is_error, workspace);
+                    rows.push(Placed { core: Arc::new(row), gap });
+                }
+            }
+            MessagePart::Tool { id, call, is_error, resolved, chats, .. }
+                if let Some((kind, started)) = zeron_proto::delegation::delegating(call) =>
+            {
+                for (mi, one) in started.iter().enumerate() {
+                    let gap = gap_for(rows, false);
+                    let chat = chats.get(mi).filter(|chat| !chat.is_empty());
+                    let failed = *is_error || (!chats.is_empty() && chat.is_none());
+                    let lead = delegated_lead(kind, failed);
+                    let core = delegated_row_core(
+                        ctx,
+                        &entry.id,
+                        &format!("{id}.d{mi}"),
+                        lead,
+                        chat.or(one.chat.as_ref()),
+                        one,
+                        !*resolved,
+                        workspace,
+                    );
+                    rows.push(Placed { core: Arc::new(core), gap });
+                }
+            }
+            MessagePart::Tool { id, call, is_error, resolved, output, .. }
+                if let Some(started) = zeron_proto::agent_messages::started_chats(call, output.as_deref()) =>
+            {
+                for (ci, chat) in started.iter().enumerate() {
+                    let gap = gap_for(rows, false);
+                    let row = self.started_row(ctx, &entry.id, &format!("{id}.c{ci}"), chat, !*resolved, *is_error, workspace);
+                    rows.push(Placed { core: Arc::new(row), gap });
+                }
+            }
+            MessagePart::Tool { id, call, output, .. } if self.ask_card(part).is_some() => {
+                if let (Some(asked), Some(state)) = (zeron_proto::agent_messages::asked_human(call, output.as_deref()), self.ask_card(part)) {
+                    let gap = gap_for(rows, false);
+                    rows.push(Placed { core: Arc::new(ask_row(ctx, &entry.id, &format!("{id}.ask"), &asked, state)), gap });
+                }
+            }
+            MessagePart::Text { id, text } => {
+                let pkey = format!("{}#{}", entry.id, id);
+                live_parts.insert(pkey.clone());
+                let part_streaming = streaming && pi + 1 == nparts;
+                let blocks = self.text_blocks(ctx, &pkey, text, part_streaming);
+                for (bi, (_, core)) in blocks.iter().enumerate() {
+                    let heading = matches!(core.content, Content::Block(PBlock::Heading(_)));
+                    let gap = gap_for(rows, heading && bi > 0);
+                    rows.push(Placed { core: core.clone(), gap });
+                }
+            }
+            MessagePart::Image { id, path, .. } => {
+                let gap = gap_for(rows, false);
+                let core = Arc::new(RowCore {
+                    key: row_key(&format!("{}#{}", entry.id, id)),
+                    version: next_version(),
+                    kind: RowKind::Image,
+                    entry_id: Arc::from(entry.id.as_str()),
+                    content: Content::Image { reference: path.clone() },
+                    copy_text: String::new(),
+                });
+                rows.push(Placed { core, gap });
+            }
+            MessagePart::Visual { id, path, title } => {
+                let gap = gap_for(rows, false);
+                let slot = self
+                    .visual_slots
+                    .entry(id.clone())
+                    .or_insert_with(|| crate::visual::VisualSlot::new(id, path, title))
+                    .clone();
+                let core = Arc::new(RowCore {
+                    key: row_key(&format!("{}#{}", entry.id, id)),
+                    version: next_version(),
+                    kind: RowKind::Visual,
+                    entry_id: Arc::from(entry.id.as_str()),
+                    content: Content::Visual(slot),
+                    copy_text: title.clone(),
+                });
+                rows.push(Placed { core, gap });
+            }
+            MessagePart::Input { id, questions, resolved, answers, .. } => {
+                use zeron_proto::view::InputOutcome;
+                let (text, white_space) = match zeron_proto::view::input_outcome(questions, *resolved, answers.as_deref()) {
+                    InputOutcome::Pending => (questions.first().map_or("Awaiting your answer…".to_owned(), |q| q.question.clone()), WhiteSpace::Normal),
+                    // Resolved before answers were recorded.
+                    InputOutcome::Unrecorded => ("Answered a question".to_owned(), WhiteSpace::Normal),
+                    InputOutcome::Closed(line) => (line.to_string(), WhiteSpace::Normal),
+                    // `Recherche → Deep dive`, one line per question: each
+                    // line is already single-line, so the breaks are the joins.
+                    InputOutcome::Answered(lines) => (lines.iter().map(ToString::to_string).collect::<Vec<_>>().join("\n"), WhiteSpace::PreLine),
+                };
+                let gap = gap_for(rows, false);
+                rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, id, "questionmark.bubble", ColorRole::Accent, &text, white_space)), gap });
+            }
+            MessagePart::Error { id, message } => {
+                let gap = gap_for(rows, false);
+                rows.push(Placed { core: Arc::new(notice_row(ctx, &entry.id, id, message)), gap });
+            }
+            MessagePart::Fork { id, source_title, .. } => {
+                let gap = gap_for(rows, false);
+                let text = format!("Forked from {source_title}");
+                rows.push(Placed { core: Arc::new(chip_row(ctx, &entry.id, id, "arrow.triangle.branch", ColorRole::TextTertiary, &text, WhiteSpace::Normal)), gap });
+            }
+            MessagePart::Switch { id, from, to, from_harness, to_harness } => {
+                let gap = gap_for(rows, false);
+                rows.push(Placed {
+                    core: Arc::new(switch_row(ctx, &entry.id, id, (from, from_harness.as_deref()), (to, to_harness.as_deref()))),
+                    gap,
+                });
+            }
+            _ => {}
+        }
     }
 
     fn text_blocks(&mut self, ctx: &mut Ctx, pkey: &str, text: &str, streaming: bool) -> Vec<(Arc<TopBlock>, Arc<RowCore>)> {

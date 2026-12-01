@@ -2061,3 +2061,485 @@ fn identical_pass_does_not_publish_redundant_frame() {
     assert_eq!(count.load(std::sync::atomic::Ordering::SeqCst), 1, "no-op pass does not notify listener");
 }
 
+// MARK: - Transcript density (Summary / In progress / Full / Expanded)
+
+fn density_tool(id: &str, call: zeron_proto::ToolCall, resolved: bool, output: Option<&str>) -> MessagePart {
+    MessagePart::Tool {
+        id: id.into(),
+        call,
+        is_error: false,
+        resolved,
+        output: output.map(str::to_owned),
+        diff: None,
+        output_ref: None,
+        output_bytes: None,
+        diff_ref: None,
+        diff_stats: None,
+        subagent_ref: None,
+        subagent_status: None,
+        subagent_tail: None,
+        exit_code: None,
+        output_lines: None,
+        output_truncated: false,
+        preview_paths: Vec::new(),
+        review: None,
+        chats: Vec::new(),
+    }
+}
+
+fn assistant_entry(
+    id: &str,
+    parts: Vec<MessagePart>,
+    status: MessageStatus,
+    duration_ms: Option<i64>,
+) -> Arc<SessionMessageEntry> {
+    Arc::new(SessionMessageEntry {
+        id: id.into(),
+        role: MessageRole::Assistant,
+        parts,
+        created_at: 0,
+        device_id: String::new(),
+        status: Some(status),
+        continuation_of: None,
+        duration_ms,
+    })
+}
+
+fn user_entry(id: &str, text: &str) -> Arc<SessionMessageEntry> {
+    Arc::new(SessionMessageEntry {
+        id: id.into(),
+        role: MessageRole::User,
+        parts: vec![MessagePart::Text { id: "u0".into(), text: text.into() }],
+        created_at: 0,
+        device_id: String::new(),
+        status: Some(MessageStatus::Complete),
+        continuation_of: None,
+        duration_ms: None,
+    })
+}
+
+fn tool_toggles(d: &RowDisplay) -> Vec<(u64, bool)> {
+    d.widgets
+        .iter()
+        .filter_map(|w| match w.kind {
+            display::WidgetKind::ToolToggle { detail, open } => Some((detail, open)),
+            _ => None,
+        })
+        .collect()
+}
+
+fn disclosure_expanded(d: &RowDisplay) -> Option<bool> {
+    d.widgets.iter().find_map(|w| match w.kind {
+        display::WidgetKind::Disclosure { expanded } => Some(expanded),
+        _ => None,
+    })
+}
+
+#[test]
+fn density_full_opens_latest_group_within_reach_and_folds_older() {
+    let mut w = worker(390.0);
+    assert_eq!(w.builder.density, TranscriptDensity::Full);
+    let e0 = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::ReadFile { path: "old.rs".into() }, true, Some("old out")),
+            MessagePart::Text { id: "p0".into(), text: "First reply.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(5_000),
+    );
+    let e1 = assistant_entry(
+        "a1",
+        vec![
+            density_tool("t1", zeron_proto::ToolCall::Exec { command: "cargo test".into() }, true, Some("ok")),
+            MessagePart::Text { id: "p1".into(), text: "Second reply.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(10_000),
+    );
+    w.input = TranscriptInput { entries: vec![e0.clone(), e1.clone()], ..Default::default() };
+    let frame = w.pass();
+
+    let g0_idx = frame.index_of(rows::row_key("a0#g0")).expect("a0#g0");
+    let g1_idx = frame.index_of(rows::row_key("a1#g0")).expect("a1#g0");
+    let d0 = frame.display(g0_idx).unwrap();
+    let d1 = frame.display(g1_idx).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(false), "older group folds under Full");
+    assert!(tool_toggles(&d0).is_empty());
+    assert_eq!(disclosure_expanded(&d1), Some(true), "latest group stays open under Full");
+    assert_eq!(tool_toggles(&d1).len(), 1);
+    assert!(!tool_toggles(&d1)[0].1, "tool detail stays closed by default under Full");
+
+    // Manual collapse of the latest group and manual expand of the older group are respected.
+    let g0_key = rows::row_key("a0#g0");
+    let g1_key = rows::row_key("a1#g0");
+    w.builder.expanded.insert(g0_key);
+    w.builder.collapsed.insert(g1_key);
+    w.builder.invalidate(g0_key);
+    w.builder.invalidate(g1_key);
+    let frame = w.pass();
+    assert_eq!(disclosure_expanded(&frame.display(frame.index_of(g0_key).unwrap()).unwrap()), Some(true));
+    assert_eq!(disclosure_expanded(&frame.display(frame.index_of(g1_key).unwrap()).unwrap()), Some(false));
+
+    // Past Density.REACH (24 entries from the end), even the latest tool group folds.
+    let mut w_reach = worker(390.0);
+    let mut entries = vec![e0];
+    for i in 0..24 {
+        entries.push(user_entry(&format!("u{i}"), &format!("Chat {i}")));
+    }
+    w_reach.input = TranscriptInput { entries, ..Default::default() };
+    let frame = w_reach.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(false), "beyond 24-entry reach, latest group folds");
+}
+
+#[test]
+fn density_expanded_opens_every_group_and_every_tool_and_thought_detail() {
+    let mut w = worker(390.0);
+    assert!(w.set_density(TranscriptDensity::Expanded));
+    let e0 = assistant_entry(
+        "a0",
+        vec![
+            MessagePart::Reasoning { id: "r0".into(), text: "First thought body".into() },
+            density_tool("t0", zeron_proto::ToolCall::Exec { command: "echo hi".into() }, true, Some("hello stdout")),
+            MessagePart::Text { id: "p0".into(), text: "Answer zero.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(4_000),
+    );
+    let e1 = assistant_entry(
+        "a1",
+        vec![
+            density_tool("t1", zeron_proto::ToolCall::ReadFile { path: "lib.rs".into() }, true, Some("fn main() {}")),
+            MessagePart::Text { id: "p1".into(), text: "Answer one.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(3_000),
+    );
+    w.input = TranscriptInput { entries: vec![e0, e1], ..Default::default() };
+    let frame = w.pass();
+
+    let g0_key = rows::row_key("a0#g0");
+    let g1_key = rows::row_key("a1#g0");
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    let d1 = frame.display(frame.index_of(g1_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(true));
+    assert_eq!(disclosure_expanded(&d1), Some(true));
+    assert_eq!(tool_toggles(&d0).len(), 2);
+    assert!(tool_toggles(&d0).iter().all(|(_, open)| *open), "thought and tool start open under Expanded");
+    assert!(d0.text.contains("First thought body"), "{}", d0.text);
+    assert!(d0.text.contains("hello stdout"), "{}", d0.text);
+    assert!(d1.text.contains("fn main() {}"), "{}", d1.text);
+
+    // Manual detail collapse (`detail_open[dkey] == false`) and group collapse are respected.
+    let tool_dkey = rows::row_key("a0#g0/t0");
+    w.builder.detail_open.insert(tool_dkey, false);
+    w.builder.invalidate(g0_key);
+    w.builder.collapsed.insert(g1_key);
+    w.builder.invalidate(g1_key);
+    let frame = w.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    let d1 = frame.display(frame.index_of(g1_key).unwrap()).unwrap();
+    assert!(!d0.text.contains("hello stdout"), "manually collapsed tool detail hides output");
+    assert!(d0.text.contains("First thought body"), "other detail stays open");
+    assert_eq!(disclosure_expanded(&d1), Some(false), "manually collapsed group stays closed");
+}
+
+#[test]
+fn density_in_progress_keeps_groups_closed_and_peeks_trailing_tool_or_thought() {
+    let mut w = worker(390.0);
+    assert!(w.set_density(TranscriptDensity::InProgress));
+
+    // Streaming trailing group: closed header, peeks latest still-running tool (t0),
+    // even when a later tool (t1) already resolved.
+    let trailing_running = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::Exec { command: "long_cmd".into() }, false, None),
+            density_tool("t1", zeron_proto::ToolCall::ReadFile { path: "done.rs".into() }, true, Some("ok")),
+        ],
+        MessageStatus::Streaming,
+        None,
+    );
+    w.input = TranscriptInput { entries: vec![trailing_running], streaming: true, working: true, ..Default::default() };
+    let frame = w.pass();
+    let g0_key = rows::row_key("a0#g0");
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(false), "groups stay closed even while streaming under InProgress");
+    assert_eq!(tool_toggles(&d0).len(), 1, "trailing closed group peeks 1 line");
+    assert!(d0.text.contains("long_cmd"), "peeks latest still-running tool: {}", d0.text);
+    assert!(!d0.text.contains("done.rs"), "does not render resolved non-peeked sibling: {}", d0.text);
+
+    // Streaming tail thought wins peek over an earlier running tool.
+    let trailing_thought = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::Exec { command: "long_cmd".into() }, false, None),
+            MessagePart::Reasoning { id: "r0".into(), text: "Thinking live now".into() },
+        ],
+        MessageStatus::Streaming,
+        None,
+    );
+    w.input = TranscriptInput { entries: vec![trailing_thought], streaming: true, working: true, ..Default::default() };
+    let frame = w.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(false));
+    assert_eq!(tool_toggles(&d0).len(), 1);
+    assert!(d0.text.contains("Thought process"), "peeks streaming tail thought: {}", d0.text);
+    assert!(!d0.text.contains("long_cmd"));
+
+    // Settled trailing group: peeks last tool in the group.
+    let settled_trailing = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::ReadFile { path: "first.rs".into() }, true, Some("1")),
+            density_tool("t1", zeron_proto::ToolCall::ReadFile { path: "last.rs".into() }, true, Some("2")),
+        ],
+        MessageStatus::Complete,
+        Some(5_000),
+    );
+    w.input = TranscriptInput { entries: vec![settled_trailing.clone()], ..Default::default() };
+    let frame = w.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(false));
+    assert_eq!(tool_toggles(&d0).len(), 1);
+    assert!(d0.text.contains("last.rs"), "settled trailing group peeks last tool: {}", d0.text);
+    assert!(!d0.text.contains("first.rs"));
+
+    // Manually expanding the trailing group shows all lines (no longer peeking).
+    w.builder.expanded.insert(g0_key);
+    w.builder.invalidate(g0_key);
+    let frame = w.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(true));
+    assert_eq!(tool_toggles(&d0).len(), 2);
+    assert!(d0.text.contains("first.rs") && d0.text.contains("last.rs"));
+
+    // Once text follows the tool group, it is no longer trailing so peek disappears.
+    w.builder.expanded.clear();
+    let with_text = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::ReadFile { path: "first.rs".into() }, true, Some("1")),
+            MessagePart::Text { id: "p0".into(), text: "All done.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(5_000),
+    );
+    w.input = TranscriptInput { entries: vec![with_text], ..Default::default() };
+    let frame = w.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&d0), Some(false));
+    assert!(tool_toggles(&d0).is_empty(), "non-trailing group must not peek");
+
+    // When a later entry follows a settled trailing-tool entry, peek also disappears.
+    w.input = TranscriptInput {
+        entries: vec![settled_trailing, user_entry("u1", "Thanks")],
+        ..Default::default()
+    };
+    let frame = w.pass();
+    let d0 = frame.display(frame.index_of(g0_key).unwrap()).unwrap();
+    assert!(tool_toggles(&d0).is_empty(), "group before another entry must not peek");
+}
+
+#[test]
+fn density_summary_folds_work_and_intermediate_text_into_single_work_row() {
+    let mut w = worker(390.0);
+    assert!(w.set_density(TranscriptDensity::Summary));
+
+    // Settled entry with intermediate text, multiple tool groups, subagent card, and trailing text.
+    let spawn = zeron_proto::ToolCall::Unknown {
+        name: "Agent".into(),
+        input: Some(serde_json::json!({ "description": "Explore crate", "prompt": "check" })),
+    };
+    let entry = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::ReadFile { path: "a.rs".into() }, true, Some("aaa")),
+            MessagePart::Text { id: "p_mid".into(), text: "Intermediate status update.".into() },
+            density_tool("s0", spawn, true, None),
+            density_tool("t1", zeron_proto::ToolCall::Exec { command: "cargo check".into() }, true, Some("ok")),
+            MessagePart::Text { id: "p_end".into(), text: "Final answer paragraph.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(72_000),
+    );
+    w.input = TranscriptInput { entries: vec![entry], ..Default::default() };
+    let frame = w.pass();
+
+    let work_key = rows::row_key("a0#work");
+    let work_idx = frame.index_of(work_key).expect("a0#work row");
+    let work_disp = frame.display(work_idx).unwrap();
+    assert_eq!(disclosure_expanded(&work_disp), Some(false), "Summary work row collapses by default");
+    assert!(work_disp.text.contains("Worked for 1m 12s"), "{}", work_disp.text);
+    assert!(tool_toggles(&work_disp).is_empty());
+
+    // Subagent card stays outside `#work`, intermediate text is folded, trailing text renders outside.
+    assert_eq!(frame.row_count(), 3, "work row + subagent card + trailing text");
+    let all_text: String = (0..frame.row_count()).map(|i| frame.display(i).unwrap().text).collect::<Vec<_>>().join("\n");
+    assert!(!all_text.contains("Intermediate status update."), "intermediate text folded: {all_text}");
+    assert!(all_text.contains("Agent"), "subagent card stays outside fold: {all_text}");
+    assert!(all_text.contains("Final answer paragraph."), "trailing text renders outside fold: {all_text}");
+
+    // Tapping `#work` expands it and shows both ordinary tools.
+    w.builder.expanded.insert(work_key);
+    w.builder.invalidate(work_key);
+    let frame = w.pass();
+    let opened = frame.display(frame.index_of(work_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&opened), Some(true));
+    assert_eq!(tool_toggles(&opened).len(), 2);
+    assert!(opened.text.contains("a.rs") && opened.text.contains("cargo check"), "{}", opened.text);
+
+    // While streaming, `#work` stays collapsed with shimmer and falls back to normal group summary;
+    // text is folded until the turn settles.
+    w.builder.expanded.clear();
+    let live_entry = assistant_entry(
+        "a1",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::ReadFile { path: "b.rs".into() }, true, Some("bbb")),
+            MessagePart::Text { id: "p0".into(), text: "Streaming draft.".into() },
+        ],
+        MessageStatus::Streaming,
+        None,
+    );
+    w.input = TranscriptInput { entries: vec![live_entry], streaming: true, working: true, ..Default::default() };
+    let frame = w.pass();
+    let live_key = rows::row_key("a1#work");
+    let live_disp = frame.display(frame.index_of(live_key).unwrap()).unwrap();
+    assert_eq!(disclosure_expanded(&live_disp), Some(false));
+    assert!(live_disp.widgets.iter().any(|w| matches!(w.kind, display::WidgetKind::Shimmer)));
+    assert!(live_disp.text.contains("Read 1 file"), "{}", live_disp.text);
+    assert_eq!(frame.row_count(), 2, "only #work and #working while streaming");
+
+    // Plain text entry with no ordinary work does not create a `#work` row.
+    let plain = assistant_entry(
+        "a2",
+        vec![MessagePart::Text { id: "p0".into(), text: "Just words.".into() }],
+        MessageStatus::Complete,
+        Some(42_000),
+    );
+    w.input = TranscriptInput { entries: vec![plain], ..Default::default() };
+    let frame = w.pass();
+    assert!(frame.index_of(rows::row_key("a2#work")).is_none());
+    assert_eq!(frame.row_count(), 1);
+}
+
+#[test]
+fn set_density_clears_manual_overrides_and_relayouts_live() {
+    let mut w = worker(390.0);
+    let entry = assistant_entry(
+        "a0",
+        vec![
+            density_tool("t0", zeron_proto::ToolCall::Exec { command: "ls".into() }, true, Some("out")),
+            MessagePart::Text { id: "p0".into(), text: "Done.".into() },
+        ],
+        MessageStatus::Complete,
+        Some(42_000),
+    );
+    w.input = TranscriptInput { entries: vec![entry], ..Default::default() };
+    let f_full = w.pass();
+    let g0_key = rows::row_key("a0#g0");
+    let v_full = f_full.placement(f_full.index_of(g0_key).unwrap()).unwrap().version;
+    assert_eq!(disclosure_expanded(&f_full.display(f_full.index_of(g0_key).unwrap()).unwrap()), Some(true));
+
+    // User manually collapses under Full.
+    w.builder.collapsed.insert(g0_key);
+    w.builder.invalidate(g0_key);
+    let f_collapsed = w.pass();
+    assert_eq!(disclosure_expanded(&f_collapsed.display(f_collapsed.index_of(g0_key).unwrap()).unwrap()), Some(false));
+
+    // No-op when unchanged.
+    assert!(!w.set_density(TranscriptDensity::Full));
+
+    // Switching to Expanded clears the manual collapse so the group and its tool detail open immediately.
+    assert!(w.set_density(TranscriptDensity::Expanded));
+    let f_exp = w.pass();
+    let exp_idx = f_exp.index_of(g0_key).unwrap();
+    assert_ne!(f_exp.placement(exp_idx).unwrap().version, v_full);
+    let exp_disp = f_exp.display(exp_idx).unwrap();
+    assert_eq!(disclosure_expanded(&exp_disp), Some(true));
+    assert!(exp_disp.text.contains("out"), "{}", exp_disp.text);
+
+    // Switching to Summary collapses into `#work` with "Worked for 42s".
+    assert!(w.set_density(TranscriptDensity::Summary));
+    let f_sum = w.pass();
+    let sum_disp = f_sum.display(f_sum.index_of(rows::row_key("a0#work")).unwrap()).unwrap();
+    assert!(sum_disp.text.contains("Worked for 42s"), "{}", sum_disp.text);
+}
+
+#[test]
+fn webhook_lines_render_cleanly_under_all_four_density_modes() {
+    let webhook_text = zeron_proto::webhooks::webhook_message("GitHub Deploys", "ch-gh", "Deploy succeeded.");
+    let webhook_key = rows::row_key("u0#u");
+    let entries = vec![
+        user_entry("u0", &webhook_text),
+        assistant_entry(
+            "a0",
+            vec![
+                density_tool("t0", zeron_proto::ToolCall::Exec { command: "verify".into() }, true, Some("deployed")),
+                MessagePart::Text { id: "p0".into(), text: "Acknowledged deploy.".into() },
+            ],
+            MessageStatus::Complete,
+            Some(15_000),
+        ),
+    ];
+
+    for density in [
+        TranscriptDensity::Summary,
+        TranscriptDensity::InProgress,
+        TranscriptDensity::Full,
+        TranscriptDensity::Expanded,
+    ] {
+        let mut w = worker(390.0);
+        w.builder.density = density;
+        w.input = TranscriptInput { entries: entries.clone(), ..Default::default() };
+
+        // Folded webhook line stays clean under every density mode.
+        let folded = w.pass();
+        let idx = folded.index_of(webhook_key).expect("webhook row present");
+        let d = folded.display(idx).unwrap();
+        assert!(d.text.starts_with("Webhook from \u{2060} GitHub Deploys"), "{density:?}: {}", d.text);
+        assert!(!d.text.contains("Deploy succeeded."), "{density:?}: {}", d.text);
+        assert!(d.boxes.iter().all(|b| b.color != display::ColorRole::UserBubble), "{density:?}");
+        assert_eq!(disclosure_expanded(&d), Some(false), "{density:?}");
+
+        // Expanding reveals the body without the routing header or channel id.
+        w.builder.expanded.insert(webhook_key);
+        w.builder.invalidate(webhook_key);
+        let expanded = w.pass();
+        let d = expanded.display(expanded.index_of(webhook_key).unwrap()).unwrap();
+        assert!(d.text.starts_with("Webhook from \u{2060} GitHub Deploys"), "{density:?}: {}", d.text);
+        assert!(d.text.contains("Deploy succeeded."), "{density:?}: {}", d.text);
+        assert!(!d.text.contains("ch-gh"), "{density:?}: {}", d.text);
+        assert!(
+            d.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == "bolt")),
+            "{density:?}"
+        );
+
+        // Assistant turn still follows the selected density mode alongside the webhook row.
+        match density {
+            TranscriptDensity::Summary => {
+                let work = expanded.display(expanded.index_of(rows::row_key("a0#work")).unwrap()).unwrap();
+                assert_eq!(disclosure_expanded(&work), Some(false));
+                assert!(work.text.contains("Worked for 15s"), "{}", work.text);
+            }
+            TranscriptDensity::InProgress => {
+                let g0 = expanded.display(expanded.index_of(rows::row_key("a0#g0")).unwrap()).unwrap();
+                assert_eq!(disclosure_expanded(&g0), Some(false));
+            }
+            TranscriptDensity::Full => {
+                let g0 = expanded.display(expanded.index_of(rows::row_key("a0#g0")).unwrap()).unwrap();
+                assert_eq!(disclosure_expanded(&g0), Some(true));
+                assert!(!g0.text.contains("deployed"), "{}", g0.text);
+            }
+            TranscriptDensity::Expanded => {
+                let g0 = expanded.display(expanded.index_of(rows::row_key("a0#g0")).unwrap()).unwrap();
+                assert_eq!(disclosure_expanded(&g0), Some(true));
+                assert!(g0.text.contains("deployed"), "{}", g0.text);
+            }
+        }
+    }
+}
+
+
+

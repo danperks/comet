@@ -94,11 +94,13 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     private var visuals: [String: VisualView] = [:]
     private var memoryObserver: NSObjectProtocol?
     private var mathObserver: NSObjectProtocol?
+    private var densityObserver: NSObjectProtocol?
     private var lifecycleObservers: [NSObjectProtocol] = []
 
     deinit {
         if let memoryObserver { NotificationCenter.default.removeObserver(memoryObserver) }
         if let mathObserver { NotificationCenter.default.removeObserver(mathObserver) }
+        if let densityObserver { NotificationCenter.default.removeObserver(densityObserver) }
         lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
     }
     private var cacheOrder: [ModelKey] = []
@@ -330,6 +332,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
         mathObserver = NotificationCenter.default.addObserver(forName: MathSettings.didChange, object: nil, queue: .main) { [weak self] _ in
             guard let self else { return }
             MathSettings.apply(to: self.engine)
+        }
+        TranscriptDensitySettings.apply(to: engine)
+        densityObserver = NotificationCenter.default.addObserver(forName: TranscriptDensitySettings.didChange, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            TranscriptDensitySettings.apply(to: self.engine)
         }
         let center = NotificationCenter.default
         lifecycleObservers = [

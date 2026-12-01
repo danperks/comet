@@ -236,6 +236,7 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             Row(id: "appearance:1", title: "Light", symbol: "sun.max", accessory: .check(style == 1)),
             Row(id: "appearance:2", title: "Dark", symbol: "moon", accessory: .check(style == 2)),
             Row(id: "sessionList", title: "Session List", subtitle: "Organize, sort and what each row shows", symbol: "list.bullet.rectangle"),
+            Row(id: "transcriptDensity", title: "Tool Calls & Thinking", subtitle: TranscriptDensitySettings.label(app.transcriptDensity), symbol: "wrench.and.screwdriver"),
         ])
         // Only where iOS lets this app change its icon.
         if UIApplication.shared.supportsAlternateIcons {
@@ -290,6 +291,7 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         case "billing":
             navigationController?.pushViewController(BillingViewController(app: app), animated: true)
         case "sessionList": navigationController?.pushViewController(SessionListSettingsViewController(app: app), animated: true)
+        case "transcriptDensity": navigationController?.pushViewController(TranscriptDensitySettingsViewController(app: app), animated: true)
         case let id where id.hasPrefix("appearance:"):
             let style = Int(id.dropFirst(11)) ?? 0
             UserDefaults.standard.set(style, forKey: "appearance")
