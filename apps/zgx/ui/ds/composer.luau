@@ -2803,6 +2803,7 @@ return ui.component(function(props: Props): Node
 			on_open_task = props.on_open_task,
 			on_answer_task = props.on_answer_task,
 			open = props.tray,
+			key = props.draft_key,
 			narrow = narrow,
 			aside = props.aside,
 			alerts = alerts,

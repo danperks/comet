@@ -410,8 +410,6 @@ end
 -- the steered prompt's y (`q1`) from the frame it joins in, and the lowest
 -- `watch` (an earlier prompt, by its id) stood meanwhile.
 local function steer(app: any, watch: string?): ({ number }, number?)
-	app:click('role:button "Open Queued"')
-	settle(app)
 	app:hover('role:listitem "1. Queued words"')
 	settle(app)
 	local lowest: number? = if watch then y_of_id(app, watch) else nil

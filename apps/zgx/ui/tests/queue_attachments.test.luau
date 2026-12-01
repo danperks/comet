@@ -18,9 +18,6 @@ local FILES = "files=/host/uploads/9e97a72f-shot.png@host,/host/uploads/ea958e1e
 local function editing(app: any): any
 	app:command("queue_with_files")
 	settle(app)
-	-- (The queue waits in the pill, folded, until opened.)
-	app:click('role:button "Open Queued"')
-	settle(app)
 	app:hover('role:listitem "1. Queued with files"')
 	settle(app)
 	app:click('role:button "Edit"')
@@ -106,8 +103,6 @@ test("a queued message that doesn't go when steered says so", function()
 	app:command("queue_one")
 	settle(app)
 	app:command("steer_fails")
-	app:click('role:button "Open Queued"')
-	settle(app)
 	app:hover('role:listitem "1. Queued words"')
 	settle(app)
 	app:click('role:button "Steer"')
@@ -135,8 +130,6 @@ test("an agent that reads only between turns offers Send now, not a Steer it wou
 		s.steers = false
 		return s
 	end)())
-	settle(app)
-	app:click('role:button "Open Queued"')
 	settle(app)
 	app:hover('role:listitem "1. Queued words"')
 	settle(app)

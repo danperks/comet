@@ -11,8 +11,9 @@
 -- tab. A tab opens its rows under the header, a click on the open one (or
 -- the chevron) folds them; folded, the header alone is as tall as the
 -- pill's own line. A tab whose work is done folds itself (the plan once
--- every step is done and the turn is idle). A queue or plan that arrives
--- while nothing is open, opens; what is running stays folded.
+-- every step is done and the turn is idle). A queue with items opens by
+-- default while nothing else is open, unless folded for the current
+-- non-empty queue; other trays stay folded until opened.
 --
 --   Dock { queue = queued, todos = plan, tasks = running, open = tab, … }
 --
@@ -172,6 +173,9 @@ export type Props = {
 	on_answer_task: ((task: string, answer: string) -> ())?,
 	-- Which tray is open; the dock keeps its own when not given.
 	open: State<Tray?>?,
+	-- Whose trays these are (a composer reused across chats: the chat id), so
+	-- folding the queue stays with that chat and resets when switching chats.
+	key: (() -> any)?,
 	-- Short of room: rows lose their thumbnails, actions become glyphs.
 	narrow: (() -> boolean)?,
 	-- What to know about the chat, each in its tone's colours; its action,
@@ -363,7 +367,7 @@ M.PILL_H, M.PILL_GAP = PILL_H, 6
 -- each thing waiting its glyph and count, a tap opening it. Open, the
 -- composer's own top: a header of tabs (one alone reads as a title), the
 -- open tab's rows, a rule, then the pill. Returns the top, then the pill.
-local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: number }, narrow: () -> boolean, aside: (() -> number?)?, on_pill_width: ((w: number?) -> ())?): (Node, Node)
+local function deck(tabs: { Tab }, open: State<Tray?>, set_open: (Tray?) -> (), geometry: { [string]: number }, narrow: () -> boolean, aside: (() -> number?)?, on_pill_width: ((w: number?) -> ())?): (Node, Node)
 	local inset, tab_h, gap = geometry.inset, geometry.tab, geometry.tab_gap
 	local function present(): { Tab }
 		local out: { Tab } = {}
@@ -462,7 +466,7 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 						end,
 					},
 					on_click = function()
-						open:set(if open:peek() == id then nil else id)
+						set_open(if open:peek() == id then nil else id)
 					end,
 					ui.div {
 						w = 18,
@@ -554,7 +558,7 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 		h_full = true,
 		cursor = "pointer",
 		on_click = function()
-			open:set(nil)
+			set_open(nil)
 		end,
 	}
 	-- At the header's end: what the tab it stands for adds (Stop all, the
@@ -584,7 +588,7 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 		active = { bg = "$pressed", color = "$text.secondary" },
 		focus = control.ring,
 		on_click = function()
-			open:set(nil)
+			set_open(nil)
 		end,
 		Icon { name = "alt-arrow-down", size = 14 },
 	}
@@ -702,7 +706,7 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 					return locale.s("ds.composer_dock.open", { title = locale.s(title_key()) })
 				end,
 				on_click = function()
-					open:set(id)
+					set_open(id)
 				end,
 				-- (Something wrong: on its tone's wash, under the touch's.)
 				if tone
@@ -760,7 +764,7 @@ local function deck(tabs: { Tab }, open: State<Tray?>, geometry: { [string]: num
 			focus = control.ring,
 			label = locale.t("ds.composer_dock.open_all"),
 			on_click = function()
-				open:set(current())
+				set_open(current())
 			end,
 			Icon { name = "alt-arrow-up", size = 14 },
 		})
@@ -1697,7 +1701,7 @@ local function finished_row(count: () -> number, open: () -> boolean, on_click: 
 	}
 end
 
-local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }, () -> boolean)
+local function build(props: Props): ({ Tab }, State<Tray?>, (Tray?) -> (), { [string]: number }, () -> boolean)
 	local geometry = {
 		inset = n("zeron.composer.deck.inset", 10),
 		tab = n("zeron.composer.deck.tab", 30),
@@ -1717,6 +1721,9 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 	local function has_queue(): boolean
 		return props.queue ~= nil and #props.queue:get() > 0
 	end
+	local function has_queue_peek(): boolean
+		return props.queue ~= nil and #props.queue:peek() > 0
+	end
 	local function has_todos(): boolean
 		return props.todos ~= nil and #props.todos:get() > 0
 	end
@@ -1731,9 +1738,10 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		-- (Its tab not made yet: as it was.)
 		return props.tasks ~= nil
 	end
-	-- A tray arriving while none is open, opens; one gone while open,
-	-- closes; the plan folds itself once every step is done and the turn
-	-- rests.
+	-- A tray gone while open closes; the plan folds itself once every step is
+	-- done and the turn rests; the queue opens by default while it has items
+	-- and nothing else is open, unless the person folded it for the current
+	-- non-empty queue (or chat).
 	local function all_done(): boolean
 		if not props.todos then
 			return false
@@ -1745,20 +1753,51 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		end
 		return true
 	end
+	local queue_folded = false
+	local was_key: any = nil
+	local key_seen = false
+	local function set_open(next: Tray?)
+		if next == nil then
+			if has_queue_peek() then
+				queue_folded = true
+			end
+		elseif next == "queue" then
+			queue_folded = false
+		end
+		open:set(next)
+	end
 	ui.effect(function()
+		if props.key then
+			local ctx = props.key()
+			if key_seen and ctx ~= was_key then
+				queue_folded = false
+			end
+			was_key = ctx
+			key_seen = true
+		end
+		local queued = has_queue()
+		if not queued then
+			queue_folded = false
+		end
 		local now = open:get()
-		if now == "queue" and not has_queue() then
-			open:set(nil)
+		local closing = false
+		if now == "queue" and not queued then
+			closing = true
 		elseif now == "todos" and (not has_todos() or (all_done() and not live())) then
-			open:set(nil)
+			closing = true
 		elseif (now == "tasks" or now == "agents") and not has(now) then
-			open:set(nil)
+			closing = true
 		elseif now == "alerts" and (props.alerts == nil or not loud_in(props.alerts:get())) then
-			open:set(nil)
+			closing = true
+		end
+		local next_open = if closing then nil else now
+		if next_open == nil and queued and not queue_folded then
+			next_open = "queue"
+		end
+		if next_open ~= now then
+			open:set(next_open)
 		end
 	end)
-	-- Nothing opens itself: what arrives shows in the folded pill, and the
-	-- person opens it if they want it.
 
 	local tabs: { Tab } = {}
 
@@ -2256,14 +2295,14 @@ local function build(props: Props): ({ Tab }, State<Tray?>, { [string]: number }
 		})
 	end
 
-	return tabs, open, geometry, narrow
+	return tabs, open, set_open, geometry, narrow
 end
 
 -- The deck's two parts, for the composer: its top (inside the frame, over
 -- the pill), and the folded pill (floating over the conversation).
 function M.parts(props: Props): (Node, Node)
-	local tabs, open, geometry, narrow = build(props)
-	return deck(tabs, open, geometry, narrow, props.aside, props.on_pill_width)
+	local tabs, open, set_open, geometry, narrow = build(props)
+	return deck(tabs, open, set_open, geometry, narrow, props.aside, props.on_pill_width)
 end
 
 -- The deck alone (a fixture's): the pill over the top.
