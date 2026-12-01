@@ -20,7 +20,8 @@ final class RunningSubagentsTests: XCTestCase {
             reasoning: nil, branch: nil, cwd: nil, indicator: indicator, hostIndicator: indicator,
             workingSinceMs: since, lastActivityMs: since ?? 0, timeLabel: "now", createdAtMs: 0,
             unseen: false, archived: archived, pinned: false, sectionId: nil, pullRequest: nil,
-            sendState: nil, parentChatId: "parent", roomGen: 2,
+            sendState: nil, parentChatId: "parent", delegated: false, waitingOn: [],
+            waitingSinceMs: nil, childAsks: false, roomGen: 2,
             sleepUntilMs: nil, wokeAtMs: nil, waitsOnProcess: false
         )
     }
