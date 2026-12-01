@@ -319,7 +319,7 @@ tar -czf "$OUT/$MAC_TAR" -C "$(dirname "$APP")" Zeron.app
 
 log "syncing source to $HOST:$SRC"
 rsync -az --delete \
-  --exclude '/target/' --exclude '/.git/' --exclude 'node_modules/' \
+  --exclude '/target/' --exclude '/apps/zgx/target/' --exclude '/.git/' --exclude 'node_modules/' \
   --exclude '/apps/ios/' --exclude '.DS_Store' \
   "$ROOT/" "$HOST:$SRC/"
 
