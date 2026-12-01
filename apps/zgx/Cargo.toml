@@ -205,6 +205,17 @@ accesskit_atspi_common = { git = "https://github.com/zeronsh/zgx", rev = "b9e744
 accesskit_unix = { git = "https://github.com/zeronsh/zgx", rev = "b9e744dddf5f05affba571f0c69aa579c34e1e3a" }
 accesskit_windows = { git = "https://github.com/zeronsh/zgx", rev = "b9e744dddf5f05affba571f0c69aa579c34e1e3a" }
 
+# Forge patch: skip synthetic ellipsis glyphs in zgx-text ShapedText carets/ranges/hit_test
+# (upstream PR https://github.com/zeronsh/zgx/pull/2554).
+# All five direct zgx dependencies must share the patched git source so Cargo resolves
+# one copy of the zgx workspace (including zgx-text and zgx-cosmic-text).
+[patch."https://github.com/zeronsh/zgx"]
+zgx = { git = "https://github.com/danperks/zgx", rev = "01e4a8c8bf9f7f7ba7704ad43251eeb55e6f7cad" }
+zgx-desktop = { git = "https://github.com/danperks/zgx", rev = "01e4a8c8bf9f7f7ba7704ad43251eeb55e6f7cad" }
+zgx-script = { git = "https://github.com/danperks/zgx", rev = "01e4a8c8bf9f7f7ba7704ad43251eeb55e6f7cad" }
+zgx-gpu = { git = "https://github.com/danperks/zgx", rev = "01e4a8c8bf9f7f7ba7704ad43251eeb55e6f7cad" }
+zgx-run = { git = "https://github.com/danperks/zgx", rev = "01e4a8c8bf9f7f7ba7704ad43251eeb55e6f7cad" }
+
 # zgx is slow unoptimized (its own setting): optimize dependencies, keep
 # this crate quick to build.
 [profile.dev.package."*"]
