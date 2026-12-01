@@ -109,7 +109,7 @@ pub(crate) struct ClientInner {
     /// Loopback SOCKS5 proxy for proxied browsing (started on demand).
     pub(crate) browser_proxy: Mutex<Option<crate::browser_proxy::BrowserProxyHandle>>,
     /// When the app last went to the background.
-    backgrounded_at: Mutex<Option<std::time::Instant>>,
+    pub(crate) backgrounded_at: Mutex<Option<std::time::Instant>>,
     /// Timer ticks so far (see `REDERIVE_TICKS`).
     ticks: AtomicU64,
 }
@@ -2131,6 +2131,7 @@ impl Client {
             // Suspended this long, the OS has likely cut its sockets without saying.
             // Whoever's looking at a chat shouldn't wait out a probe to find that out.
             if away >= SUSPENSION_CUTS_SOCKETS {
+                live.relay.close_links();
                 for core in self.inner.cores() {
                     if core.view_attached()
                         && let Some(room) = core.room()

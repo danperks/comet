@@ -1454,6 +1454,21 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn scoped_subscription_closes_when_its_client_is_dropped() {
+        let client = memory_client(Arc::new(TestService));
+        let mut sub = client
+            .subscribe_scoped("Never", serde_json::Value::Null)
+            .await
+            .unwrap();
+        drop(client);
+        let end = tokio::time::timeout(std::time::Duration::from_secs(1), sub.recv()).await;
+        assert_eq!(
+            end.expect("subscription left open after its client dropped"),
+            None
+        );
+    }
+
+    #[tokio::test]
     async fn unary_null_reply_resolves_the_call() {
         let client = memory_client(Arc::new(TestService));
         let reply = tokio::time::timeout(

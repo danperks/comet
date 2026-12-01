@@ -35,13 +35,13 @@ enum AgentSleep {
     static let watchMethod = "WatchSleeps"
     static let wakeMethod = "WakeNow"
 
-    /// The Agents-row subline. Needs you, a live turn, an error, and an
-    /// unseen reply keep their own wording; Idle and Paused become the
-    /// sleep countdown when the host lists one.
+    /// The Agents-row subline. Needs you, a live turn, and an error keep their
+    /// own wording; Idle, Paused, and Unread become the sleep countdown when
+    /// the host lists one (the bold title still carries the unread mark).
     static func rowLine(status: AgentStatusKind, sleepLabel: String?) -> String? {
         switch status {
-        case .needsYou, .working, .errored, .unread: return nil
-        case .paused, .idle: return sleepLabel.flatMap { $0.isEmpty ? nil : $0 }
+        case .needsYou, .working, .errored: return nil
+        case .paused, .idle, .unread: return sleepLabel.flatMap { $0.isEmpty ? nil : $0 }
         }
     }
 

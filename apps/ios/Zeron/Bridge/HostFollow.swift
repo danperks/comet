@@ -9,59 +9,109 @@ import UIKit
 
 @MainActor
 final class HostFollow<Item: Decodable & Sendable> {
-    private let method: String
-    private let params: [String: Any]
-    private let relay: () -> HostRelay?
+    private let openStream: () async throws -> AsyncThrowingStream<Item, Error>?
     private let onItem: (Item) -> Void
     private let onGone: () -> Void
     private var task: Task<Void, Never>?
+    private var attempt = 0
+    private var backoffSleep: Task<Void, Never>?
+    private var retryImmediately = false
 
     /// `relay` is asked afresh on every (re)open, so a chat whose host
     /// changed follows it. `onGone` runs whenever the stream ends, before the
     /// retry wait: what it showed is no longer known to be current.
     /// Capture owners weakly in the closures; the follow holds them.
-    init(method: String, params: [String: Any] = [:], relay: @escaping () -> HostRelay?,
+    convenience init(method: String, params: [String: Any] = [:], relay: @escaping () -> HostRelay?,
+                     onItem: @escaping (Item) -> Void, onGone: @escaping () -> Void) {
+        self.init(
+            openStream: {
+                guard let relay = relay() else { return nil }
+                return try await relay.stream(method: method, params: params)
+            },
+            onItem: onItem,
+            onGone: onGone
+        )
+    }
+
+    init(openStream: @escaping () async throws -> AsyncThrowingStream<Item, Error>?,
          onItem: @escaping (Item) -> Void, onGone: @escaping () -> Void) {
-        self.method = method
-        self.params = params
-        self.relay = relay
+        self.openStream = openStream
         self.onItem = onItem
         self.onGone = onGone
     }
 
-    deinit { task?.cancel() }
+    deinit {
+        backoffSleep?.cancel()
+        task?.cancel()
+    }
 
     var isRunning: Bool { task != nil }
 
     func start() {
         guard task == nil else { return }
-        let method = method, params = params, relay = relay, onItem = onItem, onGone = onGone
-        task = Task { @MainActor in
-            var attempt = 0
-            while !Task.isCancelled {
-                var failure: Error?
-                if let relay = relay() {
-                    do {
-                        let items: AsyncThrowingStream<Item, Error> = try await relay.stream(method: method, params: params)
-                        for try await item in items {
-                            attempt = 0
-                            onItem(item)
-                        }
-                    } catch {
-                        failure = error
-                    }
-                }
-                if Task.isCancelled { return }
-                onGone()
-                attempt += 1
-                try? await Task.sleep(for: Self.retryDelay(after: failure, attempt: attempt))
-            }
+        attempt = 0
+        retryImmediately = false
+        task = Task { @MainActor [weak self] in
+            await self?.run()
+        }
+    }
+
+    /// Wake immediately out of any retry backoff (e.g. returning to the
+    /// foreground or pull-to-refresh) and reset the retry curve. If called
+    /// while a stale stream is closing, skip the first retry wait as well.
+    func retryNow() {
+        guard task != nil else { return }
+        attempt = 0
+        if let sleep = backoffSleep {
+            sleep.cancel()
+        } else {
+            retryImmediately = true
         }
     }
 
     func stop() {
+        backoffSleep?.cancel()
+        backoffSleep = nil
         task?.cancel()
         task = nil
+        attempt = 0
+        retryImmediately = false
+    }
+
+    private func run() async {
+        while !Task.isCancelled {
+            retryImmediately = false
+            var failure: Error?
+            do {
+                if let items = try await openStream() {
+                    for try await item in items {
+                        attempt = 0
+                        retryImmediately = false
+                        onItem(item)
+                    }
+                }
+            } catch {
+                failure = error
+            }
+            if Task.isCancelled { return }
+            onGone()
+            if retryImmediately {
+                retryImmediately = false
+                attempt = 0
+                continue
+            }
+            attempt += 1
+            let delay = Self.retryDelay(after: failure, attempt: attempt)
+            let sleep = Task<Void, Never> { _ = try? await Task.sleep(for: delay) }
+            backoffSleep = sleep
+            await withTaskCancellationHandler {
+                await sleep.value
+            } onCancel: {
+                sleep.cancel()
+            }
+            if Task.isCancelled { return }
+            if backoffSleep == sleep { backoffSleep = nil }
+        }
     }
 
     nonisolated static func retryDelay(after error: Error?, attempt: Int) -> Duration {

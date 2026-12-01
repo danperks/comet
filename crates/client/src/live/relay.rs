@@ -128,6 +128,12 @@ impl Relay {
         self.links.close_all();
     }
 
+    /// Close every cached host link without stopping watches (foreground return
+    /// after OS suspension may have silently severed long-lived stream sockets).
+    pub(crate) fn close_links(&self) {
+        self.links.close_all();
+    }
+
     pub(crate) fn shutdown(&self) {
         self.links.disconnect_all();
         for (_, token) in lock(&self.watches).drain() {

@@ -122,24 +122,7 @@ impl RpcClient {
                 }
             }
             // Connection closed: fail everything still pending.
-            let drained: Vec<Pending> = {
-                let mut pending = reader_shared.lock();
-                pending.drain().map(|(_, p)| p).collect()
-            };
-            for entry in drained {
-                match entry {
-                    Pending::Call(tx) => {
-                        let _ = tx.send(Err(RpcError::Closed));
-                    }
-                    Pending::CheckedStream {
-                        ready: Some(ready), ..
-                    } => {
-                        let _ = ready.send(Err(RpcError::Closed));
-                    }
-                    Pending::Stream { .. } | Pending::CheckedStream { ready: None, .. } => {}
-                }
-                // Stream item receivers end by sender drop.
-            }
+            fail_pending(&reader_shared);
             let _ = closed_tx.send(true);
         });
         Self {
@@ -341,6 +324,28 @@ impl RpcClient {
 impl Drop for RpcClient {
     fn drop(&mut self) {
         self.reader.abort();
+        // Aborting `reader` skips its EOF drain; open `RpcSubscription`s still
+        // hold `Arc<Shared>`, so drain here to drop their `items_tx` senders
+        // and fail any pending calls immediately.
+        fail_pending(&self.shared);
+    }
+}
+
+fn fail_pending(shared: &Shared) {
+    let drained: Vec<Pending> = shared.lock().drain().map(|(_, p)| p).collect();
+    for entry in drained {
+        match entry {
+            Pending::Call(tx) => {
+                let _ = tx.send(Err(RpcError::Closed));
+            }
+            Pending::CheckedStream {
+                ready: Some(ready), ..
+            } => {
+                let _ = ready.send(Err(RpcError::Closed));
+            }
+            Pending::Stream { .. } | Pending::CheckedStream { ready: None, .. } => {}
+        }
+        // Stream item receivers end by sender drop.
     }
 }
 

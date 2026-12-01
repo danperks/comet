@@ -134,23 +134,28 @@ final class SessionCell: UICollectionViewListCell {
     }
 
     /// Desktop precedence: a failed send beats everything; then the live
-    /// state; unseen-and-finished reads "Done"; otherwise the time. A chat
-    /// that would read idle while its agent sleeps shows the moon and when it
-    /// wakes instead (an Agent row's rule: `AgentSleep.rowLine`).
+    /// state; then an active agent sleep (even if the last reply is unseen —
+    /// the bold title still marks unreadness); then unseen-and-finished reads
+    /// "Done"; otherwise the time.
     static func corner(_ vm: SessionRowVM) -> (word: String, color: UIColor, glyph: StatusGlyph.Kind)? {
-        if let state = stateCorner(vm) { return state }
-        return vm.agentSleep.map { ($0.corner, Palette.secondary, .symbol("moon", Palette.secondary)) }
+        if let state = liveCorner(vm) { return state }
+        if let sleep = vm.agentSleep {
+            return (sleep.corner, Palette.secondary, .symbol("moon", Palette.secondary))
+        }
+        if vm.status == .completed && vm.unseen {
+            return ("Done", StatusTone.done, .check(StatusTone.done))
+        }
+        return nil
     }
 
-    private static func stateCorner(_ vm: SessionRowVM) -> (word: String, color: UIColor, glyph: StatusGlyph.Kind)? {
+    private static func liveCorner(_ vm: SessionRowVM) -> (word: String, color: UIColor, glyph: StatusGlyph.Kind)? {
         if vm.sendFailed { return ("Failed", Palette.danger, .dot(Palette.danger)) }
         switch vm.status {
         case .working: return ("Working", StatusTone.working, .spinner)
         case .awaiting: return ("Input", StatusTone.input, .dot(StatusTone.input))
         case .errored: return ("Failed", StatusTone.failed, .dot(StatusTone.failed))
-        case .completed: return vm.unseen ? ("Done", StatusTone.done, .check(StatusTone.done)) : nil
         case .woke: return ("Woke", StatusTone.input, .symbol("alarm", StatusTone.input))
-        case .idle: return nil
+        case .completed, .idle: return nil
         }
     }
 
@@ -215,7 +220,7 @@ final class SessionCell: UICollectionViewListCell {
         more.textColor = StatusTone.time
         let corner = Self.corner(vm)
         // The corner is its agent's sleep (nothing livelier to say).
-        let asleep = Self.stateCorner(vm) == nil ? vm.agentSleep : nil
+        let asleep = Self.liveCorner(vm) == nil ? vm.agentSleep : nil
         if let corner, look.statusDot {
             // Status dot: the glyph beside the time, without the word. Asleep,
             // the time beside the moon is when it wakes, not when it last moved.

@@ -456,6 +456,7 @@ final class AppModel {
     func willEnterForeground() {
         endDeliveryBackgroundTask()
         client?.onForeground()
+        MainActor.assumeIsolated { sleeps.willEnterForeground() }
         refreshWorkspace()
     }
 
@@ -480,6 +481,7 @@ final class AppModel {
             finish()
         }
         client?.onForeground()
+        MainActor.assumeIsolated { sleeps.willEnterForeground() }
         refreshWorkspace()
         DispatchQueue.main.asyncAfter(deadline: .now() + maximum) {
             finish()

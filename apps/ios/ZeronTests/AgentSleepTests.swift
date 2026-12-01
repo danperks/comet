@@ -25,15 +25,21 @@ final class AgentSleepTests: XCTestCase {
         XCTAssertNil(AgentSleep.record(for: "chat-3", in: frame))
     }
 
-    /// Agent rows use the banner's countdown. A question still reads Needs you.
+    /// Agent rows use the banner's countdown for idle, paused, and unread
+    /// (sleeping agents leave an unread status reply). Needs you, a live turn,
+    /// and errors still take precedence.
     func testAnAgentRowPrefersNeedsYouOverSleep() {
         let sleep = "Sleeping · wakes in 5 minutes"
         XCTAssertEqual(AgentSleep.rowLine(status: .idle, sleepLabel: sleep), sleep)
         XCTAssertEqual(AgentSleep.rowLine(status: .paused, sleepLabel: "Waking up…"), "Waking up…")
+        XCTAssertEqual(AgentSleep.rowLine(status: .unread, sleepLabel: sleep), sleep)
         XCTAssertNil(AgentSleep.rowLine(status: .needsYou, sleepLabel: sleep))
         XCTAssertNil(AgentSleep.rowLine(status: .working, sleepLabel: sleep))
+        XCTAssertNil(AgentSleep.rowLine(status: .errored, sleepLabel: sleep))
         XCTAssertNil(AgentSleep.rowLine(status: .idle, sleepLabel: nil))
         XCTAssertNil(AgentSleep.rowLine(status: .idle, sleepLabel: ""))
+        XCTAssertNil(AgentSleep.rowLine(status: .unread, sleepLabel: nil))
+        XCTAssertNil(AgentSleep.rowLine(status: .unread, sleepLabel: ""))
     }
 
     // MARK: Home rows
@@ -64,8 +70,9 @@ final class AgentSleepTests: XCTestCase {
         XCTAssertEqual(AgentSleep.rowLabel(remainingMs: -5), "Waking up…")
     }
 
-    /// A sleeping chat stops looking idle: the moon and when it wakes. A
-    /// live turn and an unseen reply keep the corner, as on an Agent row.
+    /// A sleeping chat shows the moon and when it wakes, even when its final
+    /// reply is unseen (the bold title still marks unreadness). Live states,
+    /// errors, failed sends, and Woke still take precedence over sleep.
     func testASleepingChatRowShowsTheMoonInsteadOfLookingIdle() {
         XCTAssertNil(SessionCell.corner(row("a")))
         var asleep = row("a")
@@ -77,12 +84,34 @@ final class AgentSleepTests: XCTestCase {
         var seen = row("a", .completed)
         seen.agentSleep = asleep.agentSleep
         XCTAssertEqual(SessionCell.corner(seen)?.word, "Wakes in 2h")
+
+        var unseen = row("a", .completed, unseen: true)
+        XCTAssertEqual(SessionCell.corner(unseen)?.word, "Done")
+        unseen.agentSleep = asleep.agentSleep
+        let unseenCorner = SessionCell.corner(unseen)
+        XCTAssertEqual(unseenCorner?.word, "Wakes in 2h")
+        XCTAssertEqual(unseenCorner?.glyph, .symbol("moon", Palette.secondary))
+
         var working = row("a", .working)
         working.agentSleep = asleep.agentSleep
         XCTAssertEqual(SessionCell.corner(working)?.word, "Working")
-        var unseen = row("a", .completed, unseen: true)
-        unseen.agentSleep = asleep.agentSleep
-        XCTAssertEqual(SessionCell.corner(unseen)?.word, "Done")
+
+        var awaiting = row("a", .awaiting)
+        awaiting.agentSleep = asleep.agentSleep
+        XCTAssertEqual(SessionCell.corner(awaiting)?.word, "Input")
+
+        var errored = row("a", .errored)
+        errored.agentSleep = asleep.agentSleep
+        XCTAssertEqual(SessionCell.corner(errored)?.word, "Failed")
+
+        var woke = row("a", .woke)
+        woke.agentSleep = asleep.agentSleep
+        XCTAssertEqual(SessionCell.corner(woke)?.word, "Woke")
+
+        var sendFailed = row("a", .completed, unseen: true)
+        sendFailed.sendFailed = true
+        sendFailed.agentSleep = asleep.agentSleep
+        XCTAssertEqual(SessionCell.corner(sendFailed)?.word, "Failed")
     }
 
     // MARK: The directory

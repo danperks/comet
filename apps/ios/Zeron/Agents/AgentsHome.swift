@@ -161,7 +161,7 @@ final class AgentCell: UICollectionViewListCell {
         case .needsYou: Palette.accent
         case .errored: Palette.danger
         case .working: Palette.secondary
-        case .unread: StatusTone.done
+        case .unread: vm.sleeping ? Palette.secondary : StatusTone.done
         case .paused, .idle: vm.sleeping ? Palette.secondary : Palette.tertiary
         }
         let text = NSMutableAttributedString(string: vm.statusLabel, attributes: [.font: Fonts.ui(.sansMedium, TypeScale.size(13.5)), .foregroundColor: tone])

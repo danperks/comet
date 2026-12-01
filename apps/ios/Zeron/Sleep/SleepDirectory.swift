@@ -132,6 +132,12 @@ final class SleepDirectory {
         sync()
     }
 
+    /// Foreground / refresh: wake every followed host out of retry backoff so
+    /// sleeps reappear right away instead of waiting out the delay.
+    func willEnterForeground() {
+        for follow in follows.values { follow.retryNow() }
+    }
+
     /// One follow per wanted host. A host nobody wants any more is let go and
     /// what it listed is forgotten: nothing is watching for its wake. That
     /// is told on the next turn, not from inside the caller's own `follow`

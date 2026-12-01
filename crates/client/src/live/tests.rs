@@ -515,3 +515,114 @@ async fn background_closes_every_socket_and_foreground_reconnects_one_then_catch
     assert!(reopened.snapshot().entry("chat-other-m2").is_some());
     client.shutdown();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn foreground_after_suspension_closes_relay_links_for_open_streams() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct SleepStreamHost;
+
+    #[async_trait::async_trait]
+    impl zeron_rpc::RpcService for SleepStreamHost {
+        async fn handle(
+            &self,
+            method: &str,
+            _params: serde_json::Value,
+        ) -> std::result::Result<zeron_rpc::RpcReply, zeron_rpc::RpcError> {
+            match method {
+                zeron_rpc::methods::LIST_HARNESSES => {
+                    Ok(zeron_rpc::RpcReply::Value(serde_json::json!([])))
+                }
+                "WatchSleeps" => {
+                    let stream = futures::stream::once(async {
+                        serde_json::json!({ "sleeps": [] })
+                    })
+                    .chain(futures::stream::pending());
+                    Ok(zeron_rpc::RpcReply::Stream(Box::pin(stream)))
+                }
+                other => Err(zeron_rpc::RpcError::UnknownMethod(other.to_owned())),
+            }
+        }
+    }
+
+    use futures::StreamExt;
+
+    let edge = MockEdge::start().await;
+    let _relay = zeron_rpc::HostRelay::spawn(
+        zeron_rpc::HostRelayConfig::new(
+            edge.edge_url(),
+            HOST,
+            Arc::new(zeron_rpc::StaticToken("t".into())),
+        ),
+        Arc::new(SleepStreamHost),
+        Arc::new(|_| true),
+    );
+    let dir = tempfile::tempdir().unwrap();
+    let client = phone(&edge, dir.path());
+    wait_for("host relay", Duration::from_secs(10), || {
+        edge.relay_host_connected(HOST)
+    })
+    .await;
+
+    let got_first = Arc::new(AtomicBool::new(false));
+    let ended = Arc::new(AtomicBool::new(false));
+    let (item_flag, end_flag) = (got_first.clone(), ended.clone());
+    let c = client.clone();
+    let _watch = crate::runtime::run(async move {
+        c.host_watch(
+            HOST,
+            "WatchSleeps",
+            serde_json::json!({}),
+            move |_| item_flag.store(true, Ordering::SeqCst),
+            move || end_flag.store(true, Ordering::SeqCst),
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    wait_for("first WatchSleeps frame", Duration::from_secs(5), || {
+        got_first.load(Ordering::SeqCst)
+    })
+    .await;
+
+    // A short background (< SUSPENSION_CUTS_SOCKETS) leaves the stream intact.
+    client.on_background();
+    client.on_foreground();
+    hold_for("short away keeps stream open", Duration::from_millis(200), || {
+        !ended.load(Ordering::SeqCst)
+    })
+    .await;
+
+    // A suspension-length background closes the relay link immediately on return
+    // so long-lived WatchSleeps streams reconnect right away.
+    client.on_background();
+    *crate::lock(&client.inner.backgrounded_at) = Some(Instant::now() - Duration::from_secs(15));
+    client.on_foreground();
+    wait_for("stream ended on foreground reset", Duration::from_secs(5), || {
+        ended.load(Ordering::SeqCst)
+    })
+    .await;
+
+    // Re-subscribing dials a fresh link and delivers frames immediately.
+    let got_second = Arc::new(AtomicBool::new(false));
+    let flag2 = got_second.clone();
+    let c = client.clone();
+    let _watch2 = crate::runtime::run(async move {
+        c.host_watch(
+            HOST,
+            "WatchSleeps",
+            serde_json::json!({}),
+            move |_| flag2.store(true, Ordering::SeqCst),
+            || {},
+        )
+        .await
+    })
+    .await
+    .unwrap();
+    wait_for("fresh WatchSleeps frame", Duration::from_secs(5), || {
+        got_second.load(Ordering::SeqCst)
+    })
+    .await;
+
+    client.shutdown();
+}
