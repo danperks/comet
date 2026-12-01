@@ -830,11 +830,14 @@ impl RowBuilder {
 
     fn user_row(&mut self, ctx: &mut Ctx, id: &str, content: &str, pending: bool, not_sent: bool, workspace: Option<&WorkspaceSnapshot>) -> RowCore {
         let key = row_key(&format!("{id}#u"));
-        // An agent's message: its sender rides over the bubble, and only the
-        // body under the routing header goes in it.
+        // An agent's message or webhook trigger: its sender rides over the
+        // bubble, and only the body under the routing header goes in it.
         let (sender, content) = match zeron_proto::agent_messages::agent_message_sender(content) {
             Some((sender, body)) => (Some(agent_line::caption(ctx, content, &sender, workspace, self.expanded.contains(&key))), body),
-            None => (None, content),
+            None => match zeron_proto::webhooks::webhook_message_sender(content) {
+                Some((sender, body)) => (Some(agent_line::webhook_caption(ctx, &sender)), body),
+                None => (None, content),
+            },
         };
         // Shared parser: strips the image trailer *and* hidden Appshot context.
         let parsed = zeron_client::attachments::parse_user_message(content);

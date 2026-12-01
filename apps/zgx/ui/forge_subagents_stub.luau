@@ -6,7 +6,8 @@
 -- hands its work to subagents, `forge_waiting` on its row.
 --
 -- `agent-message-lines` (tests/forge_agent_line): another chat's turn ends
--- and Zeron delivers its reply, `sender.reply` on the prompt's row.
+-- and Zeron delivers its reply, `sender.reply` on the prompt's row; or a
+-- webhook channel fires, `sender.kind = "webhook"`.
 --
 -- `running-subagents-card` (tests/forge_running_children): the open chat's
 -- side chats at work (`forge_running` on their rows), and the chat's own
@@ -41,6 +42,22 @@ ui.command {
 	title = "Another chat's reply is delivered",
 	run = function()
 		store.messages:push { id = "reply1", role = "user", text = "Done: the flake is fixed.", at = "Sep 8, 5:03 PM", copy = "Done: the flake is fixed.", sender = { chat = "s2", title = "Old title", reply = true } }
+	end,
+}
+
+-- A webhook channel's trigger (src/chat.rs: `kind = "webhook"`, no chat).
+ui.command {
+	id = "forge_webhook_message",
+	title = "A webhook channel wakes the chat's Agent",
+	run = function()
+		store.messages:push {
+			id = "hook1",
+			role = "user",
+			text = '{"event":"deploy","status":"ok"}',
+			at = "Sep 8, 5:04 PM",
+			copy = '{"event":"deploy","status":"ok"}',
+			sender = { kind = "webhook", channel = "ch-1", title = "GitHub Deploys" },
+		}
 	end,
 }
 

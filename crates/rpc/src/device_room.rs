@@ -32,6 +32,10 @@ use crate::{RpcClient, RpcError, RpcService, serve_connection};
 pub const RELAY_KIND: &str = " relay";
 /// Durable command nudge frames (§7 cold-chat delivery): payload `{chatId}`.
 pub const NUDGE_KIND: &str = "nudge";
+/// Durable webhook trigger frames: payload [`zeron_proto::webhooks::WebhookTrigger`].
+pub const WEBHOOK_KIND: &str = "webhook";
+/// Host acknowledgement for a durably admitted webhook trigger: payload `{"deliveryId": ...}`.
+pub const WEBHOOK_ACK_KIND: &str = "webhookAck";
 /// The RPC stream over the relay: both `s` (stream id) and `k` (kind) are `"rpc"`.
 pub const RPC_KIND: &str = "rpc";
 
@@ -323,6 +327,10 @@ impl TokenSource for StaticToken {
 /// Called with the chat id of every nudge frame ("this chat's doc has pending commands —
 /// open it and drain"); the engine warms/opens the chat doc.
 pub type NudgeHandler = Arc<dyn Fn(String) -> bool + Send + Sync>;
+/// Called on the host when a durable webhook trigger arrives from the device room.
+/// Returns `true` iff the trigger was durably admitted (or permanently ignored) so
+/// the relay should send [`WEBHOOK_ACK_KIND`] and retire it from the room's queue.
+pub type WebhookHandler = Arc<dyn Fn(zeron_proto::webhooks::WebhookTrigger) -> bool + Send + Sync>;
 
 pub struct HostRelayConfig {
     /// Edge base URL (`http(s)://…`; rewritten to `ws(s)` for the socket).
@@ -398,6 +406,15 @@ impl HostRelay {
         service: Arc<dyn RpcService>,
         on_nudge: NudgeHandler,
     ) -> Self {
+        Self::spawn_with_webhooks(config, service, on_nudge, None)
+    }
+
+    pub fn spawn_with_webhooks(
+        config: HostRelayConfig,
+        service: Arc<dyn RpcService>,
+        on_nudge: NudgeHandler,
+        on_webhook: Option<WebhookHandler>,
+    ) -> Self {
         // Peers never reach what only a local client may call: each
         // virtual conn wraps it in a `RelayGuard` (make_virtual_conn).
         let task = tokio::spawn(async move {
@@ -421,11 +438,20 @@ impl HostRelay {
                             None,
                             &token,
                         );
-                        let url = format!("{url}&nudgeAck=1");
+                        let url = if on_webhook.is_some() {
+                            format!("{url}&nudgeAck=1&webhookAck=1")
+                        } else {
+                            format!("{url}&nudgeAck=1")
+                        };
                         let started = tokio::time::Instant::now();
                         let outcome = {
-                            let session =
-                                host_session(&url, &service, &on_nudge, config.on_connected.as_ref());
+                            let session = host_session(
+                                &url,
+                                &service,
+                                &on_nudge,
+                                on_webhook.as_ref(),
+                                config.on_connected.as_ref(),
+                            );
                             tokio::pin!(session);
                             loop {
                                 tokio::select! {
@@ -604,6 +630,7 @@ async fn host_session(
     url: &str,
     service: &Arc<dyn RpcService>,
     on_nudge: &NudgeHandler,
+    on_webhook: Option<&WebhookHandler>,
     on_connected: Option<&Arc<dyn Fn() + Send + Sync>>,
 ) -> Result<(), RpcError> {
     let ws = zeron_sync::dial::connect_ws(url)
@@ -627,7 +654,7 @@ async fn host_session(
     let mut conns: HashMap<String, VirtualConn> = HashMap::new();
     let dispatch = async {
         while let Some(bytes) = in_rx.recv().await {
-            handle_host_frame(&bytes, &mut conns, service, &out_tx, on_nudge).await;
+            handle_host_frame(&bytes, &mut conns, service, &out_tx, on_nudge, on_webhook).await;
         }
     };
     // Poll the transport even when a virtual RPC connection is backpressured.
@@ -652,6 +679,7 @@ async fn handle_host_frame(
     service: &Arc<dyn RpcService>,
     out_tx: &mpsc::Sender<Vec<u8>>,
     on_nudge: &NudgeHandler,
+    on_webhook: Option<&WebhookHandler>,
 ) {
     let (header, payload) = match decode_device_frame(bytes) {
         Ok(frame) => frame,
@@ -707,6 +735,30 @@ async fn handle_host_frame(
                 }
             }
             Err(_) => tracing::warn!("device-room: malformed nudge — ignoring"),
+        }
+        return;
+    }
+    if header.k == WEBHOOK_KIND && header.from.is_none() {
+        let Some(on_webhook) = on_webhook else {
+            return;
+        };
+        match serde_json::from_slice::<zeron_proto::webhooks::WebhookTrigger>(&payload) {
+            Ok(trigger) => {
+                let agent_id = trigger.agent_id.clone();
+                let delivery_id = trigger.delivery_id.clone();
+                if on_webhook(trigger) {
+                    let ack = serde_json::json!({ "deliveryId": delivery_id });
+                    if let Ok(ack_bytes) = serde_json::to_vec(&ack)
+                        && let Ok(frame) = encode_device_frame(
+                            &DeviceFrameHeader::new(&agent_id, WEBHOOK_ACK_KIND),
+                            &ack_bytes,
+                        )
+                    {
+                        let _ = out_tx.send(frame).await;
+                    }
+                }
+            }
+            Err(err) => tracing::warn!(error = %err, "device-room: malformed webhook — ignoring"),
         }
         return;
     }
@@ -1694,10 +1746,10 @@ mod tests {
             let call = serde_json::json!({"id": id, "method": "ListPlugins", "params": {}}).to_string();
             encode_device_frame(&header, call.as_bytes()).unwrap()
         };
-        handle_host_frame(&frame("c1", Some("device-a"), 1), &mut conns, &service, &out_tx, &on_nudge).await;
-        handle_host_frame(&frame("c2", None, 1), &mut conns, &service, &out_tx, &on_nudge).await;
+        handle_host_frame(&frame("c1", Some("device-a"), 1), &mut conns, &service, &out_tx, &on_nudge, None).await;
+        handle_host_frame(&frame("c2", None, 1), &mut conns, &service, &out_tx, &on_nudge, None).await;
         // Same conn, another device: dropped.
-        handle_host_frame(&frame("c1", Some("device-b"), 2), &mut conns, &service, &out_tx, &on_nudge).await;
+        handle_host_frame(&frame("c1", Some("device-b"), 2), &mut conns, &service, &out_tx, &on_nudge, None).await;
         for _ in 0..50 {
             if seen.lock().unwrap().len() >= 2 {
                 break;
@@ -1709,6 +1761,90 @@ mod tests {
         assert_eq!(seen.len(), 2, "{seen:?}");
         assert!(seen.contains(&crate::Caller::Peer { device: Some("device-a".into()) }), "{seen:?}");
         assert!(seen.contains(&crate::Caller::Peer { device: None }), "{seen:?}");
+    }
+
+    #[tokio::test]
+    async fn webhook_frame_dispatches_and_acknowledges_only_when_admitted() {
+        struct Noop;
+        #[async_trait::async_trait]
+        impl RpcService for Noop {
+            async fn handle(
+                &self,
+                _: &str,
+                _: serde_json::Value,
+            ) -> Result<crate::RpcReply, RpcError> {
+                crate::RpcReply::value(&serde_json::Value::Null)
+            }
+        }
+
+        let service: Arc<dyn RpcService> = Arc::new(Noop);
+        let on_nudge: NudgeHandler = Arc::new(|_| true);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen_c = seen.clone();
+        let on_webhook: WebhookHandler = Arc::new(move |trigger| {
+            seen_c.lock().unwrap().push(trigger.delivery_id.clone());
+            trigger.delivery_id != "reject-me"
+        });
+        let (out_tx, mut out_rx) = mpsc::channel::<Vec<u8>>(16);
+        let mut conns = HashMap::new();
+
+        let make_frame = |delivery_id: &str, from: Option<&str>| {
+            let mut h = DeviceFrameHeader::new("agent-1", WEBHOOK_KIND);
+            h.from = from.map(str::to_owned);
+            let payload = serde_json::to_vec(&zeron_proto::webhooks::WebhookTrigger {
+                delivery_id: delivery_id.into(),
+                channel_id: "ch-1".into(),
+                channel_name: "GitHub".into(),
+                agent_id: "agent-1".into(),
+                received_at_ms: 1700000000000,
+                method: "POST".into(),
+                content_type: Some("application/json".into()),
+                headers: Default::default(),
+                body: r#"{"ok":true}"#.into(),
+            })
+            .unwrap();
+            encode_device_frame(&h, &payload).unwrap()
+        };
+
+        // Client-spoofed webhook frame (from is Some) is ignored.
+        handle_host_frame(
+            &make_frame("spoof", Some("client-1")),
+            &mut conns,
+            &service,
+            &out_tx,
+            &on_nudge,
+            Some(&on_webhook),
+        )
+        .await;
+        // Rejected delivery withholds ACK.
+        handle_host_frame(
+            &make_frame("reject-me", None),
+            &mut conns,
+            &service,
+            &out_tx,
+            &on_nudge,
+            Some(&on_webhook),
+        )
+        .await;
+        // Accepted delivery emits webhookAck with matching deliveryId.
+        handle_host_frame(
+            &make_frame("d-123", None),
+            &mut conns,
+            &service,
+            &out_tx,
+            &on_nudge,
+            Some(&on_webhook),
+        )
+        .await;
+
+        assert_eq!(*seen.lock().unwrap(), vec!["reject-me", "d-123"]);
+        let ack_bytes = out_rx.try_recv().expect("expected webhookAck frame");
+        let (ack_header, ack_payload) = decode_device_frame(&ack_bytes).unwrap();
+        assert_eq!(ack_header.k, WEBHOOK_ACK_KIND);
+        assert_eq!(ack_header.s, "agent-1");
+        let ack_json: serde_json::Value = serde_json::from_slice(&ack_payload).unwrap();
+        assert_eq!(ack_json["deliveryId"], "d-123");
+        assert!(out_rx.try_recv().is_err());
     }
 
     #[test]

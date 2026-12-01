@@ -50,6 +50,7 @@ pub mod space_icon;
 pub mod unread;
 pub mod view;
 pub mod voice;
+pub mod webhooks;
 pub mod workspace;
 
 pub use agent::*;

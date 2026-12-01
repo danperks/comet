@@ -742,13 +742,26 @@ impl EngineCore {
                 }
             }
         });
+        let agent_hubs = self.agent_hubs.clone();
+        let on_webhook: zeron_rpc::WebhookHandler = Arc::new(move |trigger| match agent_hubs.agents() {
+            Ok(agents) => agents.deliver_webhook(&trigger),
+            Err(err) => {
+                tracing::warn!(
+                    agent = %trigger.agent_id,
+                    delivery = %trigger.delivery_id,
+                    error = %err,
+                    "webhook trigger arrived before agents host attached; withholding ACK"
+                );
+                false
+            }
+        });
         let mut service: Arc<dyn RpcService> = screen::guard_relay(self.rpc_service());
         // Cloud runner: requests served to remote devices are the heartbeat's
         // `clients` activity (idle sleep), counted at the relay boundary.
         if let Some(activity) = self.relay_activity() {
             service = activity.wrap(service);
         }
-        zeron_rpc::HostRelay::spawn(config, service, on_nudge)
+        zeron_rpc::HostRelay::spawn_with_webhooks(config, service, on_nudge, Some(on_webhook))
     }
 
     pub fn rpc_service(&self) -> Arc<EngineRpc> {

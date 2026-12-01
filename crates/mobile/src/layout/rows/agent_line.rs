@@ -10,6 +10,7 @@ use std::hash::{Hash, Hasher};
 use zeron_client::workspace::WorkspaceSnapshot;
 use zeron_proto::agent_messages::AgentSender;
 use zeron_proto::chat_wait::{RoutedKind, parse_routed};
+use zeron_proto::webhooks::WebhookSender;
 
 use super::super::display::{DisplayBuilder, WidgetKind};
 use super::super::markdown::{Ctx, PText, Px};
@@ -45,6 +46,15 @@ pub(super) fn caption(
         _ if expanded => sender_caption(ctx, sender, workspace),
         _ => chat_caption(ctx, "Message from", &title, harness.as_deref(), None),
     }
+}
+
+/// The quiet folded line for a webhook-triggered message: `Webhook from Name ›`.
+pub(super) fn webhook_caption(ctx: &mut Ctx, sender: &WebhookSender) -> PText {
+    let mut text = chat_caption(ctx, "Webhook from", &sender.channel_name, None, None);
+    for mark in &mut text.marks {
+        mark.1 = "bolt".into();
+    }
+    text
 }
 
 /// What the line reads from the workspace beyond the sender's chat: the

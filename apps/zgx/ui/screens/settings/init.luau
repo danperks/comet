@@ -1,7 +1,8 @@
 -- Settings' pages: General, Appearance, Notifications and Profile (yours,
 -- your account included); Providers (this Mac's agents), Devices and
--- Projects (the folders your sessions work in); Members (your
--- organization); Cloud and Billing (the account's Cloud, while it has one).
+-- Projects (the folders your sessions work in); Agents (the account's
+-- webhook channels); Members (your organization); Cloud and Billing (the
+-- account's Cloud, while it has one).
 -- Each is a module of its own with `ID`, `TITLE` and `view`, added to the
 -- shell's settings (screens/shell/settings: the list, the page beside it),
 -- ahead of Plugins and the shell's Archived. Also the search atop the list (⌘F,
@@ -15,6 +16,7 @@ local route = require("@app/screens/shell/route")
 local auth = require("@account/auth")
 local search = require("@app/screens/settings/search")
 local store = require("@app/screens/settings/store")
+local webhooks = require("@account/webhooks")
 require("@app/screens/settings/chimes")
 -- What an agent's tools ask of the window (screens/agent_tools).
 require("@app/screens/agent_tools")
@@ -30,6 +32,7 @@ local mcp_page = require("@app/screens/settings/mcp")
 local devices = require("@app/screens/settings/devices")
 local mcp_page = require("@app/screens/settings/mcp")
 local import_page = require("@app/screens/settings/forge_transcript_import")
+local agents_page = require("@app/screens/settings/agents")
 local projects_page = require("@app/screens/settings/projects")
 local files = require("@app/screens/settings/files")
 local browser = require("@app/screens/settings/browser")
@@ -97,6 +100,8 @@ add(devices, "laptop", "Devices")
 add(projects_page, "folder-with-files", "Devices")
 -- Your own MCP servers, kept by this device's engine (the fork's).
 add(mcp_page, "plug-circle", "Devices")
+-- Forge: Zeron Agents' webhook channels (the account's: private, as Cloud's).
+add(agents_page, "bot", "Devices", true)
 -- (A self-hosted server with no sign-in has one user: no members to list
 -- or invite. Which server it is never changes while the app runs.)
 if auth.open_edge:peek() then
@@ -201,6 +206,7 @@ end)
 ui.effect(function()
 	if auth.state:get() == "signed_out" then
 		store.forget()
+		webhooks.forget()
 	end
 end)
 

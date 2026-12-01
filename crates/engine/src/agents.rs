@@ -128,6 +128,8 @@ struct Inner {
     /// current chat is read from the registry when something still
     /// addresses one of these.
     retired: Mutex<HashMap<String, String>>,
+    /// Webhook `delivery_id`s already durably admitted in this process.
+    delivered_webhooks: Mutex<HashSet<String>>,
 }
 
 fn load_retired(workspace: &WorkspaceHost) -> HashMap<String, String> {
@@ -166,6 +168,7 @@ impl AgentHost {
                 generated: Mutex::new(HashMap::new()),
                 swept: Mutex::new(HashSet::new()),
                 retired: Mutex::new(load_retired(workspace)),
+                delivered_webhooks: Mutex::new(HashSet::new()),
             }),
         };
         let redirect_inner = Arc::downgrade(&host.inner);
@@ -997,6 +1000,109 @@ impl AgentHost {
         Ok(item)
     }
 
+    /// Admit an inbound webhook trigger targeting a hosted Agent.
+    ///
+    /// Returns `true` once the trigger is durably queued on the coordinator
+    /// chat (or permanently ignored because the Agent is paused, archived, or
+    /// no longer hosted here) so the device room can retire it; returns `false`
+    /// only on transient local queueing failures so the room retries.
+    pub fn deliver_webhook(&self, trigger: &zeron_proto::webhooks::WebhookTrigger) -> bool {
+        let agent = match self.hosted(&trigger.agent_id) {
+            Ok(agent) => agent,
+            Err(err) => {
+                tracing::warn!(
+                    agent = %trigger.agent_id,
+                    channel = %trigger.channel_id,
+                    delivery = %trigger.delivery_id,
+                    error = %err,
+                    "webhook trigger dropped: target agent not hosted here"
+                );
+                return true;
+            }
+        };
+        if agent.state != AgentState::Active {
+            tracing::info!(
+                agent = %agent.id,
+                state = ?agent.state,
+                channel = %trigger.channel_id,
+                delivery = %trigger.delivery_id,
+                "webhook trigger ignored: target agent is not active"
+            );
+            return true;
+        }
+        let msg_id = format!("wh-{}", trigger.delivery_id);
+        if lock(&self.inner.delivered_webhooks).contains(&trigger.delivery_id) {
+            return true;
+        }
+        if let Ok(handle) = self.inner.doc_host.open(&agent.chat_id) {
+            let doc = handle.doc();
+            let already_command = doc.read_commands().ok().is_some_and(|cmds| {
+                cmds.iter().any(|c| match &c.payload {
+                    SessionCommandPayload::Steer { message_id, .. } => {
+                        message_id.as_deref() == Some(msg_id.as_str())
+                    }
+                    SessionCommandPayload::Run { message_id, .. } => message_id == &msg_id,
+                    _ => false,
+                })
+            });
+            let already_entry = doc
+                .read_entries()
+                .ok()
+                .is_some_and(|entries| entries.iter().any(|e| e.id == msg_id));
+            if already_command || already_entry {
+                self.record_delivered_webhook(&trigger.delivery_id);
+                return true;
+            }
+        }
+        let prompt = zeron_proto::webhooks::webhook_trigger_prompt(trigger);
+        match self.inner.doc_host.queue_command(
+            &agent.chat_id,
+            SessionCommandPayload::Steer {
+                prompt,
+                message_id: Some(msg_id),
+                interrupt: false,
+            },
+        ) {
+            Ok(_) => {
+                let home = self.home(&agent.id);
+                home::journal(
+                    &home,
+                    Utc::now(),
+                    &format!("Webhook received from {}", trigger.channel_name),
+                );
+                self.record_delivered_webhook(&trigger.delivery_id);
+                self.bump();
+                tracing::info!(
+                    agent = %agent.id,
+                    chat = %agent.chat_id,
+                    channel = %trigger.channel_id,
+                    delivery = %trigger.delivery_id,
+                    "webhook trigger queued for agent"
+                );
+                true
+            }
+            Err(err) => {
+                tracing::warn!(
+                    agent = %agent.id,
+                    chat = %agent.chat_id,
+                    channel = %trigger.channel_id,
+                    delivery = %trigger.delivery_id,
+                    error = %err,
+                    "webhook trigger queueing failed; withholding ACK"
+                );
+                false
+            }
+        }
+    }
+
+    fn record_delivered_webhook(&self, delivery_id: &str) {
+        let mut set = lock(&self.inner.delivered_webhooks);
+        if set.len() >= 1024 {
+            set.clear();
+        }
+        set.insert(delivery_id.to_owned());
+    }
+
     pub fn read_memory(&self, agent_id: &str, path: &str) -> Result<String, EngineError> {
         self.hosted(agent_id)?;
         home::read_memory(&self.home(agent_id), path)
@@ -1226,14 +1332,15 @@ fn superseded_by(reason: Option<Superseded>) -> &'static str {
 }
 
 /// Whether a user-role message is the user's own. Zeron also writes that
-/// role for its notes, wakes, messages from other chats, and the answer to a
-/// prompt. Read from how the text opens: a message carries no author.
+/// role for its notes, wakes, messages from other chats, webhook triggers,
+/// and the answer to a prompt. Read from how the text opens: a message carries no author.
 fn typed_by_the_user(text: &str) -> bool {
     let text = text.trim_start();
     !(text.starts_with("[Zeron")
         || text.starts_with(zeron_proto::sleep::WAKE_OPENER)
         || text.starts_with(ANSWER_OPENER)
-        || zeron_proto::chat_wait::parse_routed(text).is_some())
+        || zeron_proto::chat_wait::parse_routed(text).is_some()
+        || zeron_proto::webhooks::webhook_message_sender(text).is_some())
 }
 
 const ANSWER_OPENER: &str = "Answer to your question \"";
@@ -1713,8 +1820,10 @@ mod tests {
             zeron_proto::chat_wait::ReplyMode::None,
             "t-1 is done",
         );
+        let webhook = zeron_proto::webhooks::webhook_message("GitHub", "ch-1", "deploy ok");
         for text in [
             routed.as_str(),
+            webhook.as_str(),
             &brief::save_note(80),
             &brief::refresh_note("Release Train", "old-chat"),
             "Waking up. The timer you set has passed.",
@@ -2641,6 +2750,53 @@ mod tests {
         assert_eq!((c.directives(), c.journal()), before);
         let homes = std::fs::read_dir(c.home.parent().unwrap()).unwrap().count();
         assert_eq!(homes, 1, "no home was made for either chat");
+
+        c.core.shutdown().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn webhook_wakes_active_agent_deduplicates_and_ignores_paused() {
+        let c = coordinator(None).await;
+        let make_trigger = |delivery_id: &str, body: &str| zeron_proto::webhooks::WebhookTrigger {
+            delivery_id: delivery_id.into(),
+            channel_id: "ch-github".into(),
+            channel_name: "GitHub Deploys".into(),
+            agent_id: c.agent.id.clone(),
+            received_at_ms: 1700000000000,
+            method: "POST".into(),
+            content_type: Some("application/json".into()),
+            headers: Default::default(),
+            body: body.into(),
+        };
+
+        // Active idle coordinator wakes up on webhook, journals receipt,
+        // and does NOT record it as a user directive.
+        let trigger = make_trigger("deliv-1", r#"{"sha":"deadbeef"}"#);
+        assert!(c.host.deliver_webhook(&trigger));
+        wait_for(|| c.given("deadbeef") == 1, "webhook turn to run").await;
+        c.idle().await;
+        assert!(c.journal().contains("Webhook received from GitHub Deploys"), "{}", c.journal());
+        assert!(!c.directives().contains("deadbeef"), "{}", c.directives());
+
+        // Duplicate delivery_id is acknowledged idempotently without re-running.
+        assert!(c.host.deliver_webhook(&trigger));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(c.given("deadbeef"), 1);
+
+        // Paused agent acknowledges and ignores new webhook triggers.
+        c.host
+            .update(
+                &c.agent.id,
+                &AgentPatch {
+                    state: Some(AgentState::Paused),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        let paused_trigger = make_trigger("deliv-2", r#"{"sha":"cafebabe"}"#);
+        assert!(c.host.deliver_webhook(&paused_trigger));
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(c.given("cafebabe"), 0);
 
         c.core.shutdown().await;
     }

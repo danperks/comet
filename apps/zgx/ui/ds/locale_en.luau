@@ -641,6 +641,7 @@ return {
 	["ds.transcript.delegated.asks"] = "Has a question",
 	["ds.transcript.delegated.failed"] = "Failed",
 	["ds.transcript.delegated.untitled"] = "Subagent",
+	["ds.transcript.webhook_from"] = "Webhook from",
 	["ds.user_message.open_named"] = "Open {name}",
 	["ds.user_message.appshot_label"] = "{app} Appshot: {title}",
 	["ds.user_message.appshot"] = "{app} · Appshot",

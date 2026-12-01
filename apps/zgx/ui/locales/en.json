@@ -805,7 +805,8 @@
         "asks": "Has a question",
         "failed": "Failed",
         "untitled": "Subagent"
-      }
+      },
+      "webhook_from": "Webhook from"
     },
     "user_message": {
       "open_named": "Open {name}",
@@ -2763,6 +2764,113 @@
       "org": {
         "label": "Organization"
       }
+    },
+    "agents": {
+      "title": "Agents",
+      "terms": "agents webhook webhooks channel channels trigger triggers hook url secret token key curl api automation",
+      "description": "Wake an Agent from outside Zeron: a deploy, a form, a cron job, anything that can send a request.",
+      "channels": {
+        "title": "Webhook channels",
+        "description": "A channel is a secret URL with one Agent behind it. POST /webhooks/zwh_… with any body, and that Agent wakes with the body as a message. The secret in the URL is the only key, so treat it like a password.",
+        "terms": "webhook url post trigger wake secret zwh",
+        "add": "Add channel",
+        "add_terms": "new create webhook channel url"
+      },
+      "empty": {
+        "title": "No channels yet",
+        "body": "Add a channel to get a URL that wakes one of your Agents."
+      },
+      "no_agents": {
+        "title": "Create an Agent first",
+        "body": "A channel wakes an Agent, and you have none yet. Create one from the sidebar's Agents section, then add a channel for it here."
+      },
+      "unloaded": {
+        "title": "Couldn't load your channels"
+      },
+      "signed_out": {
+        "title": "Sign in to use webhooks",
+        "body": "Channels belong to your Zeron account."
+      },
+      "stale": "Couldn't refresh: {why}",
+      "error": {
+        "offline": "You're offline. Try again once you're connected.",
+        "signed_out": "Sign in to manage webhook channels.",
+        "limit_reached": "You've reached the limit of channels. Delete one to add another.",
+        "agent_not_found": "That Agent no longer exists. Choose another.",
+        "invalid_name": "Names are 1 to {max} characters.",
+        "not_found": "This channel no longer exists.",
+        "channel_disabled": "The channel is off. Turn it on to trigger it.",
+        "agent_paused": "Its Agent is paused. Resume the Agent to trigger it.",
+        "agent_unavailable": "Its Agent was archived or deleted. Choose another Agent.",
+        "host_offline": "The Agent's device is offline.",
+        "rate_limited": "Too many requests. Try again in a moment.",
+        "too_large": "The payload is too large.",
+        "unavailable": "Zeron can't be reached right now. Try again soon.",
+        "busy": "Still working on the last change. Try again in a moment.",
+        "failed": "Something went wrong. Try again."
+      },
+      "add": {
+        "title": "Add a webhook channel",
+        "body": "Name it after what will call it, and choose the Agent it wakes.",
+        "name": "Name",
+        "name_placeholder": "GitHub deploys",
+        "name_long": "Names are at most {max} characters.",
+        "agent": "Agent",
+        "choose_agent": "Choose an Agent",
+        "confirm": "Add channel",
+        "added": "Channel added",
+        "added_body": "Its URL is showing. Copy it into whatever will call it."
+      },
+      "row": {
+        "off": "Off",
+        "enable": "Turn on {name}",
+        "more": "More for {name}",
+        "name_of": "Name for {name}",
+        "agent": "Agent",
+        "agent_description": "Wakes with what's posted to this channel.",
+        "agent_paused": "Triggers are refused while this Agent is paused.",
+        "agent_missing": "This Agent was archived or deleted. Choose another to keep the channel working.",
+        "missing": "Missing",
+        "unknown_agent": "Unknown Agent",
+        "change_agent": "Agent for {name}: {agent}",
+        "no_agents": "No Agents to choose from",
+        "url": "Webhook URL",
+        "url_of": "Webhook URL for {name}",
+        "show_url": "Show URL",
+        "hide_url": "Hide URL",
+        "copy_url": "Copy URL",
+        "copy_curl": "Copy curl",
+        "copied": "Copied",
+        "send_test": "Send test",
+        "never": "Never triggered",
+        "count": "{n, plural, one {# trigger} other {# triggers}}",
+        "count_last": "{n, plural, one {# trigger} other {# triggers}} · {ago}",
+        "paused": "Paused"
+      },
+      "test": {
+        "delivered": "Delivered to {agent}",
+        "queued": "Queued until {agent}'s device is back online",
+        "sent": "Sent to {agent}",
+        "failed": "Test failed. {why}"
+      },
+      "rotate": {
+        "action": "Rotate secret",
+        "title": "Rotate the secret for {name}?",
+        "body": "The current URL stops working at once. Anything that calls it needs the new one.",
+        "confirm": "Rotate secret",
+        "done": "Secret rotated",
+        "done_body": "The new URL is showing. Update whatever calls this channel.",
+        "failed": "Couldn't rotate the secret"
+      },
+      "delete": {
+        "title": "Delete {name}?",
+        "body": "Its URL stops working at once. This can't be undone.",
+        "confirm": "Delete channel",
+        "failed": "Couldn't delete the channel"
+      },
+      "couldnt_rename": "Couldn't rename the channel",
+      "couldnt_assign": "Couldn't change the Agent",
+      "couldnt_change": "Couldn't change the channel"
     }
   },
   "common": {

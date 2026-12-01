@@ -11,11 +11,13 @@
 -- Options may carry an icon and a line saying what they do, and a `group`:
 -- the options of one group follow each other under its heading ("Built in",
 -- "Imported"), and a grouped menu drops below the button. The label, hint
--- and error sit round it as round a text field.
+-- and error sit round it as round a text field. An option that is a Zeron
+-- Agent carries its `tile` (ds/agent_tile) in the icon's place.
 
 local motion = require("@self/motion")
 local Icon = require("@self/icon")
 local Mark = require("@self/mark")
+local AgentTile = require("@self/agent_tile")
 local FadeText = require("@self/fade_text")
 local Menu = require("@self/menu")
 local control = require("@self/control")
@@ -27,8 +29,10 @@ local locale = require("@self/locale")
 -- given as a table; a function's list reads them as strings, as a state
 -- holds no message. The placeholder, label, hint and name take messages.)
 -- (`mark`: a ds.Mark's name in the icon's place, drawn bare in the text's
--- ink: a model provider's.)
-export type Option = { value: any, label: string | Message, icon: Icon.Name?, mark: string?, description: (string | Message)?, disabled: boolean?, group: (string | Message)? }
+-- ink: a model provider's. `tile`: a Zeron Agent's tile there, its glyph and
+-- tint as the host says them.)
+export type Tile = { glyph: AgentTile.Glyph, tint: string? }
+export type Option = { value: any, label: string | Message, icon: Icon.Name?, mark: string?, tile: Tile?, description: (string | Message)?, disabled: boolean?, group: (string | Message)? }
 export type Props = {
 	value: State<any>,
 	-- The choices: a list, or a function of one, followed as it changes
@@ -59,6 +63,11 @@ local VIEW = 312
 local OVERHANG = 5
 -- Between rows (`zeron.list.gap`, in points for the list's sums).
 local GAP = 2
+-- An Agent's tile stands this much past an icon's size, on the button and
+-- on its row alike (its glyph is a share of it).
+local TILE_PAST = 4
+-- What a tile shows while no option with one is chosen (it isn't shown).
+local NO_GLYPH: AgentTile.Glyph = { kind = "initial", value = "" }
 
 return ui.component(function(props: Props): Node
 	local size: control.Size = props.size or "md"
@@ -89,7 +98,7 @@ return ui.component(function(props: Props): Node
 		local list = options()
 		local icons, tall, grouped = false, false, false
 		for _, o in list do
-			icons = icons or o.icon ~= nil or o.mark ~= nil
+			icons = icons or o.icon ~= nil or o.mark ~= nil or o.tile ~= nil
 			tall = tall or o.description ~= nil
 			grouped = grouped or o.group ~= nil
 		end
@@ -178,6 +187,20 @@ return ui.component(function(props: Props): Node
 					size = control.ICON[size],
 				},
 			}),
+		ui.show(function(): boolean
+				local o = chosen()
+				return o ~= nil and o.tile ~= nil
+			end, AgentTile {
+				glyph = function(): AgentTile.Glyph
+					local o = chosen()
+					return if o and o.tile then o.tile.glyph else NO_GLYPH
+				end,
+				tint = function(): string?
+					local o = chosen()
+					return if o and o.tile then o.tile.tint else nil
+				end,
+				size = control.ICON[size] + TILE_PAST,
+			}),
 		FadeText {
 			function()
 				local o = chosen()
@@ -201,8 +224,11 @@ return ui.component(function(props: Props): Node
 
 	-- A glyph's box at the button's icon size, so the name after it starts
 	-- where the button's does.
-	local function glyph(name: Icon.Name?, ink: string?, mark: string?): Node
+	local function glyph(name: Icon.Name?, ink: string?, mark: string?, tile: Tile?): Node
 		local side = control.ICON[size]
+		if tile then
+			return AgentTile { glyph = tile.glyph, tint = tile.tint, size = side + TILE_PAST }
+		end
 		return ui.div {
 			w = side,
 			h = side,
@@ -232,7 +258,7 @@ return ui.component(function(props: Props): Node
 					props.on_change(o.value)
 				end
 			end,
-			if has_icons then glyph(o.icon, if enabled then nil else "$text.disabled", o.mark) else nil,
+			if has_icons then glyph(o.icon, if enabled then nil else "$text.disabled", o.mark, o.tile) else nil,
 			if o.description
 				then ui.column {
 					grow = 1,

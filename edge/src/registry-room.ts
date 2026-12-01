@@ -66,6 +66,11 @@ import {
   type Category,
   type PushPrefs
 } from "./push-notify";
+import {
+  MAX_CHANNELS_PER_USER,
+  timingSafeEqualHex,
+  type StoredWebhookChannel
+} from "./webhooks";
 
 /** Full states a runner is sent at most once what it sees changed
  * (RegistryRoom.runnerBehind). */
@@ -223,6 +228,12 @@ export class RegistryRoom implements DurableObject {
     // Bounded by the chats and devices the registry has.
     this.sql.exec(
       "CREATE TABLE IF NOT EXISTS runner_rooms (device TEXT NOT NULL, room TEXT NOT NULL, PRIMARY KEY (device, room))"
+    );
+    // Webhook trigger channels (webhooks.ts): private to this room like
+    // push_targets (never broadcast to sockets or synced to runners), kept
+    // beside `rows` so target-agent validation happens atomically in one DO.
+    this.sql.exec(
+      "CREATE TABLE IF NOT EXISTS webhook_channels (id TEXT PRIMARY KEY, name TEXT NOT NULL, agent_id TEXT NOT NULL, token TEXT NOT NULL, token_hash TEXT NOT NULL UNIQUE, enabled INTEGER NOT NULL DEFAULT 1, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, last_triggered_at INTEGER, trigger_count INTEGER NOT NULL DEFAULT 0)"
     );
     // Same protocol-level keepalive as SessionRoom — and the same caveat: a
     // pong is runtime-answered and proves nothing about this DO's health.
@@ -714,6 +725,14 @@ export class RegistryRoom implements DurableObject {
       });
     }
 
+    // Webhook trigger channels (webhooks.ts): internal-only routes reached
+    // through the Worker after auth (management) or R2 token-index lookup
+    // (resolve). Runner tokens are rejected at the Worker and here.
+    if (url.pathname === "/webhooks" || url.pathname.startsWith("/webhooks/")) {
+      if (runner !== undefined) return json({ error: "forbidden" }, 403);
+      return this.handleWebhookInternal(request, url);
+    }
+
     if (url.pathname === "/reset" && request.method === "POST") {
       // Operator wipe. Recovery is automatic and lossless: every client
       // detects `state.seq < cursor` on its next hello and re-seeds the table
@@ -734,6 +753,200 @@ export class RegistryRoom implements DurableObject {
     }
 
     return json({ error: "not found" }, 404);
+  }
+
+  // ── Webhook channels (private table; webhooks.ts) ────────────────────────
+
+  private readWebhookChannel(id: string): { channel: StoredWebhookChannel; tokenHash: string } | undefined {
+    const raw = [
+      ...this.sql.exec(
+        "SELECT id, name, agent_id, token, token_hash, enabled, created_at, updated_at, last_triggered_at, trigger_count FROM webhook_channels WHERE id = ?",
+        id
+      )
+    ][0];
+    if (!raw) return undefined;
+    return {
+      channel: {
+        id: raw.id as string,
+        name: raw.name as string,
+        agentId: raw.agent_id as string,
+        token: raw.token as string,
+        enabled: (raw.enabled as number) === 1,
+        createdAt: raw.created_at as number,
+        updatedAt: raw.updated_at as number,
+        lastTriggeredAt: (raw.last_triggered_at as number | null) ?? null,
+        triggerCount: raw.trigger_count as number
+      },
+      tokenHash: raw.token_hash as string
+    };
+  }
+
+  private lookupAgentRow(agentId: string): {
+    id: string;
+    name: string;
+    deviceId: string;
+    chatId: string;
+    state: string;
+  } | undefined {
+    const row = this.loadRow("agents", agentId);
+    if (!row || row.deleted) return undefined;
+    const deviceId = typeof row.fields.deviceId === "string" ? row.fields.deviceId : "";
+    const chatId = typeof row.fields.chatId === "string" ? row.fields.chatId : "";
+    const name = typeof row.fields.name === "string" ? row.fields.name : "";
+    const state = typeof row.fields.state === "string" ? row.fields.state : "active";
+    if (!deviceId || !chatId) return undefined;
+    return { id: row.id, name, deviceId, chatId, state };
+  }
+
+  private async handleWebhookInternal(request: Request, url: URL): Promise<Response> {
+    const parts = url.pathname.split("/").filter(Boolean);
+
+    if (parts.length === 1 && request.method === "GET") {
+      const rows = [
+        ...this.sql.exec(
+          "SELECT id, name, agent_id, token, enabled, created_at, updated_at, last_triggered_at, trigger_count FROM webhook_channels ORDER BY created_at ASC, id ASC"
+        )
+      ];
+      const channels: StoredWebhookChannel[] = rows.map((raw) => ({
+        id: raw.id as string,
+        name: raw.name as string,
+        agentId: raw.agent_id as string,
+        token: raw.token as string,
+        enabled: (raw.enabled as number) === 1,
+        createdAt: raw.created_at as number,
+        updatedAt: raw.updated_at as number,
+        lastTriggeredAt: (raw.last_triggered_at as number | null) ?? null,
+        triggerCount: raw.trigger_count as number
+      }));
+      return json({ channels });
+    }
+
+    if (parts.length === 1 && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as {
+        id?: string;
+        name?: string;
+        agentId?: string;
+        token?: string;
+        tokenHash?: string;
+      } | null;
+      if (!body?.id || !body.name || !body.agentId || !body.token || !body.tokenHash) {
+        return json({ error: "bad_request", message: "Missing channel fields." }, 400);
+      }
+      const count = [...this.sql.exec("SELECT count(*) AS n FROM webhook_channels")][0]?.n as number;
+      if (count >= MAX_CHANNELS_PER_USER) {
+        return json({ error: "limit_reached", message: `At most ${MAX_CHANNELS_PER_USER} webhook channels per account.` }, 409);
+      }
+      const agent = this.lookupAgentRow(body.agentId);
+      if (!agent || agent.state === "archived") {
+        return json({ error: "agent_not_found", message: "Select an active agent for this channel." }, 404);
+      }
+      const now = Date.now();
+      this.sql.exec(
+        "INSERT INTO webhook_channels (id, name, agent_id, token, token_hash, enabled, created_at, updated_at, last_triggered_at, trigger_count) VALUES (?, ?, ?, ?, ?, 1, ?, ?, NULL, 0)",
+        body.id,
+        body.name,
+        body.agentId,
+        body.token,
+        body.tokenHash,
+        now,
+        now
+      );
+      const created = this.readWebhookChannel(body.id);
+      return json({ channel: created!.channel }, 201);
+    }
+
+    if (parts.length === 2 && parts[1] === "resolve" && request.method === "POST") {
+      const body = (await request.json().catch(() => null)) as { channelId?: string; tokenHash?: string } | null;
+      if (!body?.channelId || !body.tokenHash) {
+        return json({ error: "not_found", message: "Unknown webhook channel." }, 404);
+      }
+      const found = this.readWebhookChannel(body.channelId);
+      if (!found || !timingSafeEqualHex(found.tokenHash, body.tokenHash)) {
+        return json({ error: "not_found", message: "Unknown webhook channel." }, 404);
+      }
+      if (!found.channel.enabled) {
+        return json({ error: "channel_disabled", message: "This webhook channel is disabled." }, 409);
+      }
+      const agent = this.lookupAgentRow(found.channel.agentId);
+      if (!agent || agent.state === "archived") {
+        return json({ error: "agent_unavailable", message: "The target agent is no longer available." }, 409);
+      }
+      if (agent.state === "paused") {
+        return json({ error: "agent_paused", message: "The target agent is paused." }, 409);
+      }
+      const now = Date.now();
+      this.sql.exec(
+        "UPDATE webhook_channels SET last_triggered_at = ?, trigger_count = trigger_count + 1 WHERE id = ?",
+        now,
+        found.channel.id
+      );
+      return json({
+        channel: { id: found.channel.id, name: found.channel.name },
+        agent: { id: agent.id, name: agent.name, deviceId: agent.deviceId, chatId: agent.chatId }
+      });
+    }
+
+    const channelId = parts[1];
+    if (!channelId) return json({ error: "not_found" }, 404);
+
+    if (parts.length === 3 && parts[2] === "rotate" && request.method === "POST") {
+      const found = this.readWebhookChannel(channelId);
+      if (!found) return json({ error: "not_found", message: "Webhook channel not found." }, 404);
+      const body = (await request.json().catch(() => null)) as { token?: string; tokenHash?: string } | null;
+      if (!body?.token || !body.tokenHash) {
+        return json({ error: "bad_request", message: "Missing token." }, 400);
+      }
+      const now = Date.now();
+      this.sql.exec(
+        "UPDATE webhook_channels SET token = ?, token_hash = ?, updated_at = ? WHERE id = ?",
+        body.token,
+        body.tokenHash,
+        now,
+        channelId
+      );
+      const updated = this.readWebhookChannel(channelId);
+      return json({ channel: updated!.channel, previousTokenHash: found.tokenHash });
+    }
+
+    if (parts.length === 2 && request.method === "PATCH") {
+      const found = this.readWebhookChannel(channelId);
+      if (!found) return json({ error: "not_found", message: "Webhook channel not found." }, 404);
+      const body = (await request.json().catch(() => null)) as {
+        name?: string;
+        agentId?: string;
+        enabled?: boolean;
+      } | null;
+      if (!body) return json({ error: "bad_request", message: "Invalid patch body." }, 400);
+      const nextName = body.name ?? found.channel.name;
+      const nextAgentId = body.agentId ?? found.channel.agentId;
+      const nextEnabled = body.enabled ?? found.channel.enabled;
+      if (body.agentId !== undefined && body.agentId !== found.channel.agentId) {
+        const agent = this.lookupAgentRow(body.agentId);
+        if (!agent || agent.state === "archived") {
+          return json({ error: "agent_not_found", message: "Select an active agent for this channel." }, 404);
+        }
+      }
+      const now = Date.now();
+      this.sql.exec(
+        "UPDATE webhook_channels SET name = ?, agent_id = ?, enabled = ?, updated_at = ? WHERE id = ?",
+        nextName,
+        nextAgentId,
+        nextEnabled ? 1 : 0,
+        now,
+        channelId
+      );
+      const updated = this.readWebhookChannel(channelId);
+      return json({ channel: updated!.channel });
+    }
+
+    if (parts.length === 2 && request.method === "DELETE") {
+      const found = this.readWebhookChannel(channelId);
+      if (!found) return json({ error: "not_found", message: "Webhook channel not found." }, 404);
+      this.sql.exec("DELETE FROM webhook_channels WHERE id = ?", channelId);
+      return json({ deleted: true, previousTokenHash: found.tokenHash });
+    }
+
+    return json({ error: "not_found" }, 404);
   }
 
   // ── WebSocket protocol ────────────────────────────────────────────────────

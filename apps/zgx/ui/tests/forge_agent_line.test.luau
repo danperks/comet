@@ -62,14 +62,53 @@ test("the sender's name opens its chat and leaves the line as it was", function(
 	expect(app:state("fixture_opened")).to_be("lead: Zeron")
 end)
 
-local function chat(): any
+test("a webhook's line names its channel, with no chat to open: the whole line folds", function()
+	local app = lines()
+	expect(app:has('role:button "Show the message" >> "Webhook from"')).to_be(true)
+	expect(app:has('"GitHub Deploys"')).to_be(true)
+	-- (A channel is no chat: nothing of it is a link.)
+	expect(app:has('role:link ~"GitHub Deploys"')).to_be(false)
+	expect(app:has('~"deploy"')).to_be(false)
+	-- Its name's press is the line's.
+	app:click('"GitHub Deploys"')
+	app:frames(20)
+	expect(app:has('~"deploy"')).to_be(true)
+	expect((app:state("forge_agent_lines_open") :: any).m5).to_be(true)
+	expect(app:state("fixture_opened")).to_be("")
+	app:click('"Webhook from"')
+	app:frames(20)
+	expect(app:has('~"deploy"')).to_be(false)
+	expect((app:state("forge_agent_lines_open") :: any).m5).to_be(nil)
+	expect(app:error()).to_be(nil)
+end)
+
+local function chat(command: string?): any
 	local app = mount("chat_fixture.luau")
 	app:resize(1000, 800)
 	app:frames(30)
-	app:command("forge_reply_from_chat")
+	app:command(command or "forge_reply_from_chat")
 	app:frames(30)
 	return app
 end
+
+test("in a chat, a webhook's trigger is a line, its payload under it once opened", function()
+	local app = chat("forge_webhook_message")
+	expect(app:has('#transcript >> "Webhook from"')).to_be(true)
+	expect(app:has('#transcript >> "GitHub Deploys"')).to_be(true)
+	expect(app:has('#transcript >> role:link ~"GitHub Deploys"')).to_be(false)
+	expect(app:has('#transcript >> ~"deploy"')).to_be(false)
+	app:click('#transcript >> "GitHub Deploys"')
+	app:frames(30)
+	expect(app:has('#transcript >> ~"deploy"')).to_be(true)
+	expect(app:has('#transcript >> role:button "Hide the message"')).to_be(true)
+	-- (Nothing opened beside it.)
+	for _, s in (app:state("panel_sessions") :: any) or {} do
+		for _, tab in s.tabs do
+			expect(tab.kind == "side_chat").to_be(false)
+		end
+	end
+	expect(app:error()).to_be(nil)
+end)
 
 test("in a chat, another chat's reply is a line, its words under it once opened", function()
 	local app = chat()

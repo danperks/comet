@@ -168,6 +168,14 @@ pub const BLOCKED: &[&str] = &[
     // address it's given, and the setting that lets it.)
     "forge.link.want",
     "forge.link.enable",
+    // (Webhook trigger channels, src/webhooks: listing reveals secret URLs;
+    // the rest create, mutate, rotate, delete, or trigger channels.)
+    "webhooks.list",
+    "webhooks.create",
+    "webhooks.update",
+    "webhooks.rotate",
+    "webhooks.delete",
+    "webhooks.test",
 ];
 
 pub fn blocked(action: &str) -> bool {

@@ -63,7 +63,13 @@ const REFUSED: [string, string][] = [
   ["GET", "/registry/o/stats"],
   ["POST", "/registry/o/reset"],
   ["POST", "/registry/o/push-target"],
-  ["DELETE", "/registry/o/push-target"]
+  ["DELETE", "/registry/o/push-target"],
+  // Webhook channel management is owner-only.
+  ["GET", "/webhooks"],
+  ["POST", "/webhooks"],
+  ["PATCH", "/webhooks/ch-1"],
+  ["POST", "/webhooks/ch-1/rotate"],
+  ["DELETE", "/webhooks/ch-1"]
 ];
 
 describe("runner policy", () => {

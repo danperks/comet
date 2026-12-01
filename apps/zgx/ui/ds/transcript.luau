@@ -124,8 +124,9 @@ export type Message = {
 	to_mark: Mark.Name?,
 	-- A person's that another chat sent: which, and its title when it was sent
 	-- (Forge: and `reply`, its turn's reply Zeron delivered, not a message it
-	-- sent).
-	sender: { chat: string, title: string, reply: boolean? }?,
+	-- sent). Or a webhook channel's (`kind = "webhook"`, no chat): its name
+	-- when it fired.
+	sender: AgentLine.Sender?,
 	-- Forge: a person's that Stop cancelled before it ran. It stays, dimmed,
 	-- with why and "Send again" under it (`on_retry`, ds/forge_not_sent).
 	not_sent: boolean?,

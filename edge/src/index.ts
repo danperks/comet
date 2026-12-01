@@ -114,6 +114,7 @@ import { handleOnboardingRoute } from "./onboarding-routes";
 import { handlePluginKeyRoute } from "./plugin-keys";
 import { handleVaultRoute } from "./vault-routes";
 import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
+import { handleWebhookManageRoute, handleWebhookTriggerRoute } from "./webhooks";
 import installSh from "./install.sh";
 
 export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, ScreenRelayRoom, CloudAccount, CloudIndex, UserDirectory };
@@ -171,6 +172,11 @@ export default {
     const modelList = await modelListRoute(request, env, url);
     if (modelList) return modelList;
 
+    // ── webhook triggers (token-authenticated, pre-bearer & pre-selfhost
+    //    origin gate so external services can POST with the channel secret) ─
+    const webhookTriggered = await handleWebhookTriggerRoute(request, env, ctx, url);
+    if (webhookTriggered) return webhookTriggered;
+
     // ── self-host (AUTH_MODE=none): everything past this line acts as the
     //    owner with no bearer, so a browser page must not get there ────────
     const selfhostRefused = selfhostRefusal(env, request);
@@ -226,6 +232,8 @@ export default {
     if (onboardingRouted) return onboardingRouted;
     const pluginKeysRouted = await handlePluginKeyRoute(request, env, auth, url);
     if (pluginKeysRouted) return pluginKeysRouted;
+    const webhooksRouted = await handleWebhookManageRoute(request, env, auth, url);
+    if (webhooksRouted) return webhooksRouted;
 
     const cloudRouted = await handleCloudRoute(request, env, auth, url);
     if (cloudRouted) return cloudRouted;

@@ -4,16 +4,19 @@
 --
 --   Reply from [mark] Chat ⌄        Message from [mark] Chat ⌄
 --   Message from Agent [tile] Name ⌄      (its sender an Agent's coordinator)
+--   Webhook from [bolt] Channel ⌄         (a webhook channel woke its Agent)
 --
 -- The line folds and shows the message under it (folded until asked for:
 -- agents' traffic is there to open, not to read past); the sender's name
--- opens that chat, when it's one this workspace lists. The GPUI app's
+-- opens that chat, when it's one this workspace lists. A webhook's channel
+-- is no chat to open: its whole line folds. The GPUI app's
 -- `transcript/agent_line.rs`.
 --
 --   AgentLine.line { id, sender, chat_of, open }   the line
 --   AgentLine.body(id, build, gap?)  what `build` makes, while the line is open
 --   AgentLine.is_open(id)        tracked
 --   AgentLine.lead(reply, agent) which lead a sender reads with (pure)
+--   AgentLine.is_webhook(sender) a webhook channel's, not a chat's (pure)
 --
 -- Which lines are open is one map by message id (`forge_agent_lines_open`),
 -- holding only those: a row scrolled away and back is as it was left.
@@ -25,9 +28,11 @@ local locale = require("@self/locale")
 
 local M = {}
 
--- Who sent it, as the host says (src/chat.rs `message`): the chat, its title
--- when it was sent, and whether this is its turn's reply.
-export type Sender = { chat: string, title: string, reply: boolean? }
+-- Who sent it, as the host says (src/chat.rs `message`). A chat: its id
+-- (`chat`), its title when it was sent, and whether this is its turn's
+-- reply. A webhook channel (`kind = "webhook"`): its id (`channel`) and its
+-- name when it fired, with no chat.
+export type Sender = { title: string, chat: string?, reply: boolean?, kind: string?, channel: string? }
 -- The Agent a chat coordinates (account/forge_agents): its name, and its
 -- tile when the app has one to draw (ds/agent_tile, at 14).
 export type Agent = { name: string, tile: (() -> Node)? }
@@ -61,12 +66,21 @@ function M.lead(reply: boolean?, agent: boolean): "message_from_agent" | "reply_
 	return if agent then "message_from_agent" elseif reply then "reply_from" else "message_from"
 end
 
+function M.is_webhook(sender: Sender): boolean
+	return sender.kind == "webhook"
+end
+
 function M.line(props: Props): Node
 	local from = props.sender
+	local webhook = M.is_webhook(from)
+	local chat = if webhook then nil else from.chat
 	local function now(): Listed?
-		return if props.chat_of then (props.chat_of(from.chat) :: any) else nil
+		return if chat and props.chat_of then (props.chat_of(chat) :: any) else nil
 	end
 	local function lead(): string
+		if webhook then
+			return locale.s("ds.transcript.webhook_from")
+		end
 		local c = now()
 		local which = M.lead(from.reply, c ~= nil and c.agent ~= nil)
 		if which == "message_from_agent" then
@@ -89,6 +103,16 @@ function M.line(props: Props): Node
 	-- The sender: its mark and name. Listed, it opens the chat (and the
 	-- press stays its own: the line doesn't fold under it).
 	local function name(kind: string): Node
+		if kind == "webhook" then
+			-- (No chat behind it: a press anywhere folds the line.)
+			return ui.row {
+				gap = ui.raw(5, "Zeron's caption mark-to-name gap"),
+				items = "center",
+				min_w = 0,
+				ui.div { aria_hidden = true, shrink = 0, Icon { name = "fast-tier", size = 14 } },
+				ui.text { title, literal = true, truncate = true, weight = "$font.weight.medium" },
+			}
+		end
 		local c = now()
 		local mark = if c then c.mark else nil
 		local tile = if c and c.agent then c.agent.tile else nil
@@ -103,7 +127,8 @@ function M.line(props: Props): Node
 			},
 			ui.text { title, literal = true, truncate = true, weight = "$font.weight.medium" },
 		}
-		if kind ~= "unknown" then
+		if kind ~= "unknown" and chat then
+			local to = chat
 			it.role = "link"
 			it.label = function(): string
 				return `{lead()} {title()}`
@@ -112,7 +137,7 @@ function M.line(props: Props): Node
 			it.hover = { color = "$text.primary" }
 			it.on_click = function()
 				if props.open then
-					props.open(from.chat, title())
+					props.open(to, title())
 				end
 			end
 		end
@@ -158,6 +183,9 @@ function M.line(props: Props): Node
 			-- (Made again when the chat is listed or isn't, its mark or its
 			-- Agent changes; its title follows in place.)
 			ui.presence(function(): string
+				if webhook then
+					return "webhook"
+				end
 				local c = now()
 				if not c then
 					return "unknown"

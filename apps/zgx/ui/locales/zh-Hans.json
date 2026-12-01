@@ -805,7 +805,8 @@
         "asks": "有问题",
         "failed": "失败",
         "untitled": "子代理"
-      }
+      },
+      "webhook_from": "Webhook 来自"
     },
     "user_message": {
       "open_named": "打开 {name}",
@@ -2763,6 +2764,113 @@
       "org": {
         "label": "组织"
       }
+    },
+    "agents": {
+      "title": "智能体",
+      "terms": "智能体 webhook 频道 通道 触发 触发器 钩子 网址 url 密钥 令牌 token curl api 自动化 agents channel trigger secret",
+      "description": "从 Zeron 之外唤醒智能体：一次部署、一个表单、一个定时任务，任何能发送请求的东西都可以。",
+      "channels": {
+        "title": "Webhook 频道",
+        "description": "每个频道是一个带密钥的 URL，背后对应一个智能体。向 /webhooks/zwh_… 发送 POST 请求（内容不限），该智能体就会被唤醒，并把请求正文当作消息收到。URL 中的密钥是唯一的凭证，请像对待密码一样保管。",
+        "terms": "webhook url post 触发 唤醒 密钥 zwh trigger secret",
+        "add": "添加频道",
+        "add_terms": "新建 创建 webhook 频道 url new create channel"
+      },
+      "empty": {
+        "title": "还没有频道",
+        "body": "添加一个频道，即可获得一个能唤醒你某个智能体的 URL。"
+      },
+      "no_agents": {
+        "title": "请先创建智能体",
+        "body": "频道用来唤醒智能体，而你还没有智能体。请先在侧边栏的“智能体”部分创建一个，再回到这里为它添加频道。"
+      },
+      "unloaded": {
+        "title": "无法加载你的频道"
+      },
+      "signed_out": {
+        "title": "登录后即可使用 Webhook",
+        "body": "频道属于你的 Zeron 账户。"
+      },
+      "stale": "无法刷新：{why}",
+      "error": {
+        "offline": "你已离线。联网后请重试。",
+        "signed_out": "请登录以管理 Webhook 频道。",
+        "limit_reached": "频道数量已达上限。请删除一个后再添加。",
+        "agent_not_found": "该智能体已不存在。请选择其他智能体。",
+        "invalid_name": "名称需为 1 到 {max} 个字符。",
+        "not_found": "该频道已不存在。",
+        "channel_disabled": "频道已关闭。开启后才能触发。",
+        "agent_paused": "它的智能体已暂停。恢复智能体后才能触发。",
+        "agent_unavailable": "它的智能体已归档或删除。请选择其他智能体。",
+        "host_offline": "智能体所在的设备处于离线状态。",
+        "rate_limited": "请求过于频繁。请稍后重试。",
+        "too_large": "内容过大。",
+        "unavailable": "暂时无法连接 Zeron。请稍后重试。",
+        "busy": "上一项更改仍在进行。请稍后重试。",
+        "failed": "出了点问题。请重试。"
+      },
+      "add": {
+        "title": "添加 Webhook 频道",
+        "body": "按调用方为它命名，并选择它要唤醒的智能体。",
+        "name": "名称",
+        "name_placeholder": "GitHub 部署",
+        "name_long": "名称最多 {max} 个字符。",
+        "agent": "智能体",
+        "choose_agent": "选择智能体",
+        "confirm": "添加频道",
+        "added": "频道已添加",
+        "added_body": "它的 URL 已显示。请拷贝到要调用它的地方。"
+      },
+      "row": {
+        "off": "已关闭",
+        "enable": "开启 {name}",
+        "more": "{name} 的更多操作",
+        "name_of": "{name} 的名称",
+        "agent": "智能体",
+        "agent_description": "收到发往此频道的内容后被唤醒。",
+        "agent_paused": "该智能体暂停期间，触发会被拒绝。",
+        "agent_missing": "该智能体已归档或删除。请选择其他智能体，以便频道继续工作。",
+        "missing": "缺失",
+        "unknown_agent": "未知智能体",
+        "change_agent": "{name} 的智能体：{agent}",
+        "no_agents": "没有可选的智能体",
+        "url": "Webhook URL",
+        "url_of": "{name} 的 Webhook URL",
+        "show_url": "显示 URL",
+        "hide_url": "隐藏 URL",
+        "copy_url": "拷贝 URL",
+        "copy_curl": "拷贝 curl",
+        "copied": "已拷贝",
+        "send_test": "发送测试",
+        "never": "从未触发",
+        "count": "{n, plural, other {已触发 # 次}}",
+        "count_last": "{n, plural, other {已触发 # 次}} · {ago}",
+        "paused": "已暂停"
+      },
+      "test": {
+        "delivered": "已送达 {agent}",
+        "queued": "已排队，待 {agent} 的设备重新上线后送达",
+        "sent": "已发送给 {agent}",
+        "failed": "测试失败。{why}"
+      },
+      "rotate": {
+        "action": "轮换密钥",
+        "title": "要轮换 {name} 的密钥吗？",
+        "body": "当前的 URL 会立即失效。所有调用它的地方都需要换成新的 URL。",
+        "confirm": "轮换密钥",
+        "done": "密钥已轮换",
+        "done_body": "新的 URL 已显示。请更新调用此频道的地方。",
+        "failed": "无法轮换密钥"
+      },
+      "delete": {
+        "title": "要删除 {name} 吗？",
+        "body": "它的 URL 会立即失效。此操作无法撤销。",
+        "confirm": "删除频道",
+        "failed": "无法删除频道"
+      },
+      "couldnt_rename": "无法重命名频道",
+      "couldnt_assign": "无法更改智能体",
+      "couldnt_change": "无法更改频道"
     }
   },
   "common": {

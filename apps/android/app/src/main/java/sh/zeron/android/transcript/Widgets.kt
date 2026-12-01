@@ -263,6 +263,7 @@ private fun AssetIcon(name: String, tint: Color) {
         "square", "checkmark.square.fill" -> return TaskBox(name != "square", tint)
         // A sender caption's chat whose provider isn't known.
         "bubble.left" -> return ZIcon(ZIcons.Chat, null, Modifier.fillMaxSize(), tint = tint)
+        "bolt" -> return ZIcon(ZIcons.Globe, null, Modifier.fillMaxSize(), tint = tint)
         "arrow.triangle.branch" -> return ZIcon(ZIcons.Branch, null, Modifier.fillMaxSize(), tint = tint)
         "exclamationmark.triangle" -> return ZIcon(ZIcons.Warning, null, Modifier.fillMaxSize(), tint = tint)
         "questionmark.bubble" -> return ZIcon(ZIcons.Chat, null, Modifier.fillMaxSize(), tint = tint)

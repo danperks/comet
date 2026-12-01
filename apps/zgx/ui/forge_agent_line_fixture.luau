@@ -1,6 +1,6 @@
 -- Forge: the line over a message another chat sent (ds/forge_agent_line), as
 -- each sender reads: a listed chat's message, its turn's reply, a chat no
--- longer listed, and an Agent's coordinator. For captures and tests
+-- longer listed, an Agent's coordinator, and a webhook channel. For captures and tests
 -- (tests/forge_agent_line; `fixture=forge_agent_line_fixture.luau`).
 
 ui.theme.strict("warn")
@@ -45,6 +45,7 @@ return ui.column {
 	line("m2", { chat = "flake", title = "t-3: Fix the flake", reply = true }, "Done."),
 	line("m3", { chat = "gone", title = "Gone chat", reply = true }, "Nobody home."),
 	line("m4", { chat = "lead", title = "Lead's session" }, "Report when done."),
+	line("m5", { kind = "webhook", channel = "ch-1", title = "GitHub Deploys" }, '{"event":"deploy","status":"ok"}'),
 	ui.text { function(): string
 		return `opened {opened:get()}`
 	end, color = "$text.tertiary" },

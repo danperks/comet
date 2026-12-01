@@ -172,6 +172,30 @@ fn agent_messages_show_their_sender_over_the_bubble() {
 }
 
 #[test]
+fn webhook_messages_fold_to_a_quiet_line_and_expand_to_their_body() {
+    let mut w = worker(390.0);
+    let text = zeron_proto::webhooks::webhook_message("GitHub Deploys", "ch-gh", "Deploy succeeded.");
+    w.input = debug_input(vec![DebugEntry { id: "u".into(), user: true, text, streaming: false }], false);
+    // Folded by default: channel name, chevron, no bubble.
+    let folded = w.pass();
+    let d = folded.display(0).unwrap();
+    assert!(d.text.starts_with("Webhook from \u{2060} GitHub Deploys"), "{}", d.text);
+    assert!(!d.text.contains("Deploy succeeded."), "{}", d.text);
+    assert!(d.boxes.iter().all(|b| b.color != display::ColorRole::UserBubble));
+    assert!(d.widgets.iter().any(|w| matches!(w.kind, display::WidgetKind::Disclosure { expanded: false })));
+    // Expanding shows the body without the routing header.
+    let key = folded.placement(0).unwrap().key;
+    w.builder.expanded.insert(key);
+    w.builder.invalidate(key);
+    let frame = w.pass();
+    let d = frame.display(0).unwrap();
+    assert!(d.text.starts_with("Webhook from \u{2060} GitHub Deploys"), "{}", d.text);
+    assert!(d.text.contains("Deploy succeeded."), "{}", d.text);
+    assert!(!d.text.contains("ch-gh"), "{}", d.text);
+    assert!(d.widgets.iter().any(|w| matches!(&w.kind, display::WidgetKind::Icon { name, .. } if name == "bolt")));
+}
+
+#[test]
 fn a_wake_shows_nothing_and_its_reply_reads_on() {
     let mut w = worker(390.0);
     let item = |title: &str, status| zeron_proto::WakeItem {

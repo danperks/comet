@@ -25,6 +25,7 @@ import { handleVaultRoute } from "../../src/vault-routes";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
 import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
+import { handleWebhookManageRoute, handleWebhookTriggerRoute } from "../../src/webhooks";
 export { DeviceRoom } from "../../src/device-room";
 export { ChatRoom } from "../../src/chat-room";
 export { PreviewRoom } from "../../src/preview-room";
@@ -217,6 +218,8 @@ export default {
     if (release) return release;
     const modelList = await modelListRoute(request, env, url);
     if (modelList) return modelList;
+    const webhookTriggered = await handleWebhookTriggerRoute(request, env, ctx, url);
+    if (webhookTriggered) return webhookTriggered;
     const admin = await handleAdminRoute(request, env, url);
     if (admin) return admin;
     const billing = await handleBillingPublicRoute(request, env, url);
@@ -237,6 +240,8 @@ export default {
     if (onboarding) return onboarding;
     const pluginKeys = await handlePluginKeyRoute(request, env, auth, url);
     if (pluginKeys) return pluginKeys;
+    const webhooks = await handleWebhookManageRoute(request, env, auth, url);
+    if (webhooks) return webhooks;
     const cloud = await handleCloudRoute(request, env, auth, url);
     if (cloud) return cloud;
     const vault = await handleVaultRoute(request, env, auth, url);

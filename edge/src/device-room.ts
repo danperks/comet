@@ -18,6 +18,13 @@
  * render last-known state while the live RPC happens at confirm time.
  */
 import { ensureNudges, enqueueNudge, pendingNudges, acknowledgeNudge, NUDGE_PAGE } from "./device-nudges";
+import {
+  acknowledgeWebhook,
+  enqueueWebhook,
+  ensureWebhooks,
+  pendingWebhooks,
+  WEBHOOK_PAGE
+} from "./device-webhooks";
 import { BytesReader, BytesWriter } from "loro-protocol";
 import { createBlobStore, getJsonBlob, putJsonBlob, type BlobStore } from "./blobs";
 import { AUTH_USER_HEADER, CALLER_DEVICE_HEADER, type Env } from "./env";
@@ -66,6 +73,8 @@ interface SocketState {
   joinedAt?: number;
   nudgeAck?: boolean;
   nudgeInflight?: string[];
+  webhookAck?: boolean;
+  webhookInflight?: string[];
 }
 
 const HOST_TAG = "host";
@@ -100,7 +109,13 @@ const RELAY_KIND = " relay";
  * command sent to a chat the host hasn't warm-opened is never stranded. */
 export const NUDGE_KIND = "nudge";
 const NUDGE_ACK_KIND = "nudgeAck";
+/** Durable webhook trigger frames: payload is a JSON `WebhookTrigger`.
+ * Delivered only to hosts that opt in with `webhookAck=1` and retained in
+ * SQLite until the host replies with `webhookAck`. */
+export const WEBHOOK_KIND = "webhook";
+const WEBHOOK_ACK_KIND = "webhookAck";
 const CHAT_ID_RE = /^[A-Za-z0-9_-]{1,64}$/;
+const DELIVERY_ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
 
 export class DeviceRoom implements DurableObject {
   private readonly ctx: DurableObjectState;
@@ -113,6 +128,7 @@ export class DeviceRoom implements DurableObject {
       "CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)"
     );
     ensureNudges(ctx.storage.sql);
+    ensureWebhooks(ctx.storage.sql);
     this.blobs = createBlobStore(ctx.storage.sql);
     ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair("ping", "pong"));
   }
@@ -200,10 +216,15 @@ export class DeviceRoom implements DurableObject {
         ...(runner ? { runner } : {}),
         joinedAt: Date.now(),
         nudgeAck: url.searchParams.get("nudgeAck") === "1",
-        nudgeInflight: []
+        nudgeInflight: [],
+        webhookAck: url.searchParams.get("webhookAck") === "1",
+        webhookInflight: []
       };
       pair[1].serializeAttachment(state);
-      if (role === "host") this.replayNudges(pair[1]);
+      if (role === "host") {
+        this.replayNudges(pair[1]);
+        this.replayWebhooks(pair[1]);
+      }
       // Tells the dialer its device was stamped (device-link.ts).
       const headers = callerDevice ? { [CALLER_DEVICE_HEADER]: callerDevice } : undefined;
       return new Response(null, { status: 101, webSocket: pair[0], headers });
@@ -275,6 +296,28 @@ export class DeviceRoom implements DurableObject {
       return json({ delivered: !!host, queued: true });
     }
 
+    // Durable webhook trigger (webhooks.ts). Internal only (index.ts never
+    // forwards `/device/:id/webhook`): queued in SQLite and replayed to the
+    // host once it connects with `webhookAck=1`.
+    if (url.pathname === "/webhook" && request.method === "POST") {
+      if (!owner) this.setMeta("owner", userId);
+      else if (owner !== userId) return json({ error: "forbidden" }, 403);
+      const body = (await request.json().catch(() => null)) as
+        | { deliveryId?: unknown; channelId?: unknown; agentId?: unknown }
+        | null;
+      const deliveryId = typeof body?.deliveryId === "string" ? body.deliveryId : "";
+      if (!DELIVERY_ID_RE.test(deliveryId) || typeof body?.channelId !== "string" || typeof body?.agentId !== "string") {
+        return json({ error: "bad_webhook" }, 400);
+      }
+      const queued = enqueueWebhook(this.ctx.storage.sql, deliveryId, JSON.stringify(body));
+      if (!queued) return json({ error: "webhook_queue_full", retryable: true }, 503);
+      const host = this.liveHost();
+      const hostState = host ? (host.deserializeAttachment() as SocketState | null) : null;
+      const canDeliver = Boolean(host && hostState?.webhookAck);
+      if (host && canDeliver) this.replayWebhooks(host);
+      return json({ delivered: canDeliver, queued: true });
+    }
+
     return new Response("not found", { status: 404 });
   }
 
@@ -297,13 +340,32 @@ export class DeviceRoom implements DurableObject {
     if (sent || inflight.size) this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now() + 5000));
   }
 
+  private replayWebhooks(host: WebSocket): void {
+    const state = host.deserializeAttachment() as SocketState;
+    if (!state.webhookAck) return;
+    const inflight = new Set(state.webhookInflight ?? []);
+    let sent = 0;
+    for (const row of pendingWebhooks(this.ctx.storage.sql)) {
+      if (inflight.has(row.delivery_id)) continue;
+      if (inflight.size >= WEBHOOK_PAGE) break;
+      this.deliver(host, { s: row.delivery_id, k: WEBHOOK_KIND }, new TextEncoder().encode(row.payload));
+      inflight.add(row.delivery_id);
+      sent++;
+    }
+    state.webhookInflight = [...inflight];
+    host.serializeAttachment(state);
+    if (sent || inflight.size) this.ctx.waitUntil(this.ctx.storage.setAlarm(Date.now() + 5000));
+  }
+
   async alarm(): Promise<void> {
     const host = this.liveHost();
     if (!host) return; // Next join replays durable receipts.
     const state = host.deserializeAttachment() as SocketState;
     state.nudgeInflight = [];
+    state.webhookInflight = [];
     host.serializeAttachment(state);
     this.replayNudges(host);
+    this.replayWebhooks(host);
   }
 
   webSocketMessage(ws: WebSocket, message: ArrayBuffer | string): void {
@@ -339,6 +401,18 @@ export class DeviceRoom implements DurableObject {
           state.nudgeInflight = (state.nudgeInflight ?? []).filter((t) => t !== ack.token);
           ws.serializeAttachment(state);
           this.replayNudges(ws);
+        }
+      } catch { /* malformed ACK cannot retire work */ }
+      return;
+    }
+    if (frame.header.k === WEBHOOK_ACK_KIND && state.webhookAck) {
+      try {
+        const ack = JSON.parse(new TextDecoder().decode(frame.payload)) as { deliveryId?: string };
+        if (typeof ack.deliveryId === "string" && DELIVERY_ID_RE.test(ack.deliveryId)) {
+          acknowledgeWebhook(this.ctx.storage.sql, ack.deliveryId);
+          state.webhookInflight = (state.webhookInflight ?? []).filter((id) => id !== ack.deliveryId);
+          ws.serializeAttachment(state);
+          this.replayWebhooks(ws);
         }
       } catch { /* malformed ACK cannot retire work */ }
       return;

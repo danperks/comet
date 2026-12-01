@@ -85,6 +85,7 @@ mod screen_share;
 mod session_home;
 mod sessions;
 mod settings;
+mod webhooks;
 #[cfg(target_os = "macos")]
 mod system_sound;
 mod terminal;
@@ -923,6 +924,7 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         visuals::install(cx, &host);
         // Settings' account, organization and engine calls (src/settings.rs).
         settings::install(cx, &host);
+        webhooks::install(&host);
         // The installed fonts, for Settings → Appearance's font pickers
         // (src/fonts.rs).
         fonts::install(&host);

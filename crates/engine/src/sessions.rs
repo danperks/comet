@@ -2337,7 +2337,8 @@ impl SessionsEngine {
         message_id: Option<String>,
         issued_at: i64,
     ) -> Result<SteerOutcome, EngineError> {
-        let from_another_chat = zeron_proto::agent_messages::agent_message_sender(prompt).is_some();
+        let from_another_chat = zeron_proto::agent_messages::agent_message_sender(prompt).is_some()
+            || zeron_proto::webhooks::webhook_message_sender(prompt).is_some();
         if !from_another_chat
             && self.steer_stops_tool(chat_id)
             && self.stop_turn_keeping_runtime(chat_id).await

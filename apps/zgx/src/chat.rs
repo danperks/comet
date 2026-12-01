@@ -5782,16 +5782,38 @@ pub(crate) fn message(entry: &Json, model: Option<&str>) -> Option<Value> {
                     ("sender", Value::Nil),
                 ]));
             }
-            // A message from another chat: its routing header is the agent's to
-            // read; the transcript shows who sent it, over its words.
-            let sender = zeron_proto::agent_messages::agent_message_sender(&text);
-            let body = sender.as_ref().map_or(text.as_str(), |(_, body)| *body);
-            let sender = sender.as_ref().map_or(Value::Nil, |(from, _)| {
+            // A message from another chat or a webhook trigger: its routing
+            // header is the agent's to read; the transcript shows who sent it,
+            // over its words.
+            let agent_sender = zeron_proto::agent_messages::agent_message_sender(&text);
+            let webhook_sender = if agent_sender.is_none() {
+                zeron_proto::webhooks::webhook_message_sender(&text)
+            } else {
+                None
+            };
+            let body = agent_sender
+                .as_ref()
+                .map(|(_, body)| *body)
+                .or_else(|| webhook_sender.as_ref().map(|(_, body)| *body))
+                .unwrap_or(text.as_str());
+            let sender = if let Some((from, _)) = agent_sender {
                 // Forge: `reply`, what Zeron delivered when that chat's turn
                 // ended, not a message it sent (src/forge_agent_lines.rs).
                 let reply = Value::Bool(crate::forge_agent_lines::is_reply(&text));
-                Value::record([("chat", Value::from(from.chat_id.as_str())), ("title", Value::from(from.title.as_str())), ("reply", reply)])
-            });
+                Value::record([
+                    ("chat", Value::from(from.chat_id.as_str())),
+                    ("title", Value::from(from.title.as_str())),
+                    ("reply", reply),
+                ])
+            } else if let Some((wh, _)) = webhook_sender {
+                Value::record([
+                    ("kind", Value::from("webhook")),
+                    ("channel", Value::from(wh.channel_id.as_str())),
+                    ("title", Value::from(wh.channel_name.as_str())),
+                ])
+            } else {
+                Value::Nil
+            };
             let (words, mut paths) = split_attachments(body);
             // (An Appshot's context isn't what the person said: its picture
             // says which app instead.)
@@ -8902,6 +8924,20 @@ mod tests {
         let m = message(&said(typed.to_owned()), None).unwrap();
         assert!(m.field("sender").is_none_or(|s| matches!(s, Value::Nil)));
         assert!(is(m.field("text"), typed));
+    }
+
+    #[test]
+    fn a_webhook_trigger_message_carries_webhook_sender_and_body() {
+        let said = |text: String| json!({ "id": "u", "role": "user", "parts": [{ "kind": "text", "id": "t", "text": text }] });
+        let raw = zeron_proto::webhooks::webhook_message("GitHub Deploys", "ch-1", "Deploy finished.");
+        let m = message(&said(raw), None).unwrap();
+        let sender = m.field("sender").unwrap();
+        let is = |v: Option<&Value>, want: &str| matches!(v, Some(Value::Str(s)) if s.as_ref() == want);
+        assert!(is(sender.field("kind"), "webhook"));
+        assert!(is(sender.field("channel"), "ch-1"));
+        assert!(is(sender.field("title"), "GitHub Deploys"));
+        assert!(is(m.field("text"), "Deploy finished."));
+        assert!(is(m.field("copy"), "Deploy finished."));
     }
 
     /// Chats attached travel in a block after the words (carried.luau

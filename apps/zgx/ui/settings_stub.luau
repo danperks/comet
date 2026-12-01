@@ -26,6 +26,8 @@ local host = require("@app/screens/settings/host")
 require("./screen_stub")
 -- (Forge: a machine's vitals, the Machines page's.)
 require("./forge_machines_stub")
+-- (Forge: the account's webhook channels, Settings → Agents'.)
+require("./webhooks_stub")
 local api = require("@account/api")
 local auth = require("@account/auth")
 

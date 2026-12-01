@@ -724,6 +724,7 @@ const SECRET_PREFIXES: &[&str] = &[
     "glpat-",
     "AKIA",
     "ya29.",
+    "zwh_",
 ];
 
 enum RedactedCore {
