@@ -845,6 +845,7 @@ final class AppModel {
     /// and the core renames both in one write. Throws when the name is not
     /// one an Agent may have, so the caller can say why.
     func renameAgent(chatId: String, name: String) throws { try client?.renameSession(chatId: chatId, title: name) }
+    func reorderAgents(_ agentIds: [String]) { attempt("reorder agents") { try client?.reorderAgents(agentIds: agentIds) } }
     func markSeen(_ id: String) { attempt("seen") { try client?.markSeen(chatId: id) } }
 
     // MARK: Sessions

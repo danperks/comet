@@ -1554,3 +1554,93 @@ async fn a_coordinator_s_run_is_served_the_coordinator_tools() {
     assert!(reason.contains(&agent_id) && reason.contains(&new_chat), "{reason}");
     w.core.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn reordering_agents_via_rpc_updates_list_watch_and_persists() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let data = tmp.path().join("data");
+    let core = engine(&data).await;
+    let repo = tmp.path().join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::process::Command::new("git")
+        .args(["init", "-q"])
+        .current_dir(&repo)
+        .status()
+        .unwrap();
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    client
+        .call(
+            methods::MUTATE,
+            json!({
+                "op": "createSpace",
+                "spaceId": "space-1",
+                "deviceId": core.device_id,
+                "path": repo.to_string_lossy(),
+                "gitDetected": true,
+            }),
+        )
+        .await
+        .unwrap();
+
+    let mut created = Vec::new();
+    for name in ["Alpha", "Beta", "Gamma"] {
+        let a = client
+            .call(
+                methods::CREATE_AGENT,
+                json!({
+                    "name": name,
+                    "spaceIds": ["space-1"],
+                    "coordinator": { "harness": "mock", "sandbox": "workspace-write" },
+                }),
+            )
+            .await
+            .expect("CreateAgent");
+        created.push(a["id"].as_str().unwrap().to_owned());
+    }
+    let [a, b, c] = [created[0].clone(), created[1].clone(), created[2].clone()];
+
+    let ids_from = |val: &Value| -> Vec<String> {
+        val["agents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|r| r["id"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    let initial = client.call(methods::LIST_AGENTS, json!({})).await.unwrap();
+    assert_eq!(ids_from(&initial), vec![a.clone(), b.clone(), c.clone()]);
+
+    let mut watch = client
+        .subscribe(methods::WATCH_AGENTS, json!({}))
+        .await
+        .unwrap();
+    let first_frame = watch.recv().await.expect("initial watch frame");
+    assert_eq!(ids_from(&first_frame), vec![a.clone(), b.clone(), c.clone()]);
+
+    let desired = vec![c.clone(), a.clone(), b.clone()];
+    let reordered = client
+        .call(methods::REORDER_AGENTS, json!({ "agentIds": desired }))
+        .await
+        .expect("ReorderAgents");
+    assert_eq!(ids_from(&reordered), desired);
+
+    let listed = client.call(methods::LIST_AGENTS, json!({})).await.unwrap();
+    assert_eq!(ids_from(&listed), desired);
+
+    let next_frame = tokio::time::timeout(Duration::from_secs(5), watch.recv())
+        .await
+        .expect("watch update timely")
+        .expect("watch update frame");
+    assert_eq!(ids_from(&next_frame), desired);
+
+    core.shutdown().await;
+    drop(core);
+
+    // Persists across engine restart.
+    let core = engine(&data).await;
+    let client = zeron_rpc::memory_client(core.rpc_service());
+    let after_restart = client.call(methods::LIST_AGENTS, json!({})).await.unwrap();
+    assert_eq!(ids_from(&after_restart), desired);
+    core.shutdown().await;
+}

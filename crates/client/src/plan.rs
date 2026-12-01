@@ -274,6 +274,7 @@ mod tests {
             output_truncated: false,
             preview_paths: Vec::new(),
             review: None,
+            chats: Vec::new(),
         }
     }
 

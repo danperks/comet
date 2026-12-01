@@ -17,6 +17,7 @@ pub fn handles(method: &str) -> bool {
         method,
         methods::CREATE_AGENT
             | methods::UPDATE_AGENT
+            | methods::REORDER_AGENTS
             | methods::LIST_AGENTS
             | methods::WATCH_AGENTS
             | methods::AGENT_FOR_CHAT
@@ -65,6 +66,12 @@ struct AgentParams {
 struct UpdateParams {
     agent_id: String,
     patch: AgentPatch,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ReorderParams {
+    agent_ids: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -171,6 +178,14 @@ pub async fn handle(hubs: &AgentHubs, method: &str, params: Value) -> Result<Rpc
                     .update(&p.agent_id, &p.patch)
                     .map_err(failed)?,
             )
+        }
+        methods::REORDER_AGENTS => {
+            let p: ReorderParams = parse_params(params)?;
+            let agents = hubs
+                .workspace()?
+                .reorder_agents(&p.agent_ids)
+                .map_err(failed)?;
+            RpcReply::value(&json!({ "agents": agents }))
         }
         methods::AGENT_DETAIL => {
             let p: AgentParams = parse_params(params)?;

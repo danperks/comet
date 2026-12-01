@@ -888,7 +888,13 @@ impl SessionDoc {
     /// ([`Self::read_entries_cached`]); [`Self::read_entries_whole`] reads
     /// them all.
     pub fn read_entries(&self) -> Result<Vec<SessionMessageEntry>, DocError> {
-        Ok(self.read_entries_shared()?.iter().map(|e| (**e).clone()).collect())
+        let mut entries: Vec<SessionMessageEntry> = self
+            .read_entries_shared()?
+            .iter()
+            .map(|e| (**e).clone())
+            .collect();
+        forge_compat::stamp_child_status(&self.doc, &mut entries);
+        Ok(entries)
     }
 
     /// [`Self::read_entries`], each entry shared with the cache rather than

@@ -197,7 +197,7 @@ test("Forge Agents: pure ordering rules keep saved order, skip stale ids, append
 	expect(table.concat(rules.move_agent({ "ada", "bo" }, "missing", "ada"), ",")).to_be("ada,bo")
 end)
 
-test("Forge Agents: drag reorders up and down, persists order, and keeps workers under their Agent", function()
+test("Forge Agents: drag reorders up and down, syncs via reorder RPC, and keeps workers under their Agent", function()
 	local app = open()
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-worker-ada-w1")).to_be(true)
@@ -205,7 +205,7 @@ test("Forge Agents: drag reorders up and down, persists order, and keeps workers
 	-- Drag Bo (bottom, single row) up onto Ada (top, with 2 workers).
 	app:drag("#forge-agent-bo", "#forge-agent-ada")
 	settle(app)
-	expect(order(app)).to_be("bo,ada")
+	expect(calls(app)).to_contain("reorder:bo,ada")
 	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
 	-- Ada's worker sub-rows stay beneath Ada.
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-worker-ada-w1")).to_be(true)
@@ -213,13 +213,12 @@ test("Forge Agents: drag reorders up and down, persists order, and keeps workers
 	-- Drag Bo (now top) back down onto Ada's row restores Ada above Bo.
 	app:drag("#forge-agent-bo", "#forge-agent-ada")
 	settle(app)
-	expect(order(app)).to_be("ada,bo")
+	expect(calls(app)).to_contain("reorder:ada,bo")
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
 	expect(top(app, "#forge-agent-worker-ada-w2") < top(app, "#forge-agent-bo")).to_be(true)
 	-- Drag Ada (tall block with workers) down onto Bo also swaps them.
 	app:drag("#forge-agent-ada", "#forge-agent-bo")
 	settle(app)
-	expect(order(app)).to_be("bo,ada")
 	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-worker-ada-w1")).to_be(true)
 	-- Click still opens the coordinator chat after reordering.
@@ -229,7 +228,7 @@ test("Forge Agents: drag reorders up and down, persists order, and keeps workers
 	expect(app:error()).to_be_nil()
 end)
 
-test("Forge Agents: Option+Up and Option+Down reorder the focused Agent", function()
+test("Forge Agents: Option+Up and Option+Down reorder the focused Agent and sync via reorder RPC", function()
 	local app = open()
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
 	-- First click opens Bo's chat (moving focus to composer); second click
@@ -240,27 +239,36 @@ test("Forge Agents: Option+Up and Option+Down reorder the focused Agent", functi
 	settle(app)
 	app:key("alt+ArrowUp")
 	settle(app)
-	expect(order(app)).to_be("bo,ada")
+	expect(calls(app)).to_contain("reorder:bo,ada")
 	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
 	-- Option+Down moves Bo back below Ada.
 	app:key("alt+ArrowDown")
 	settle(app)
-	expect(order(app)).to_be("ada,bo")
+	expect(calls(app)).to_contain("reorder:ada,bo")
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
 	expect(app:error()).to_be_nil()
 end)
 
-test("Forge Agents: saved order ignores stale ids and appends unseen new Agents after saved positions", function()
+test("Forge Agents: remote registry order is authoritative even after local moves, and appends new Agents after synced order", function()
 	local app = open()
-	app:set_state(ORDER, { "archived-agent", "bo", "ada" })
+	-- Local move first: Bo above Ada.
+	app:drag("#forge-agent-bo", "#forge-agent-ada")
 	settle(app)
 	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
-	-- Registry update (Ada asks a question) keeps the custom order.
+	-- Remote device (e.g. iOS) reverses the order back to Ada above Bo.
+	app:command("forge_agents_stub.remote_reorder")
+	settle(app)
+	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
+	-- Another remote reorder puts Bo above Ada again.
+	app:command("forge_agents_stub.remote_reorder")
+	settle(app)
+	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
+	-- Registry update (Ada asks a question) keeps the synced order.
 	app:command("forge_agents_stub.asks")
 	settle(app)
 	expect(app:tree("#forge-agent-ada")).to_contain("Needs you")
 	expect(top(app, "#forge-agent-bo") < top(app, "#forge-agent-ada")).to_be(true)
-	-- Create a third Agent ("Cy"): appended after the saved Bo, Ada order.
+	-- Create a third Agent ("Cy"): appended after the synced Bo, Ada order.
 	app:click("#forge-agents-new")
 	settle(app)
 	app:fill('role:textbox "Name"', "Cy")
@@ -292,6 +300,7 @@ test("Forge Agents: dragging while inline renaming does not reorder", function()
 	expect(app:has("#forge-agent-name-bo")).to_be(true)
 	app:drag("#forge-agent-bo", "#forge-agent-ada")
 	settle(app)
+	expect(string.find(calls(app), "reorder:", 1, true)).to_be(nil)
 	expect(order(app)).to_be("")
 	expect(top(app, "#forge-agent-ada") < top(app, "#forge-agent-bo")).to_be(true)
 	expect(app:error()).to_be_nil()

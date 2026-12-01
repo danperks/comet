@@ -118,14 +118,16 @@ pub const BLOCKED: &[&str] = &[
     "mcp.cancel_auth",
     "mcp.disconnect_auth",
     "mcp.resolve_request",
-    // (A Zeron Agent, src/forge_agents: made, changed, archived, renamed or
-    // refreshed, its question answered or a task of its cancelled.)
+    // (A Zeron Agent, src/forge_agents: made, changed, archived, renamed,
+    // reordered or refreshed, its question answered or a task of its
+    // cancelled.)
     "forge.agents.create",
     "forge.agents.update",
     "forge.agents.cancel_task",
     "forge.agents.answer",
     "forge.agents.refresh",
     "forge.agents.rename",
+    "forge.agents.reorder",
     // (Forge: the account's sidebar choices, on every device of theirs.)
     "forge.session_list.set",
     // (Forge: the account's transcript density, the same.)

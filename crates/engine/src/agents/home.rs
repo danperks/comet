@@ -493,6 +493,7 @@ mod tests {
             state: AgentState::Active,
             open_questions: 0,
             home: None,
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: Utc::now(),
         }

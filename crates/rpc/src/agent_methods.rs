@@ -118,6 +118,9 @@ pub const CREATE_AGENT: &str = "CreateAgent";
 /// Change an Agent's settings (a registry write; any device).
 /// `{ agentId, patch: AgentPatch }` → `AgentRow`.
 pub const UPDATE_AGENT: &str = "UpdateAgent";
+/// Reorder non-archived Agents (a registry write; any device).
+/// `{ agentIds: [string] }` → `{ agents: [AgentRow] }`.
+pub const REORDER_AGENTS: &str = "ReorderAgents";
 /// `{}` → `{ agents: [AgentRow] }` (registry).
 pub const LIST_AGENTS: &str = "ListAgents";
 /// Stream of `{ agents: [AgentRow] }` (registry).
@@ -232,6 +235,7 @@ mod tests {
             "WatchComputerUse",
             "CreateAgent",
             "UpdateAgent",
+            "ReorderAgents",
             "ListAgents",
             "WatchAgents",
             "WatchAgentDetail",

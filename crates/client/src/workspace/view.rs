@@ -1368,6 +1368,7 @@ mod tests {
                             updated_at: ts(now_ms - rng.below(60_000) as i64),
                             background_tasks: Vec::new(),
                             waiting: None,
+                            blocked_on_wait: false,
                         })
                         .unwrap(),
                     6 => {

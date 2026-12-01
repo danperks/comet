@@ -953,6 +953,16 @@ impl WorkspaceHost {
         Ok(self.mutate(|doc| doc.update_agent(id, patch))?)
     }
 
+    pub fn reorder_agents(
+        &self,
+        agent_ids: &[String],
+    ) -> Result<Vec<zeron_proto::agents::AgentRow>, EngineError> {
+        Ok(self.mutate(|doc| {
+            doc.reorder_agents(agent_ids)?;
+            Ok::<_, zeron_doc::DocError>(doc.agents())
+        })?)
+    }
+
     /// Repair the Agents this device hosts whose state disagrees with their
     /// coordinator chat ([`RegistryDoc::reconcile_agent_states`]). The
     /// comparison and the write happen under one registry lock: the watch

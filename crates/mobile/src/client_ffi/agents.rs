@@ -362,7 +362,7 @@ pub trait AgentDetailSink: Send + Sync {
 
 #[uniffi::export]
 impl CoreClient {
-    /// Non-archived Agents, oldest first.
+    /// Non-archived Agents, in synced order (oldest first before any reorder).
     pub fn agents(&self) -> Vec<AgentRowView> {
         self.client
             .workspace()
@@ -370,6 +370,11 @@ impl CoreClient {
             .iter()
             .map(|a| AgentRowView::from(&**a))
             .collect()
+    }
+
+    /// Reorder non-archived Agents locally and sync via the registry CRDT.
+    pub fn reorder_agents(&self, agent_ids: Vec<String>) -> CoreResult<()> {
+        Ok(self.client.reorder_agents(&agent_ids)?)
     }
 
     /// The listed Agent whose coordinator is `chat_id`.

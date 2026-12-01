@@ -927,6 +927,11 @@ uint64_t uniffi_zeron_mobile_fn_method_coreclient_create_agent(uint64_t ptr, Rus
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_read_agent_memory(uint64_t ptr, RustBuffer agent_id, RustBuffer path
 );
 #endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_REORDER_AGENTS
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_REORDER_AGENTS
+void uniffi_zeron_mobile_fn_method_coreclient_reorder_agents(uint64_t ptr, RustBuffer agent_ids, RustCallStatus *_Nonnull out_status
+);
+#endif
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_UPDATE_AGENT
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_FN_METHOD_CORECLIENT_UPDATE_AGENT
 uint64_t uniffi_zeron_mobile_fn_method_coreclient_update_agent(uint64_t ptr, RustBuffer agent_id, RustBuffer patch
@@ -3243,6 +3248,12 @@ uint16_t uniffi_zeron_mobile_checksum_method_coreclient_create_agent(void
 #ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_AGENT_MEMORY
 #define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_READ_AGENT_MEMORY
 uint16_t uniffi_zeron_mobile_checksum_method_coreclient_read_agent_memory(void
+    
+);
+#endif
+#ifndef UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_REORDER_AGENTS
+#define UNIFFI_FFIDEF_UNIFFI_ZERON_MOBILE_CHECKSUM_METHOD_CORECLIENT_REORDER_AGENTS
+uint16_t uniffi_zeron_mobile_checksum_method_coreclient_reorder_agents(void
     
 );
 #endif

@@ -3,7 +3,8 @@
 //! other (per-field LWW). Field names are the row's camelCase serde names.
 
 use super::*;
-use zeron_proto::agents::{AgentPatch, AgentRow, AgentState};
+use zeron_proto::agents::{AgentPatch, AgentRow, AgentState, cmp_agent_order};
+use zeron_proto::{pin_order_key_between, valid_pin_order_key};
 
 pub const KIND_AGENTS: &str = "agents";
 
@@ -166,16 +167,153 @@ impl RegistryDoc {
         Ok(repairs)
     }
 
-    /// Live Agents, oldest first. A row that does not parse (a newer client's
-    /// shape this build cannot read) is skipped rather than failing the list.
+    /// Live Agents in synced order (valid `orderKey` first, then oldest first).
+    /// A row that does not parse (a newer client's shape this build cannot
+    /// read) is skipped rather than failing the list.
     pub fn agents(&self) -> Vec<AgentRow> {
         let mut agents: Vec<AgentRow> = self
             .overlay_rows(KIND_AGENTS)
             .into_iter()
             .filter_map(|row| agent_from_row(&row))
             .collect();
-        agents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        agents.sort_by(cmp_agent_order);
         agents
+    }
+
+    /// Reorder non-archived Agents by updating `orderKey` with `OpKind::Update`
+    /// (never `OpKind::Upsert`, so deleted rows are never revived). Unknown,
+    /// duplicate, and archived IDs are ignored, and any remaining non-archived
+    /// Agents are appended in their existing order so concurrent creates are
+    /// never dropped. Emits zero ops if the target order is already satisfied.
+    pub fn reorder_agents(&mut self, ordered_ids: &[String]) -> Result<(), DocError> {
+        let live: Vec<AgentRow> = self
+            .agents()
+            .into_iter()
+            .filter(|a| a.state != AgentState::Archived)
+            .collect();
+        if live.len() <= 1 {
+            return Ok(());
+        }
+
+        let by_id: HashMap<&str, usize> = live
+            .iter()
+            .enumerate()
+            .map(|(i, a)| (a.id.as_str(), i))
+            .collect();
+        let mut target_indices: Vec<usize> = Vec::with_capacity(live.len());
+        let mut seen: HashSet<usize> = HashSet::with_capacity(live.len());
+        for id in ordered_ids {
+            if let Some(&idx) = by_id.get(id.as_str())
+                && seen.insert(idx)
+            {
+                target_indices.push(idx);
+            }
+        }
+        for idx in 0..live.len() {
+            if seen.insert(idx) {
+                target_indices.push(idx);
+            }
+        }
+
+        if target_indices
+            .iter()
+            .enumerate()
+            .all(|(pos, &idx)| pos == idx)
+        {
+            return Ok(());
+        }
+
+        let target: Vec<(String, Option<String>)> = target_indices
+            .into_iter()
+            .map(|idx| {
+                let row = &live[idx];
+                let key = row
+                    .order_key
+                    .as_deref()
+                    .filter(|k| valid_pin_order_key(k))
+                    .map(str::to_owned);
+                (row.id.clone(), key)
+            })
+            .collect();
+
+        // Keep the longest strictly-increasing subsequence of already-keyed
+        // rows to minimize CRDT writes.
+        let n = target.len();
+        let mut dp = vec![0usize; n];
+        let mut prev = vec![None::<usize>; n];
+        let mut best_end: Option<usize> = None;
+        for i in 0..n {
+            let Some(ki) = target[i].1.as_deref() else {
+                continue;
+            };
+            dp[i] = 1;
+            for j in 0..i {
+                if let Some(kj) = target[j].1.as_deref()
+                    && kj < ki
+                    && dp[j] + 1 > dp[i]
+                {
+                    dp[i] = dp[j] + 1;
+                    prev[i] = Some(j);
+                }
+            }
+            if best_end.is_none_or(|b| dp[i] > dp[b]) {
+                best_end = Some(i);
+            }
+        }
+        let mut kept = vec![false; n];
+        let mut cur = best_end;
+        while let Some(i) = cur {
+            kept[i] = true;
+            cur = prev[i];
+        }
+
+        let ops = match self.plan_agent_order_ops(&target, &kept) {
+            Ok(ops) => ops,
+            Err(_) => {
+                let all_rekey = vec![false; n];
+                self.plan_agent_order_ops(&target, &all_rekey)
+                    .map_err(|e| DocError::Schema(e.into()))?
+            }
+        };
+        self.enqueue_ops(ops);
+        Ok(())
+    }
+
+    fn plan_agent_order_ops(
+        &mut self,
+        target: &[(String, Option<String>)],
+        kept: &[bool],
+    ) -> Result<Vec<RowOp>, &'static str> {
+        let n = target.len();
+        let mut ops = Vec::new();
+        let mut lower: Option<String> = None;
+        let mut i = 0;
+        while i < n {
+            if kept[i] {
+                lower = target[i].1.clone();
+                i += 1;
+                continue;
+            }
+            let next_kept = ((i + 1)..n).find(|&j| kept[j]);
+            let upper = next_kept.and_then(|j| target[j].1.as_deref());
+            let run_end = next_kept.unwrap_or(n);
+            for (id, _) in &target[i..run_end] {
+                self.observe_sidebar_row(KIND_AGENTS, id);
+                let hlc = self.next_hlc();
+                let key = pin_order_key_between(lower.as_deref(), upper, &hlc)?;
+                ops.push(RowOp {
+                    kind: KIND_AGENTS.into(),
+                    id: id.clone(),
+                    op: OpKind::Update,
+                    set: Some(fields([("orderKey", json!(key))])),
+                    hlc,
+                    clocks: None,
+                });
+                lower = Some(key);
+            }
+            i = run_end;
+        }
+        Ok(ops)
     }
 
     pub fn agent(&self, id: &str) -> Option<AgentRow> {
@@ -363,6 +501,7 @@ mod tests {
             state: AgentState::Active,
             open_questions: 0,
             home: None,
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: chrono::DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
         }
@@ -717,5 +856,168 @@ mod tests {
         .unwrap();
         let got = a.agent("a1").unwrap();
         assert_eq!((got.name.as_str(), got.state), ("Ops", AgentState::Paused));
+    }
+
+    fn agent_at(id: &str, secs: i64) -> AgentRow {
+        let mut row = agent(id);
+        row.created_at = chrono::DateTime::from_timestamp(1_790_000_000 + secs, 0).unwrap();
+        row
+    }
+
+    fn ids_of(doc: &RegistryDoc) -> Vec<String> {
+        doc.agents()
+            .into_iter()
+            .filter(|a| a.state != AgentState::Archived)
+            .map(|a| a.id)
+            .collect()
+    }
+
+    fn sync_docs(docs: &mut [&mut RegistryDoc], server: &mut HashMap<(String, String), RegistryRow>, seq: &mut u64) {
+        let mut changed_rows = Vec::new();
+        for doc in docs.iter_mut() {
+            for batch in doc.take_pushable() {
+                for op in &batch.ops {
+                    let key = (op.kind.clone(), op.id.clone());
+                    let (next, changed) = apply_op(server.get(&key), op);
+                    if let Some(mut row) = next {
+                        if changed {
+                            *seq += 1;
+                            row.seq = *seq;
+                            changed_rows.push(row.clone());
+                        }
+                        server.insert(key, row);
+                    }
+                }
+                doc.ack_batch(&batch.batch, *seq);
+            }
+        }
+        if !changed_rows.is_empty() {
+            for doc in docs.iter_mut() {
+                let _ = doc.apply_rows(*seq, changed_rows.clone());
+            }
+        }
+    }
+
+    #[test]
+    fn reorder_agents_sorts_minimizes_writes_and_handles_noop_and_bad_ids() {
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.upsert_agent(&agent_at("a", 1)).unwrap();
+        doc.upsert_agent(&agent_at("b", 2)).unwrap();
+        doc.upsert_agent(&agent_at("c", 3)).unwrap();
+        let mut archived = agent_at("z", 0);
+        archived.state = AgentState::Archived;
+        doc.upsert_agent(&archived).unwrap();
+
+        // Drain initial upserts so we can inspect reorder ops alone.
+        let _ = doc.take_pushable();
+        let gen_before = doc.generation();
+
+        // Already in order -> zero ops.
+        doc.reorder_agents(&["a".into(), "b".into(), "c".into()])
+            .unwrap();
+        assert_eq!(doc.generation(), gen_before);
+        assert!(doc.take_pushable().is_empty());
+
+        // Move c to front, with duplicates, unknown IDs, and archived IDs.
+        doc.reorder_agents(&[
+            "unknown".into(),
+            "z".into(),
+            "c".into(),
+            "c".into(),
+            "a".into(),
+        ])
+        .unwrap();
+        // b was omitted from ordered_ids -> appended after c, a.
+        assert_eq!(ids_of(&doc), vec!["c", "a", "b"]);
+        let batches = doc.take_pushable();
+        let ops: Vec<&RowOp> = batches.iter().flat_map(|b| &b.ops).collect();
+        assert_eq!(ops.len(), 3, "all three were keyless initially");
+        assert!(ops.iter().all(|op| op.op == OpKind::Update), "never upsert");
+
+        // Repeating the same order emits zero ops.
+        let gen_same = doc.generation();
+        doc.reorder_agents(&["c".into(), "a".into(), "b".into()])
+            .unwrap();
+        assert_eq!(doc.generation(), gen_same);
+        assert!(doc.take_pushable().is_empty());
+
+        // Move b to the front -> LIS keeps [c, a], so only 1 op is emitted!
+        doc.reorder_agents(&["b".into(), "c".into(), "a".into()])
+            .unwrap();
+        assert_eq!(ids_of(&doc), vec!["b", "c", "a"]);
+        let batches = doc.take_pushable();
+        let ops: Vec<&RowOp> = batches.iter().flat_map(|b| &b.ops).collect();
+        assert_eq!(ops.len(), 1, "LIS keeps c and a; only b rekeyed");
+        assert_eq!(ops[0].id, "b");
+        assert_eq!(ops[0].op, OpKind::Update);
+    }
+
+    #[test]
+    fn new_keyless_agent_appends_after_ordered_agents() {
+        let mut doc = RegistryDoc::new("dev-a");
+        doc.set_local_only(true);
+        doc.upsert_agent(&agent_at("a", 1)).unwrap();
+        doc.upsert_agent(&agent_at("b", 2)).unwrap();
+        doc.reorder_agents(&["b".into(), "a".into()]).unwrap();
+        assert_eq!(ids_of(&doc), vec!["b", "a"]);
+
+        // A new agent created without an orderKey (even with older created_at)
+        // appends after all keyed agents.
+        doc.upsert_agent(&agent_at("c", 0)).unwrap();
+        assert_eq!(ids_of(&doc), vec!["b", "a", "c"]);
+    }
+
+    #[test]
+    fn two_replicas_converge_and_preserve_concurrent_field_edits_and_deletes() {
+        let mut a = RegistryDoc::new("dev-a");
+        let mut b = RegistryDoc::new("dev-b");
+        let mut server = HashMap::new();
+        let mut seq = 0;
+
+        a.upsert_agent(&agent_at("a1", 1)).unwrap();
+        a.upsert_agent(&agent_at("a2", 2)).unwrap();
+        a.upsert_agent(&agent_at("a3", 3)).unwrap();
+        sync_docs(&mut [&mut a, &mut b], &mut server, &mut seq);
+        assert_eq!(ids_of(&a), vec!["a1", "a2", "a3"]);
+        assert_eq!(ids_of(&b), vec!["a1", "a2", "a3"]);
+
+        // Concurrent: dev-a reorders [a3, a1, a2]; dev-b renames a3 and pauses a1.
+        a.reorder_agents(&["a3".into(), "a1".into(), "a2".into()])
+            .unwrap();
+        b.update_agent(
+            "a3",
+            &AgentPatch {
+                name: Some("Renamed".into()),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        b.update_agent(
+            "a1",
+            &AgentPatch {
+                state: Some(AgentState::Paused),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        sync_docs(&mut [&mut a, &mut b], &mut server, &mut seq);
+
+        assert_eq!(ids_of(&a), vec!["a3", "a1", "a2"]);
+        assert_eq!(ids_of(&b), vec!["a3", "a1", "a2"]);
+        assert_eq!(a.agent("a3").unwrap().name, "Renamed");
+        assert_eq!(b.agent("a3").unwrap().name, "Renamed");
+        assert_eq!(a.agent("a1").unwrap().state, AgentState::Paused);
+        assert_eq!(b.agent("a1").unwrap().state, AgentState::Paused);
+
+        // Concurrent: dev-b deletes a2 while dev-a reorders [a2, a3, a1].
+        // Because reorder uses OpKind::Update, a2 must NOT be revived.
+        b.delete_agent("a2");
+        a.reorder_agents(&["a2".into(), "a3".into(), "a1".into()])
+            .unwrap();
+        // Apply delete first on server, then reorder update.
+        sync_docs(&mut [&mut b, &mut a], &mut server, &mut seq);
+        assert_eq!(a.agent("a2"), None, "Update must never revive a deleted agent");
+        assert_eq!(b.agent("a2"), None);
+        assert_eq!(ids_of(&a), ids_of(&b));
     }
 }

@@ -120,7 +120,34 @@ pub struct AgentRow {
     /// The home folder on the host (display only; the host derives it).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub home: Option<String>,
+    /// Dense lexicographic sort key for synced Agent ordering (`None` = oldest
+    /// first after keyed rows).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub order_key: Option<String>,
     pub created_at: DateTime<Utc>,
+}
+
+/// Synced display order for Agents: valid `order_key`s first lexicographically
+/// (tie-breaking on `created_at`, then `id`), then keyless Agents by
+/// `(created_at, id)`.
+pub fn cmp_agent_order(a: &AgentRow, b: &AgentRow) -> std::cmp::Ordering {
+    fn key_of(row: &AgentRow) -> Option<&str> {
+        row.order_key
+            .as_deref()
+            .filter(|k| crate::valid_pin_order_key(k))
+    }
+    match (key_of(a), key_of(b)) {
+        (Some(ka), Some(kb)) => ka
+            .cmp(kb)
+            .then_with(|| a.created_at.cmp(&b.created_at))
+            .then_with(|| a.id.cmp(&b.id)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a
+            .created_at
+            .cmp(&b.created_at)
+            .then_with(|| a.id.cmp(&b.id)),
+    }
 }
 
 /// Settings any device may change (LWW per field). `None` leaves a field.
@@ -553,6 +580,7 @@ mod tests {
             state: AgentState::Active,
             open_questions: 0,
             home: None,
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: DateTime::from_timestamp(1_790_000_000, 0).unwrap(),
         }
@@ -797,5 +825,44 @@ mod tests {
         assert!(why.contains("agent-1") && why.contains("chat-1"), "{why}");
         assert_eq!(former_coordinator(&agents, "chat-1"), None, "the coordinator");
         assert_eq!(former_coordinator(&agents, "chat-3"), None, "an ordinary chat");
+    }
+
+    #[test]
+    fn cmp_agent_order_sorts_valid_keys_before_keyless_and_ties_by_created_then_id() {
+        let make = |id: &str, secs: i64, key: Option<&str>| {
+            let mut a = row();
+            a.id = id.into();
+            a.created_at = DateTime::from_timestamp(1_790_000_000 + secs, 0).unwrap();
+            a.order_key = key.map(str::to_owned);
+            a
+        };
+        let mut list = vec![
+            make("keyless-b", 10, None),
+            make("invalid-key", 5, Some("80")), // ends with '0' -> invalid
+            make("keyless-a", 10, None),
+            make("k-second", 1, Some("9")),
+            make("k-first-later", 20, Some("4")),
+            make("k-first-earlier", 10, Some("4")),
+        ];
+        list.sort_by(cmp_agent_order);
+        let ids: Vec<&str> = list.iter().map(|a| a.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            [
+                "k-first-earlier",
+                "k-first-later",
+                "k-second",
+                "invalid-key",
+                "keyless-a",
+                "keyless-b",
+            ]
+        );
+        // CamelCase wire format & skip_serializing_if = Option::is_none.
+        let none_json = serde_json::to_value(&make("a", 0, None)).unwrap();
+        assert!(none_json.get("orderKey").is_none());
+        let some_json = serde_json::to_value(&make("a", 0, Some("8"))).unwrap();
+        assert_eq!(some_json["orderKey"], "8");
+        let parsed: AgentRow = serde_json::from_value(some_json).unwrap();
+        assert_eq!(parsed.order_key.as_deref(), Some("8"));
     }
 }

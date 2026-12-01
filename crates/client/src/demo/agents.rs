@@ -75,6 +75,7 @@ pub(crate) fn rows(now: i64) -> Vec<AgentRow> {
             state: AgentState::Active,
             open_questions: 0,
             home: Some(format!("~/.zeron/agents/{id}")),
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: ms(now - ago),
         };
@@ -532,6 +533,7 @@ impl DemoAgents {
             state: AgentState::Active,
             open_questions: 0,
             home: chat.cwd.clone(),
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: now,
         };

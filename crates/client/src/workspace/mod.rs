@@ -419,6 +419,7 @@ pub(crate) mod test_support {
             updated_at: ts(updated_ms),
             background_tasks: Vec::new(),
             waiting: None,
+            blocked_on_wait: false,
         }
     }
 
@@ -610,6 +611,7 @@ mod tests {
                         updated_at: chrono::Utc::now(),
                         background_tasks: Vec::new(),
                         waiting: None,
+                        blocked_on_wait: false,
                     })
                     .unwrap(),
                 _ => {

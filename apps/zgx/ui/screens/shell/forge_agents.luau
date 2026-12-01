@@ -73,8 +73,10 @@ end
 local refreshing = ui.state("forge_agents_refreshing", false)
 -- The Agent whose row's name is being edited.
 local renaming = ui.state("forge_agents_renaming", nil :: string?)
--- Custom sidebar order of Agent ids, persisted locally.
-local saved_order = ui.persist("forge_agents_order", {} :: { string })
+-- Optimistic sidebar order while a drag or ReorderAgents RPC is in flight.
+-- Nil at rest so synced registry order (`agents.now`) is authoritative.
+local pending_order = ui.state("forge_agents_order", nil :: { string }?)
+local reorder_seq = 0
 -- The Agent currently being dragged to reorder.
 local dragging = ui.state("forge_agents_dragging", nil :: string?)
 -- Drag-session guards: whether a live swap has already happened in this drag,
@@ -85,10 +87,25 @@ local swap_guard: { id: string, dir: number, y: number, at: number }? = nil
 
 local function current_ids(): { string }
 	local out: { string } = {}
-	for _, a in rules.ordered_agents(agents.now:peek().agents, saved_order:peek()) do
+	for _, a in rules.ordered_agents(agents.now:peek().agents, pending_order:peek()) do
 		table.insert(out, a.id)
 	end
 	return out
+end
+
+local function sync_order(next: { string })
+	reorder_seq += 1
+	local seq = reorder_seq
+	pending_order:set(next)
+	agents.reorder(next):after(function()
+		if reorder_seq == seq and dragging:peek() == nil then
+			pending_order:set(nil)
+		end
+	end, function()
+		if reorder_seq == seq and dragging:peek() == nil then
+			pending_order:set(nil)
+		end
+	end)
 end
 
 local function move_agent(dragged_id: string, target_id: string): boolean
@@ -98,7 +115,7 @@ local function move_agent(dragged_id: string, target_id: string): boolean
 	if not from or not to or from == to then
 		return false
 	end
-	saved_order:set(rules.move_agent(ids, dragged_id, target_id))
+	pending_order:set(rules.move_agent(ids, dragged_id, target_id))
 	return true
 end
 
@@ -112,7 +129,7 @@ local function move_agent_by(id: string, delta: number)
 	if to < 1 or to > #ids then
 		return
 	end
-	saved_order:set(rules.move_agent(ids, id, ids[to]))
+	sync_order(rules.move_agent(ids, id, ids[to]))
 end
 
 -- Why the host refused, in words: its own, but for the ones known here.
@@ -500,9 +517,16 @@ local function agent_row(a: agents.Agent, cur: () -> agents.Agent): Node
 				return ui.row(card)
 			end,
 			on_drag_end = function()
+				local committed = drag_swapped
+				local next = pending_order:peek()
 				dragging:set(nil)
 				drag_swapped = false
 				swap_guard = nil
+				if committed and next then
+					sync_order(next)
+				elseif not committed then
+					pending_order:set(nil)
+				end
 			end,
 			ui.row {
 				w_full = true,
@@ -700,7 +724,7 @@ end
 -- alone: where the first Agent is made).
 function M.Section(project: (() -> string?)?): Node
 	local list = ui.computed(function(): { agents.Agent }
-		return rules.ordered_agents(agents.now:get().agents, saved_order:get())
+		return rules.ordered_agents(agents.now:get().agents, pending_order:get())
 	end)
 	return ui.show(
 		function(): boolean

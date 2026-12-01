@@ -229,6 +229,37 @@ stub.rename = function(id: string, name: string): any
 	publish_agents()
 	return settled(true, nil)
 end
+local function apply_order(ids: { string })
+	local by_id: { [string]: any } = {}
+	for _, a in registry do
+		by_id[a.id] = a
+	end
+	local out = {}
+	local seen: { [string]: boolean } = {}
+	for _, id in ids do
+		local a = by_id[id]
+		if a ~= nil and not seen[id] then
+			seen[id] = true
+			table.insert(out, a)
+		end
+	end
+	for _, a in registry do
+		if not seen[a.id] then
+			seen[a.id] = true
+			table.insert(out, a)
+		end
+	end
+	registry = out
+end
+stub.reorder = function(ids: { string }): any
+	note(`reorder:{table.concat(ids, ",")}`)
+	if refused() then
+		return settled(false, "refused")
+	end
+	apply_order(ids)
+	publish_agents()
+	return settled(true, nil)
+end
 
 -- A new Agent, on the form's host: its coordinator chat joins the sessions.
 stub.create = function(sent: any): any
@@ -527,6 +558,18 @@ ui.command {
 	title = "Forge: the next change is refused",
 	run = function()
 		refuse:set(true)
+	end,
+}
+ui.command {
+	id = "forge_agents_stub.remote_reorder",
+	title = "Forge: a remote device reorders the registry",
+	run = function()
+		local rev = {}
+		for i = #registry, 1, -1 do
+			table.insert(rev, registry[i].id)
+		end
+		apply_order(rev)
+		publish_agents()
 	end,
 }
 

@@ -141,13 +141,14 @@ pub(crate) struct AgentContext<'a> {
     pub project_name: &'a dyn Fn(&str) -> Option<String>,
 }
 
-/// The non-archived Agents, oldest first, with their derived status.
+/// The non-archived Agents, in synced order (oldest first before any reorder),
+/// with their derived status.
 pub(crate) fn agent_views(agents: &[AgentRow], cx: &AgentContext<'_>) -> Vec<Arc<AgentView>> {
     let mut agents: Vec<&AgentRow> = agents
         .iter()
         .filter(|agent| agent.state != AgentState::Archived)
         .collect();
-    agents.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    agents.sort_by(|a, b| zeron_proto::agents::cmp_agent_order(a, b));
     agents
         .into_iter()
         .map(|agent| {
@@ -504,6 +505,13 @@ impl Client {
             .await?;
         parse(reply, "CreateAgent")
     }
+
+    /// Reorder non-archived Agents via a direct registry CRDT write (instant
+    /// local update + sync via `RegistryRoom`, works even if hosts are offline).
+    pub fn reorder_agents(&self, agent_ids: &[String]) -> Result<()> {
+        self.inner
+            .registry_write(|doc| doc.reorder_agents(agent_ids))
+    }
 }
 
 /// `CreateAgent` params for a New Agent form.
@@ -585,6 +593,7 @@ mod tests {
             state,
             open_questions: 0,
             home: None,
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: at(created),
         }
@@ -911,5 +920,91 @@ mod tests {
             (Some("rocket"), Some("teal"))
         );
         assert!(set_agent_look(&mut params, None, Some("#00ff00")).is_err());
+    }
+
+    #[test]
+    fn reorder_agents_updates_workspace_and_converges_across_replicas() {
+        use crate::demo::agents::{DOCS, RELEASE, TRIAGE};
+        use crate::{ClientConfig, Credentials};
+
+        let make_client = |device_id: &str| {
+            let dir = tempfile::tempdir().unwrap();
+            let mut config = ClientConfig::new("https://edge.invalid", dir.path());
+            config.device_id = device_id.into();
+            let client = Client::new(
+                config,
+                Credentials::Dev {
+                    user_id: "u1".into(),
+                    org_id: "org1".into(),
+                },
+                Arc::new(crate::events::NullListener),
+            )
+            .unwrap();
+            (dir, client)
+        };
+
+        let (_dir_ios, ios) = make_client("ios-phone");
+        let (_dir_mac, mac) = make_client("mac-desktop");
+
+        let mut server: std::collections::HashMap<(String, String), zeron_doc::RegistryRow> =
+            std::collections::HashMap::new();
+        let mut seq = 0u64;
+        let mut sync_pair = |from: &Client, to: &Client| {
+            let batches = from.inner.workspace.mutate(|doc| doc.take_pushable());
+            let mut changed = Vec::new();
+            for batch in batches {
+                for op in &batch.ops {
+                    let key = (op.kind.clone(), op.id.clone());
+                    let (next, did) = zeron_doc::apply_op(server.get(&key), op);
+                    if let Some(row) = next {
+                        server.insert(key, row.clone());
+                        if did {
+                            changed.push(row);
+                        }
+                    }
+                }
+                from.inner
+                    .workspace
+                    .mutate(|doc| doc.ack_batch(&batch.batch, seq + 1));
+            }
+            if !changed.is_empty() {
+                seq += 1;
+                let s = seq;
+                for client in [from, to] {
+                    let rows = changed.clone();
+                    client.inner.workspace.mutate(|doc| {
+                        let _ = doc.apply_rows(s, rows);
+                    });
+                    client.inner.recompute_workspace();
+                }
+            }
+        };
+
+        // Seed three Agents on mac and sync them to ios.
+        let now = chrono::Utc::now().timestamp_millis();
+        mac.inner
+            .registry_write(|doc| {
+                for agent in crate::demo::agents::rows(now) {
+                    doc.upsert_agent(&agent)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        sync_pair(&mac, &ios);
+
+        let ids = |c: &Client| -> Vec<String> {
+            c.workspace().agents.iter().map(|a| a.id.clone()).collect()
+        };
+        assert_eq!(ids(&ios), vec![RELEASE, TRIAGE, DOCS]);
+        assert_eq!(ids(&mac), vec![RELEASE, TRIAGE, DOCS]);
+
+        // Reorder on iOS: updates local workspace immediately, then converges on Mac.
+        ios.reorder_agents(&[DOCS.into(), RELEASE.into(), TRIAGE.into()])
+            .unwrap();
+        assert_eq!(ids(&ios), vec![DOCS, RELEASE, TRIAGE]);
+
+        sync_pair(&ios, &mac);
+        assert_eq!(ids(&mac), vec![DOCS, RELEASE, TRIAGE]);
+        assert_eq!(ids(&ios), vec![DOCS, RELEASE, TRIAGE]);
     }
 }

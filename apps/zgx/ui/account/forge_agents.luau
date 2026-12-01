@@ -327,6 +327,10 @@ function M.update(agent: string, change: Change): any
 	return ui.call("forge.agents.update", args)
 end
 
+function M.reorder(ids: { string }): any
+	return ui.call("forge.agents.reorder", { agentIds = ids })
+end
+
 function M.cancel_task(agent: string, task: string): any
 	return ui.call("forge.agents.cancel_task", { agent = agent, task = task })
 end

@@ -928,10 +928,20 @@ class SessionsViewController: SessionListController {
     override func headerMenu(_ id: String) -> UIMenu? {
         if id == "recent" || id.hasPrefix(ActivityList.Section.list) { return nil }
         if id == AgentsHome.sectionId {
-            return UIMenu(children: [UIAction(title: "New Agent…", image: UIImage(systemName: "plus")) { [weak self] _ in
-                guard let self else { return }
-                NewAgentViewController.present(from: self, app: self.app)
-            }])
+            return UIMenu(children: [
+                UIAction(title: "New Agent…", image: UIImage(systemName: "plus")) { [weak self] _ in
+                    guard let self else { return }
+                    NewAgentViewController.present(from: self, app: self.app)
+                },
+                UIAction(
+                    title: "Reorder…",
+                    image: UIImage(systemName: "arrow.up.arrow.down"),
+                    attributes: app.agents.count > 1 ? [] : .disabled
+                ) { [weak self] _ in
+                    guard let self else { return }
+                    ReorderAgentsViewController.present(from: self, app: self.app)
+                },
+            ])
         }
         guard let folder = app.frontPage.folders.first(where: { $0.id == id }) else { return nil }
         let open = UIAction(title: "Open", image: UIImage(systemName: "arrow.up.right")) { [weak self] _ in self?.openFolder(id) }

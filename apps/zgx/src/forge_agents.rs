@@ -231,6 +231,26 @@ pub fn install(host: &ScriptHost) {
         }
     });
     let me = a.clone();
+    host.async_action("forge.agents.reorder", move |args| {
+        let allowed = preview::refuse("forge.agents.reorder");
+        let me = me.clone();
+        let raw = json_of(&args);
+        async move {
+            allowed?;
+            let ids: Vec<String> = raw["agentIds"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|v| v.as_str().map(str::to_owned))
+                .collect();
+            let done = engine::get()
+                .call_soon("ReorderAgents", json!({ "agentIds": ids }))
+                .await?;
+            me.replace_rows(&done);
+            Ok(Value::Nil)
+        }
+    });
+    let me = a.clone();
     host.async_action("forge.agents.cancel_task", move |args| {
         let me = me.clone();
         let field = |key: &str| args.field(key).map(text).unwrap_or_default();
@@ -364,6 +384,20 @@ impl Agents {
                 None => rows.push(row),
             }
         }
+        self.publish();
+    }
+
+    /// Replace rows from a `ReorderAgents` reply (`{ agents: [...] }`), shown
+    /// at once before the watch frame lands.
+    fn replace_rows(&self, item: &Json) {
+        let Some(arr) = item["agents"].as_array() else {
+            return;
+        };
+        let rows: Vec<AgentRow> = arr
+            .iter()
+            .filter_map(|row| serde_json::from_value(row.clone()).ok())
+            .collect();
+        *self.rows.borrow_mut() = rows;
         self.publish();
     }
 
@@ -585,7 +619,7 @@ fn name_refused(name: &str) -> Option<&'static str> {
 /// The registry's rows as the scripts read them (`forge.agents`).
 fn agents_value(rows: &[AgentRow], here: Option<&str>, ready: bool) -> Json {
     let mut shown: Vec<&AgentRow> = rows.iter().filter(|row| row.state != AgentState::Archived).collect();
-    shown.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    shown.sort_by(|a, b| zeron_proto::agents::cmp_agent_order(a, b));
     let agents: Vec<Json> = shown
         .into_iter()
         .map(|row| {
@@ -757,13 +791,13 @@ mod tests {
 
     #[test]
     fn the_registry_lists_agents_oldest_first_without_archived_ones() {
-        let rows = rows(vec![
+        let initial = rows(vec![
             row("b", "2026-11-02T00:00:00Z", json!({})),
             row("z", "2026-11-01T00:00:00Z", json!({ "state": "archived" })),
             row("a", "2026-11-02T00:00:00Z", json!({ "state": "paused", "openQuestions": 1 })),
             row("c", "2026-11-01T00:00:00Z", json!({ "deviceId": "box" })),
         ]);
-        let v = agents_value(&rows, Some("mac"), true);
+        let v = agents_value(&initial, Some("mac"), true);
         let ids: Vec<&str> = v["agents"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
         // (Oldest first, then by id: a row keeps its place as others change.)
         assert_eq!(ids, ["c", "a", "b"]);
@@ -774,6 +808,16 @@ mod tests {
         assert_eq!(v["agents"][1]["open_questions"], 1);
         assert_eq!(v["agents"][1]["chat"], "chat-a");
         assert_eq!(v["agents"][2]["state"], "active");
+
+        // Valid orderKeys sort first lexicographically, before keyless rows.
+        let ordered = rows(vec![
+            row("a", "2026-11-01T00:00:00Z", json!({})),
+            row("b", "2026-11-02T00:00:00Z", json!({ "orderKey": "9" })),
+            row("c", "2026-11-03T00:00:00Z", json!({ "orderKey": "4" })),
+        ]);
+        let v = agents_value(&ordered, Some("mac"), true);
+        let ids: Vec<&str> = v["agents"].as_array().unwrap().iter().map(|a| a["id"].as_str().unwrap()).collect();
+        assert_eq!(ids, ["c", "b", "a"]);
     }
 
     #[test]

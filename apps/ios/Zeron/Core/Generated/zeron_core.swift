@@ -1927,7 +1927,7 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func agentForChat(chatId: String)  -> AgentRowView?
     
     /**
-     * Non-archived Agents, oldest first.
+     * Non-archived Agents, in synced order (oldest first before any reorder).
      */
     func agents()  -> [AgentRowView]
     
@@ -1946,6 +1946,11 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
      * A memory file's markdown.
      */
     func readAgentMemory(agentId: String, path: String) async throws  -> String
+    
+    /**
+     * Reorder non-archived Agents locally and sync via the registry CRDT.
+     */
+    func reorderAgents(agentIds: [String]) throws 
     
     func updateAgent(agentId: String, patch: AgentSettingsPatch) async throws 
     
@@ -3286,7 +3291,7 @@ open func agentForChat(chatId: String) -> AgentRowView?  {
 }
     
     /**
-     * Non-archived Agents, oldest first.
+     * Non-archived Agents, in synced order (oldest first before any reorder).
      */
 open func agents() -> [AgentRowView]  {
     return try!  FfiConverterSequenceTypeAgentRowView.lift(try! rustCall() {
@@ -3353,6 +3358,18 @@ open func readAgentMemory(agentId: String, path: String)async throws  -> String 
             liftFunc: FfiConverterString.lift,
             errorHandler: FfiConverterTypeCoreError_lift
         )
+}
+    
+    /**
+     * Reorder non-archived Agents locally and sync via the registry CRDT.
+     */
+open func reorderAgents(agentIds: [String])throws   {try rustCallWithError(FfiConverterTypeCoreError_lift) {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_reorder_agents(
+            self.uniffiCloneHandle(),
+        FfiConverterSequenceString.lower(agentIds),uniffiCallStatus
+    )
+}
 }
     
 open func updateAgent(agentId: String, patch: AgentSettingsPatch)async throws   {
@@ -29677,7 +29694,7 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_agent_for_chat() != 43688) {
         return InitializationResult.apiChecksumMismatch
     }
-    if (uniffi_zeron_mobile_checksum_method_coreclient_agents() != 13186) {
+    if (uniffi_zeron_mobile_checksum_method_coreclient_agents() != 36282) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_answer_agent() != 29911) {
@@ -29687,6 +29704,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_read_agent_memory() != 52893) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_reorder_agents() != 63914) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_update_agent() != 9214) {

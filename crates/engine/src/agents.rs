@@ -345,6 +345,7 @@ impl AgentHost {
             state: AgentState::Active,
             open_questions: 0,
             home: Some(home.to_string_lossy().into_owned()),
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: Utc::now(),
         };
@@ -1692,6 +1693,7 @@ mod tests {
             state,
             open_questions: 0,
             home: None,
+            order_key: None,
             previous_chat_ids: Vec::new(),
             created_at: Utc::now(),
         }
