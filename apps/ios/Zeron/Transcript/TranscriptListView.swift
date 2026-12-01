@@ -1,4 +1,3 @@
-import SafariServices
 import UIKit
 
 /// How transcripts show LaTeX math, local to this phone: rendered (in one of
@@ -864,25 +863,7 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
             onOpenProxiedURL(url, host.id)
             return
         }
-        switch SlackPermalink.handoff(for: url) {
-        case .slackApp:
-            // Universal links hand the https permalink to Slack when the app is installed.
-            // SFSafariViewController never does that handoff.
-            UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { [weak vc] opened in
-                guard !opened, let vc else { return }
-                DispatchQueue.main.async { Self.presentBrowser(url, from: vc) }
-            }
-        case .inAppBrowser:
-            Self.presentBrowser(url, from: vc)
-        case .system:
-            UIApplication.shared.open(url)
-        }
-    }
-
-    private static func presentBrowser(_ url: URL, from vc: UIViewController) {
-        let safari = SFSafariViewController(url: url)
-        safari.preferredControlTintColor = Palette.accent
-        vc.present(safari, animated: true)
+        SlackPermalink.open(url, from: vc)
     }
 
     func rowView(_ view: RowView, imageFor reference: String, into imageView: UIImageView) {

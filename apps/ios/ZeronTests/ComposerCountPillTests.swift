@@ -18,7 +18,11 @@ final class ComposerCountPillTests: XCTestCase {
         let opened = expectation(description: "open")
         let rows = ComposerCountPills.slackRows(threads) { url in
             XCTAssertEqual(url, threads[1].url)
-            XCTAssertEqual(SlackPermalink.handoff(for: URL(string: url)!), .slackApp)
+            let parsed = URL(string: url)!
+            XCTAssertEqual(
+                SlackPermalink.handoff(for: parsed),
+                .slackApp(targets: [.universalLink(parsed)], fallback: parsed)
+            )
             opened.fulfill()
         }
         XCTAssertEqual(rows.count, 3)

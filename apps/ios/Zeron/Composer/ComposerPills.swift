@@ -6,7 +6,6 @@
 // queued messages, the pull request, a Slack thread — scrolls sideways.
 // The queue tray is the session's own; folding it is the pill's job.
 
-import SafariServices
 import UIKit
 
 @MainActor
@@ -186,26 +185,10 @@ final class ComposerPills {
         refresh()
     }
 
-    /// Slack permalinks hand off to the Slack app. A pull-request URL opens in the system.
+    /// Slack links hand off to the Slack app; other web links open in in-app Safari.
     private func openLinked(_ raw: String) {
         guard let url = URL(string: raw), let controller else { return }
-        switch SlackPermalink.handoff(for: url) {
-        case .slackApp:
-            UIApplication.shared.open(url, options: [.universalLinksOnly: true]) { opened in
-                guard !opened else { return }
-                DispatchQueue.main.async {
-                    let safari = SFSafariViewController(url: url)
-                    safari.preferredControlTintColor = Palette.accent
-                    controller.present(safari, animated: true)
-                }
-            }
-        case .inAppBrowser:
-            let safari = SFSafariViewController(url: url)
-            safari.preferredControlTintColor = Palette.accent
-            controller.present(safari, animated: true)
-        case .system:
-            UIApplication.shared.open(url)
-        }
+        SlackPermalink.open(url, from: controller)
     }
 
     private func applyQueue(_ count: UInt32) {
