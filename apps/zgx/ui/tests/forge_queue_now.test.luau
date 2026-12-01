@@ -136,10 +136,55 @@ test("a queued row is sent now from its own button while a turn runs", function(
 	settle(app)
 	app:hover('role:listitem "2. Second queued"')
 	settle(app)
+	expect(app:has('role:listitem "2. Second queued" >> role:button "Steer"')).to_be(true)
+	expect(app:has('role:listitem "2. Second queued" >> role:button "Send now (interrupt)"')).to_be(true)
 	app:click('role:listitem "2. Second queued" >> role:button "Send now (interrupt)"')
 	settle(app)
 	expect(calls(app)).to_contain("queue:s1:now:q2")
 	expect(calls(app):find("queue:s1:send:", 1, true)).to_be(nil)
+end)
+
+test("a queued row has no duplicate Send now (interrupt) button when the agent cannot steer", function()
+	local app = open(true)
+	app:command("forge_turns_stub.queue_two")
+	settle(app)
+	local s = table.clone(app:state("chat.session") or {})
+	s.steers = false
+	app:set_state("chat.session", s)
+	settle(app)
+	app:hover('role:listitem "1. First queued"')
+	settle(app)
+	expect(app:has('role:listitem "1. First queued" >> role:button "Send now"')).to_be(true)
+	expect(app:has('role:listitem "1. First queued" >> role:button "Steer"')).to_be(false)
+	expect(app:has('role:button "Send now (interrupt)"')).to_be(false)
+end)
+
+test("a queued row has no duplicate Send now (interrupt) button when it reconfigures or carries cargo", function()
+	local app = open(true)
+	local s = table.clone(app:state("chat.session") or {})
+	s.steers = true
+	s.queue = {
+		{ id = "q1", text = "Switch model", now = true, reconfigures = true },
+		{ id = "q2", text = "With file", now = true, cargo = { { id = "c1", kind = "file", name = "note.txt" } } },
+		{ id = "q3", text = "Plain steer", now = true },
+	}
+	app:set_state("chat.session", s)
+	settle(app)
+
+	app:hover('role:listitem "1. Switch model"')
+	settle(app)
+	expect(app:has('role:listitem "1. Switch model" >> role:button "Send now"')).to_be(true)
+	expect(app:has('role:listitem "1. Switch model" >> role:button "Send now (interrupt)"')).to_be(false)
+
+	app:hover('role:listitem "2. With file"')
+	settle(app)
+	expect(app:has('role:listitem "2. With file" >> role:button "Send now"')).to_be(true)
+	expect(app:has('role:listitem "2. With file" >> role:button "Send now (interrupt)"')).to_be(false)
+
+	app:hover('role:listitem "3. Plain steer"')
+	settle(app)
+	expect(app:has('role:listitem "3. Plain steer" >> role:button "Steer"')).to_be(true)
+	expect(app:has('role:listitem "3. Plain steer" >> role:button "Send now (interrupt)"')).to_be(true)
 end)
 
 test("no row says Send now (interrupt) with no turn to stop, or on a host that can't", function()

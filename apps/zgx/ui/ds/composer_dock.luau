@@ -995,9 +995,11 @@ local function queue_row(q: Queued, i: () -> number, last: () -> boolean, row: S
 				gap = "$zeron.space.hair",
 				items = "center",
 				opacity = ui.tween(ui.computed(quiet_when), { duration = 120 }),
-				-- Forge (queue-send-now): the turn stopped for this one.
+				-- Forge (queue-send-now): the turn stopped for this one (only
+				-- when the row's primary action is Steer; when it is already
+				-- Send now, showing both would duplicate the interrupt button).
 				ui.show(function(): boolean
-					return props.on_queue_now ~= nil and props.live ~= nil and props.live() and QueueNow.sendable(now())
+					return action() == "steer" and props.on_queue_now ~= nil and props.live ~= nil and props.live() and QueueNow.sendable(now())
 				end, IconButton {
 					icon = "fast-tier",
 					label = locale.t("ds.composer_dock.forge_send_now"),
