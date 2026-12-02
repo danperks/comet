@@ -187,6 +187,53 @@ pub mod methods {
     pub const WATCH_SESSIONS: &str = "WatchSessions";
     /// Spaces registry (device+folder pairs) from the workspace doc.
     pub const WATCH_SPACES: &str = "WatchSpaces";
+    /// Grok Bot rows the edge mirrors from the person's Cursor accounts
+    /// (`zeron_proto::Bot` list): current set first, then every change.
+    pub const WATCH_BOTS: &str = "WatchBots";
+    // Cursor Cloud (`edge/src/cursor-cloud/`). IPC-only: the engine calls the
+    // edge's `/cursor-cloud/{orgId}/…` with the user's bearer; never routed
+    // by `targetDeviceId`, and no reply carries a Cursor API key. Params and
+    // replies are `zeron_proto::cursor_cloud`'s wire types, camelCase.
+    /// `{}` → `CursorCloudAccounts`.
+    pub const CURSOR_CLOUD_ACCOUNTS: &str = "CursorCloudAccounts";
+    /// `{apiKey, label?}` → `CursorCloudAddedAccount`.
+    pub const CURSOR_CLOUD_ADD_ACCOUNT: &str = "CursorCloudAddAccount";
+    /// `{slotId}` → `CursorCloudRemoved`.
+    pub const CURSOR_CLOUD_REMOVE_ACCOUNT: &str = "CursorCloudRemoveAccount";
+    /// `{slotId?, force?}` → `CursorCloudSyncResults`.
+    pub const CURSOR_CLOUD_SYNC: &str = "CursorCloudSync";
+    /// `{slotId?, refresh?}` → `CursorCloudModels`.
+    pub const CURSOR_CLOUD_MODELS: &str = "CursorCloudModels";
+    /// `{slotId?, refresh?}` → `CursorCloudEnvironments`.
+    pub const CURSOR_CLOUD_ENVIRONMENTS: &str = "CursorCloudEnvironments";
+    /// `CursorCloudCreateProject` → `CursorCloudCreatedProject`.
+    pub const CURSOR_CLOUD_CREATE_PROJECT: &str = "CursorCloudCreateProject";
+    /// `CursorCloudCreateAgent` → `CursorCloudCreatedAgent`.
+    pub const CURSOR_CLOUD_CREATE_AGENT: &str = "CursorCloudCreateAgent";
+    /// `{}` → `CursorCloudBots`.
+    pub const CURSOR_CLOUD_BOTS: &str = "CursorCloudBots";
+    /// `{slotId?, name, description?}` → `CursorCloudCreatedBot`.
+    pub const CURSOR_CLOUD_CREATE_BOT: &str = "CursorCloudCreateBot";
+    /// `{slotId, botId, remote?}` → `CursorCloudBotRemoved`.
+    pub const CURSOR_CLOUD_DELETE_BOT: &str = "CursorCloudDeleteBot";
+    /// `{slotId, agentId}` → `CursorCloudTranscript`.
+    pub const CURSOR_CLOUD_TRANSCRIPT: &str = "CursorCloudTranscript";
+    /// `{slotId, agentId, prompt, model?, mode?}` → `CursorCloudSent`.
+    pub const CURSOR_CLOUD_SEND: &str = "CursorCloudSend";
+    /// `{slotId, agentId, prompt, runId?}` → `CursorCloudSteered`.
+    pub const CURSOR_CLOUD_STEER: &str = "CursorCloudSteer";
+    /// `{slotId, agentId, runId?}` → `CursorCloudCancelled`.
+    pub const CURSOR_CLOUD_CANCEL: &str = "CursorCloudCancel";
+    /// `{slotId, agentId, cursor?}` → stream of `CursorCloudStreamFrame`s (the
+    /// edge's normalized SSE frames, resumed after `cursor`); it ends when the
+    /// run's stream does. A broken stream ends with one `error` frame.
+    pub const CURSOR_CLOUD_WATCH_AGENT_STREAM: &str = "CursorCloudWatchAgentStream";
+    /// `{slotId, botId, afterUpdatedSeq?, limit?}` → `CursorCloudBotEntries`.
+    pub const CURSOR_CLOUD_BOT_ENTRIES: &str = "CursorCloudBotEntries";
+    /// `{slotId, botId, text, messageId?}` → `CursorCloudBotSent`.
+    pub const CURSOR_CLOUD_BOT_SEND: &str = "CursorCloudBotSend";
+    /// `{slotId, botId, reason?}` → `{}`.
+    pub const CURSOR_CLOUD_BOT_INTERRUPT: &str = "CursorCloudBotInterrupt";
     /// Entity mutations against the workspace doc (feature-inventory §2 DataRpc).
     /// Params are tagged `{op: createChat|createSpace|renameSpace|setSpaceIcon|
     /// deleteSpace|renameChat|setChatArchived|deleteChat|renameDevice|removeDevice|
@@ -839,6 +886,27 @@ pub fn local_only(method: &str) -> bool {
             // another device (a Cloud machine among them) and never an agent.
             | methods::CLOUD_SET_REACH
             | methods::CLOUD_SESSION_SET_REACH
+            // Cursor Cloud acts for the signed-in user with their bearer
+            // (and takes a Cursor API key): this device's app alone.
+            | methods::CURSOR_CLOUD_ACCOUNTS
+            | methods::CURSOR_CLOUD_ADD_ACCOUNT
+            | methods::CURSOR_CLOUD_REMOVE_ACCOUNT
+            | methods::CURSOR_CLOUD_SYNC
+            | methods::CURSOR_CLOUD_MODELS
+            | methods::CURSOR_CLOUD_ENVIRONMENTS
+            | methods::CURSOR_CLOUD_CREATE_PROJECT
+            | methods::CURSOR_CLOUD_CREATE_AGENT
+            | methods::CURSOR_CLOUD_BOTS
+            | methods::CURSOR_CLOUD_CREATE_BOT
+            | methods::CURSOR_CLOUD_DELETE_BOT
+            | methods::CURSOR_CLOUD_TRANSCRIPT
+            | methods::CURSOR_CLOUD_SEND
+            | methods::CURSOR_CLOUD_STEER
+            | methods::CURSOR_CLOUD_CANCEL
+            | methods::CURSOR_CLOUD_WATCH_AGENT_STREAM
+            | methods::CURSOR_CLOUD_BOT_ENTRIES
+            | methods::CURSOR_CLOUD_BOT_SEND
+            | methods::CURSOR_CLOUD_BOT_INTERRUPT
             // Managed MCP server mutations and OAuth flows carry secrets or
             // drive loopback auth callbacks: never cross the peer relay.
             | methods::UPSERT_MCP_SERVER
@@ -1175,6 +1243,37 @@ mod tests {
             assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
             assert!(!agent_allowed(method), "{method}");
         }
+    }
+
+    #[test]
+    fn cursor_cloud_acts_with_this_devices_bearer_and_is_never_a_peers_or_an_agents() {
+        for method in [
+            methods::CURSOR_CLOUD_ACCOUNTS,
+            methods::CURSOR_CLOUD_ADD_ACCOUNT,
+            methods::CURSOR_CLOUD_REMOVE_ACCOUNT,
+            methods::CURSOR_CLOUD_SYNC,
+            methods::CURSOR_CLOUD_MODELS,
+            methods::CURSOR_CLOUD_ENVIRONMENTS,
+            methods::CURSOR_CLOUD_CREATE_PROJECT,
+            methods::CURSOR_CLOUD_CREATE_AGENT,
+            methods::CURSOR_CLOUD_BOTS,
+            methods::CURSOR_CLOUD_CREATE_BOT,
+            methods::CURSOR_CLOUD_DELETE_BOT,
+            methods::CURSOR_CLOUD_TRANSCRIPT,
+            methods::CURSOR_CLOUD_SEND,
+            methods::CURSOR_CLOUD_STEER,
+            methods::CURSOR_CLOUD_CANCEL,
+            methods::CURSOR_CLOUD_WATCH_AGENT_STREAM,
+            methods::CURSOR_CLOUD_BOT_ENTRIES,
+            methods::CURSOR_CLOUD_BOT_SEND,
+            methods::CURSOR_CLOUD_BOT_INTERRUPT,
+        ] {
+            assert!(local_only(method), "{method}");
+            assert!(peer_refused(method, &serde_json::Value::Null), "{method}");
+            assert!(!agent_allowed(method), "{method}");
+        }
+        // Bot rows are workspace data, read like spaces and chats.
+        assert!(!local_only(methods::WATCH_BOTS));
     }
 
     #[test]

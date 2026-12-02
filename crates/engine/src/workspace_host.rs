@@ -227,6 +227,7 @@ struct WorkspaceHostInner {
     devices_tx: watch::Sender<Vec<Device>>,
     sessions_tx: watch::Sender<Vec<Session>>,
     spaces_tx: watch::Sender<Vec<Space>>,
+    bots_tx: watch::Sender<Vec<zeron_proto::Bot>>,
     agents_tx: watch::Sender<Vec<zeron_proto::agents::AgentRow>>,
     sidebar_preferences_tx: watch::Sender<SidebarPreferencesState>,
     room: Mutex<Option<Arc<RegistryClient>>>,
@@ -296,6 +297,7 @@ struct PublishedVersions {
     sessions: u64,
     devices: u64,
     spaces: u64,
+    bots: u64,
 }
 
 /// The registry replica a store holds: its whole snapshot plus the row
@@ -462,6 +464,7 @@ impl WorkspaceHost {
         let (devices_tx, _) = watch::channel(state.devices);
         let (sessions_tx, _) = watch::channel(state.sessions);
         let (spaces_tx, _) = watch::channel(state.spaces);
+        let (bots_tx, _) = watch::channel(state.bots);
         let (agents_tx, _) = watch::channel(doc.agents());
         let preferences = doc.sidebar_preferences();
         let (sidebar_preferences_tx, _) = watch::channel(SidebarPreferencesState {
@@ -488,6 +491,7 @@ impl WorkspaceHost {
                 devices_tx,
                 sessions_tx,
                 spaces_tx,
+                bots_tx,
                 agents_tx,
                 sidebar_preferences_tx,
                 room: Mutex::new(None),
@@ -925,6 +929,12 @@ impl WorkspaceHost {
 
     pub fn watch_spaces(&self) -> watch::Receiver<Vec<Space>> {
         self.inner.spaces_tx.subscribe()
+    }
+
+    /// Grok Bot rows the edge mirrors from the person's Cursor accounts
+    /// (`WatchBots`).
+    pub fn watch_bots(&self) -> watch::Receiver<Vec<zeron_proto::Bot>> {
+        self.inner.bots_tx.subscribe()
     }
 
     // ── agents (zeron_proto::agents) ────────────────────────────────────────
@@ -1961,6 +1971,7 @@ impl WorkspaceHostInner {
             devices: doc.kind_version(zeron_doc::KIND_DEVICES),
             spaces: doc.kind_version(zeron_doc::KIND_SPACES)
                 .wrapping_add(doc.kind_version(zeron_doc::KIND_REPOSITORY_LOOKS)),
+            bots: doc.kind_version(zeron_doc::KIND_BOTS),
         };
         let last = *published;
         let changed = |pick: fn(&PublishedVersions) -> u64| last.is_none_or(|last| pick(&last) != pick(&now));
@@ -1968,6 +1979,7 @@ impl WorkspaceHostInner {
         let sessions = changed(|v| v.sessions).then(|| doc.read_sessions());
         let devices = (clock_tick || changed(|v| v.devices)).then(|| doc.read_devices());
         let spaces = changed(|v| v.spaces).then(|| doc.read_spaces());
+        let bots = changed(|v| v.bots).then(|| doc.bots());
         // Pins reconcile against the chats as they read now: just read, or
         // (unchanged) as last published.
         let reconciled = match &chats {
@@ -2012,6 +2024,9 @@ impl WorkspaceHostInner {
             None => {}
         }
         publish_if_changed(&self.agents_tx, doc.agents());
+        if let Some(bots) = bots {
+            publish_if_changed(&self.bots_tx, bots);
+        }
         drop(doc);
         match devices {
             Some(Ok(mut devices)) => {
@@ -3000,6 +3015,57 @@ mod tests {
             host.watch_spaces().borrow()[0].name.as_deref(),
             Some("Renamed")
         );
+    }
+
+    #[tokio::test]
+    async fn bots_publish_when_a_bot_row_changes_and_stay_quiet_otherwise() {
+        use super::*;
+
+        let dir = tempfile::tempdir().unwrap();
+        let host = WorkspaceHost::open(
+            Arc::new(DocsStore::open(dir.path()).unwrap()),
+            WorkspaceHostConfig {
+                device_id: "laptop".into(),
+                device_name: "Laptop".into(),
+                platform: "macos".into(),
+                org_id: "test-org".into(),
+                user_id: "test-user".into(),
+                edge: None,
+                local_only: false,
+            },
+        )
+        .unwrap();
+        let mut bots = host.watch_bots();
+        assert!(bots.borrow().is_empty());
+
+        host.inner.publish();
+        assert!(!bots.has_changed().unwrap(), "no bot changed");
+
+        let bot = zeron_proto::Bot {
+            id: "cursor-bot:kabc123456:77".into(),
+            name: "Reviewer".into(),
+            provider: zeron_proto::cursor_cloud::BOT_PROVIDER.into(),
+            device_id: "cursor-cloud:kabc123456".into(),
+            account_slot: "kabc123456".into(),
+            bot_session_id: "77".into(),
+            status: "idle".into(),
+            ..Default::default()
+        };
+        host.mutate(|doc| doc.upsert_bot(&bot));
+        host.inner.publish();
+        assert!(bots.has_changed().unwrap(), "a new bot wakes watchers");
+        let seen = bots.borrow_and_update().clone();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].id, bot.id);
+        assert_eq!(seen[0].bot_session_id, "77");
+
+        host.inner.publish();
+        assert!(!bots.has_changed().unwrap(), "nothing changed since");
+
+        host.mutate(|doc| doc.delete_bot(&bot.id));
+        host.inner.publish();
+        assert!(bots.has_changed().unwrap());
+        assert!(bots.borrow_and_update().is_empty(), "a removed bot leaves the list");
     }
 
     #[tokio::test]

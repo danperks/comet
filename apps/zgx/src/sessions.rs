@@ -14,6 +14,15 @@
 //!     chats = { { id, title, project?, device, branch?, cwd?, status?,
 //!                 updated, created, harness?, agent?, model?,
 //!                 running_subagents, side_chats, working_side_chats } },
+//!     bots = { { id, name, description?, provider, device, account_slot,
+//!                account_email?, session_id, status, created?, updated? } }
+//!                (Grok Bots on the person's Cursor accounts, `WatchBots`,
+//!                most recently moved first; `status` "idle" | "running")
+//!     A project or chat the edge mirrors from Cursor Cloud also carries
+//!     `provider` ("cursor-cloud"), and what it has of `cursor_url`,
+//!     `cursor_account_email`, `cursor_role` ("coordinator" | "worker") and
+//!     `cursor_status`; their device is the virtual `cursor-cloud:<slot>`,
+//!     which is always online.
 //!     children = { [parent id] = { { id, parent, title, device, status?,
 //!                 updated, created, harness?, agent?, child_kind?,
 //!                 forge_running? } } } (its
@@ -76,6 +85,7 @@ use std::{
 };
 
 use serde_json::{Value as Json, json};
+use zeron_proto::cursor_cloud::is_cursor_cloud_device;
 use zeron_proto::{ChatIndicator, SeenMarks, Session, SleepState};
 use zgx_desktop::WindowContext;
 use zgx_script::{ScriptHost, Shared, Value};
@@ -120,6 +130,9 @@ struct Sessions {
     here: RefCell<Option<String>>,
     chats: RefCell<Json>,
     spaces: RefCell<Json>,
+    /// The Grok Bots the edge mirrors from the person's Cursor accounts
+    /// (`WatchBots`), as the engine lists them.
+    bots: RefCell<Json>,
     devices: RefCell<Json>,
     live: RefCell<Json>,
     /// The engine's connection, as `WatchConnectivity` last said.
@@ -220,6 +233,70 @@ fn finished_turn(session: Option<&Session>, at: chrono::DateTime<chrono::Utc>) -
 }
 
 /// `slot` holds `item` now; whether that's new.
+/// Whether device `id` is online: this device always, a Cursor Cloud host
+/// always (the edge holds what's on it; nothing beats for it, nothing dials
+/// it), another seen within `ONLINE_SECS`.
+fn device_online(id: &str, here: Option<&str>, seen: Option<i64>, now: i64) -> bool {
+    here == Some(id) || is_cursor_cloud_device(id) || seen.is_some_and(|at| now - at <= ONLINE_SECS)
+}
+
+/// What a project or chat row says of its Cursor Cloud origin (nothing on
+/// an ordinary one): `provider`, the Cursor page it's at (`cursor_url`), the
+/// account it's on (`cursor_account_email`), an agent's place in its project
+/// (`cursor_role`) and Cursor's own word for it (`cursor_status`).
+fn cursor_fields(row: &Json) -> Vec<(&'static str, Value)> {
+    let Some(provider) = row["provider"].as_str().filter(|p| !p.is_empty()) else { return Vec::new() };
+    let mut fields = vec![("provider", Value::from(provider))];
+    for (key, wire) in [
+        ("cursor_url", "cursorUrl"),
+        ("cursor_account_email", "cursorAccountEmail"),
+        ("cursor_role", "cursorRole"),
+        ("cursor_status", "cursorStatus"),
+    ] {
+        if let Some(v) = row[wire].as_str().filter(|v| !v.is_empty()) {
+            fields.push((key, Value::from(v)));
+        }
+    }
+    fields
+}
+
+/// The scripts' `bots`, newest first: each
+/// `{ id, name, description?, provider, device, account_slot,
+/// account_email?, session_id, status, created, updated }`.
+fn bots_value(bots: &Json) -> Value {
+    let mut rows: Vec<(i64, Value)> = bots
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|b| {
+            let id = b["id"].as_str().filter(|id| !id.is_empty())?;
+            let created = b["createdAt"].as_str().and_then(unix_seconds);
+            let updated = b["updatedAt"].as_str().and_then(unix_seconds);
+            let opt = |v: &Json| v.as_str().filter(|s| !s.is_empty()).map_or(Value::Nil, Value::from);
+            let session = b["botSessionId"].as_str().unwrap_or_default();
+            Some((
+                updated.or(created).unwrap_or(0),
+                Value::record([
+                    ("id", Value::from(id)),
+                    ("name", Value::from(b["name"].as_str().filter(|n| !n.trim().is_empty()).unwrap_or("Bot"))),
+                    ("description", opt(&b["description"])),
+                    ("provider", Value::from(b["provider"].as_str().unwrap_or(zeron_proto::cursor_cloud::BOT_PROVIDER))),
+                    ("device", Value::from(b["deviceId"].as_str().unwrap_or_default())),
+                    ("account_slot", Value::from(b["accountSlot"].as_str().unwrap_or_default())),
+                    ("account_email", opt(&b["accountEmail"])),
+                    ("session_id", Value::from(session)),
+                    ("status", Value::from(b["status"].as_str().unwrap_or("idle"))),
+                    ("created", created.map_or(Value::Nil, |at| Value::from(at as f64))),
+                    ("updated", updated.map_or(Value::Nil, |at| Value::from(at as f64))),
+                ]),
+            ))
+        })
+        .collect();
+    // (Stable: bots moved at the same second keep the engine's order.)
+    rows.sort_by(|a, b| b.0.cmp(&a.0));
+    Value::List(rows.into_iter().map(|(_, row)| row).collect::<Vec<_>>().into())
+}
+
 fn replace_changed(slot: &RefCell<Json>, item: Json) -> bool {
     let mut slot = slot.borrow_mut();
     if *slot == item {
@@ -774,7 +851,7 @@ fn top_row(
         // only unseen activity, which your own send makes too).
         ("turn", with.turn.as_deref().map_or(Value::Nil, Value::from)),
         ("turn_fresh", Value::from(finished_turn(session, at).1)),
-    ]);
+    ].into_iter().chain(cursor_fields(c)));
     rows.insert(id.to_owned(), Row { moved: moved(c), updated: updated as f64, marks, with, value: value.clone() });
     value
 }
@@ -843,6 +920,7 @@ pub fn install(cx: &mut WindowContext, host: &ScriptHost) {
             let mut watches = Vec::new();
             for (method, slot) in [
                 ("WatchSpaces", Slot::Spaces),
+                ("WatchBots", Slot::Bots),
                 ("WatchSidebarPreferences", Slot::Places),
                 ("WatchConnectivity", Slot::Connectivity),
             ] {
@@ -1013,6 +1091,7 @@ pub(crate) fn other_devices_online() -> Vec<String> {
             .into_iter()
             .flatten()
             .filter(|d| !is_cloud(d))
+            .filter(|d| !d["id"].as_str().is_some_and(is_cursor_cloud_device))
             .filter(|d| d["lastSeenAt"].as_str().and_then(unix_seconds).is_some_and(|at| now - at <= ONLINE_SECS))
             .filter_map(|d| d["id"].as_str().map(str::to_owned))
             .filter(|id| Some(id.as_str()) != here.as_deref())
@@ -1030,6 +1109,7 @@ pub(crate) fn device_row(id: &str) -> Option<Json> {
 enum Slot {
     Chats,
     Spaces,
+    Bots,
     Devices,
     Live,
     Places,
@@ -1070,7 +1150,7 @@ impl Sessions {
                     return;
                 }
             }
-            Slot::Spaces | Slot::Places | Slot::Connectivity => return self.heard(slot, frame.list.clone()),
+            Slot::Spaces | Slot::Bots | Slot::Places | Slot::Connectivity => return self.heard(slot, frame.list.clone()),
         }
         self.publish();
     }
@@ -1091,6 +1171,11 @@ impl Sessions {
             }
             Slot::Spaces => {
                 if !replace_changed(&self.spaces, item) {
+                    return;
+                }
+            }
+            Slot::Bots => {
+                if !replace_changed(&self.bots, item) {
                     return;
                 }
             }
@@ -1326,7 +1411,7 @@ impl Sessions {
                 // (`device_online`: this device always; another seen in the
                 // last 70 s; one never seen, not).
                 let seen = d["lastSeenAt"].as_str().and_then(unix_seconds);
-                let online = here.as_deref() == Some(id) || seen.is_some_and(|at| now - at <= ONLINE_SECS);
+                let online = device_online(id, here.as_deref(), seen, now);
                 let mut fields = vec![
                     ("id", Value::from(id)),
                     ("name", Value::from(d["name"].as_str().unwrap_or("Device"))),
@@ -1392,9 +1477,10 @@ impl Sessions {
                     // The picture its people chose: `{ emoji?, image?, hue? }`,
                     // nil for its default tile.
                     ("icon", project_icon(&p["icon"])),
-                ]))
+                ].into_iter().chain(cursor_fields(p))))
             })
             .collect();
+        let bots = bots_value(&self.bots.borrow());
         let (chats, children, archived) = self.chat_lists(now, &known_spaces);
         let places = self.expected.borrow();
         let ids = |list: &[String]| Value::List(list.iter().map(|id| Value::from(id.as_str())).collect());
@@ -1415,6 +1501,7 @@ impl Sessions {
             ("here", here.as_deref().map_or(Value::Nil, Value::from)),
             ("devices", devices),
             ("projects", Value::List(projects.into())),
+            ("bots", bots),
             ("chats", chats),
             ("children", children),
             ("archived", archived),
@@ -1879,6 +1966,8 @@ fn next_offline(devices: &Json, here: Option<&str>, now: i64) -> Option<i64> {
         .into_iter()
         .flatten()
         .filter(|d| d["id"].as_str() != here)
+        // (A Cursor Cloud host never goes quiet: nothing beats for it.)
+        .filter(|d| !d["id"].as_str().is_some_and(is_cursor_cloud_device))
         .filter_map(|d| d["lastSeenAt"].as_str().and_then(unix_seconds))
         .map(|seen| seen + ONLINE_SECS + 1)
         .filter(|&at| at > now)
@@ -2748,6 +2837,90 @@ mod tests {
     }
 
     use super::rfc3339 as iso;
+
+    /// Grok Bots from the edge are listed for the sidebar (newest moved
+    /// first), under the names the scripts read.
+    #[test]
+    fn bots_are_published_most_recently_moved_first() {
+        let s = Sessions::default();
+        s.heard(super::Slot::Bots, json!([
+            { "id": "cursor-bot:k1:1", "name": "Triage", "provider": "cursor-grokbot", "deviceId": "cursor-cloud:k1", "accountSlot": "k1",
+              "accountEmail": "a@b.co", "botSessionId": "1", "status": "idle", "createdAt": iso(1_000), "updatedAt": iso(2_000) },
+            { "id": "cursor-bot:k2:2", "name": " ", "description": "Reviews", "provider": "cursor-grokbot", "deviceId": "cursor-cloud:k2",
+              "accountSlot": "k2", "botSessionId": "2", "status": "running", "createdAt": iso(1_500), "updatedAt": iso(3_000) },
+            { "name": "No id" },
+        ]));
+        let v = s.value();
+        let bots = v.field("bots").unwrap().list();
+        let text = |b: &zgx_script::Value, k: &str| b.field(k).map(crate::auth::text);
+        assert_eq!(bots.iter().filter_map(|b| text(b, "id")).collect::<Vec<_>>(), ["cursor-bot:k2:2", "cursor-bot:k1:1"]);
+        assert_eq!(text(&bots[0], "name").as_deref(), Some("Bot"), "a bot with no name is still a row");
+        assert_eq!(text(&bots[0], "status").as_deref(), Some("running"));
+        assert_eq!(text(&bots[0], "description").as_deref(), Some("Reviews"));
+        assert_eq!(text(&bots[0], "session_id").as_deref(), Some("2"));
+        assert_eq!(text(&bots[0], "account_slot").as_deref(), Some("k2"));
+        assert!(bots[0].field("account_email").is_none_or(|e| matches!(e, zgx_script::Value::Nil)));
+        assert_eq!(text(&bots[1], "account_email").as_deref(), Some("a@b.co"));
+        assert_eq!(bots[1].field("updated").and_then(|n| n.as_f64()), Some(2_000.));
+        // One that goes is gone from the list; none at all is an empty one.
+        s.heard(super::Slot::Bots, json!([]));
+        assert!(s.value().field("bots").unwrap().list().is_empty());
+    }
+
+    /// A project and a chat the edge mirrors from Cursor carry what says so
+    /// (the sidebar's mark, its links); an ordinary one carries none of it.
+    #[test]
+    fn cursor_projects_and_chats_keep_their_cursor_metadata() {
+        let s = Sessions::default();
+        s.heard(super::Slot::Spaces, json!([
+            { "id": "cursor-proj:k1:p1", "name": "Docs", "deviceId": "cursor-cloud:k1", "path": "", "createdAt": iso(1_000),
+              "provider": "cursor-cloud", "cursorUrl": "https://cursor.com/p1", "cursorAccountEmail": "a@b.co", "cursorStatus": "ACTIVE" },
+            { "id": "plain", "name": "Plain", "deviceId": "here", "path": "/x", "createdAt": iso(1_000) },
+        ]));
+        s.set_chats(json!([
+            { "id": "cursor-agent:k1:a1", "title": "Fix it", "spaceId": "cursor-proj:k1:p1", "deviceId": "cursor-cloud:k1", "createdAt": iso(1_000),
+              "provider": "cursor-cloud", "cursorUrl": "https://cursor.com/a1", "cursorRole": "worker", "cursorStatus": "IDLE" },
+            { "id": "ordinary", "title": "Mine", "deviceId": "here", "createdAt": iso(1_000) },
+        ]));
+        let v = s.value();
+        let text = |b: &zgx_script::Value, k: &str| b.field(k).map(crate::auth::text);
+        let projects = v.field("projects").unwrap().list();
+        assert_eq!(text(&projects[0], "provider").as_deref(), Some("cursor-cloud"));
+        assert_eq!(text(&projects[0], "cursor_url").as_deref(), Some("https://cursor.com/p1"));
+        assert_eq!(text(&projects[0], "cursor_account_email").as_deref(), Some("a@b.co"));
+        assert_eq!(text(&projects[0], "cursor_status").as_deref(), Some("ACTIVE"));
+        assert!(projects[1].field("provider").is_none());
+        let agent = chat(&v, "cursor-agent:k1:a1");
+        assert_eq!(text(agent, "provider").as_deref(), Some("cursor-cloud"));
+        assert_eq!(text(agent, "cursor_url").as_deref(), Some("https://cursor.com/a1"));
+        assert_eq!(text(agent, "cursor_role").as_deref(), Some("worker"));
+        assert_eq!(text(agent, "cursor_status").as_deref(), Some("IDLE"));
+        assert!(chat(&v, "ordinary").field("provider").is_none());
+        assert!(chat(&v, "ordinary").field("cursor_url").is_none());
+    }
+
+    /// A Cursor Cloud host is never offline: the edge holds what's on it and
+    /// nothing beats for it, so it has no last-seen time to go stale.
+    #[test]
+    fn a_cursor_cloud_host_is_always_online() {
+        let now = now_seconds();
+        assert!(super::device_online("cursor-cloud:k1", Some("here"), None, now));
+        assert!(super::device_online("cursor-cloud:k1", None, Some(now - 5000), now));
+        assert!(!super::device_online("laptop", Some("here"), None, now));
+        assert!(!super::device_online("laptop", Some("here"), Some(now - 5000), now));
+        let s = Sessions::default();
+        *s.here.borrow_mut() = Some("here".into());
+        *s.devices.borrow_mut() = json!([
+            { "id": "here", "lastSeenAt": iso(now) },
+            { "id": "cursor-cloud:k1", "name": "Cursor" },
+        ]);
+        let v = s.value();
+        let host = v.field("devices").unwrap().list().iter().find(|d| d.field("id").map(crate::auth::text).as_deref() == Some("cursor-cloud:k1")).unwrap().clone();
+        assert_eq!(host.field("online"), Some(&zgx_script::Value::Bool(true)));
+        assert!(host.field("seen").is_none(), "online: no last-seen");
+        // (It never turns quiet, so nothing is looked at again for it.)
+        assert_eq!(next_offline(&s.devices.borrow(), Some("here"), now), None);
+    }
 
     #[test]
     fn running_subagents_go_quiet_with_their_row() {

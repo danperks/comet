@@ -110,6 +110,16 @@ pub const BLOCKED: &[&str] = &[
     // (What a Cloud chat reaches: the person's own choice.)
     "cloud.set_reach",
     "cloud.set_session_reach",
+    // (Cursor Cloud, src/cursor_cloud.rs: the person's Cursor accounts and
+    // what is made on them. A key added, an account removed, what each
+    // account holds fetched again, a project, agent or bot made or deleted.)
+    "cursor_cloud.add_account",
+    "cursor_cloud.remove_account",
+    "cursor_cloud.sync",
+    "cursor_cloud.create_project",
+    "cursor_cloud.create_agent",
+    "cursor_cloud.create_bot",
+    "cursor_cloud.delete_bot",
     // Managed MCP servers and their OAuth/credential flows.
     "mcp.upsert",
     "mcp.set_enabled",

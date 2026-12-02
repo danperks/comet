@@ -40,6 +40,8 @@ local auth = require("@account/auth")
 local cloud = require("@account/cloud")
 local billing = require("@account/billing")
 local github = require("@account/github")
+-- (Cursor Cloud's calls, answered beside Cloud's: ui/cursor_cloud_stub.)
+require("./cursor_cloud_stub")
 
 local calls = ui.state("cloud_stub_calls", {} :: { string })
 -- (Kept across launches in the app: here, each fixture starts with none.)

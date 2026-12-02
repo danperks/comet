@@ -20,6 +20,7 @@
 --                          the panel leaves it)
 
 local route = require("@app/screens/shell/route")
+local Remote = require("@app/screens/chat/remote")
 
 local M = {}
 
@@ -65,7 +66,8 @@ local function sharing(id: string, peek: boolean?): { string }
 end
 M.files = ui.computed(function(): boolean
 	local id = session()
-	if id == nil then
+	-- (A Cursor Cloud chat has no panel: nothing of this machine is its.)
+	if id == nil or Remote.id(id) then
 		return false
 	end
 	local open = M.panels:get()
@@ -78,7 +80,7 @@ M.files = ui.computed(function(): boolean
 end)
 function M.set_files(on: boolean)
 	local id = owner(route.chat:peek())
-	if not id then
+	if not id or (on and Remote.id(id)) then
 		return
 	end
 	local members = sharing(id, true)

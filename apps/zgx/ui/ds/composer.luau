@@ -202,6 +202,10 @@ export type Props = {
 	-- change, as a chat can't move; but a Cloud chat's reach, which
 	-- `on_reach` changes. Nil (a new chat): the picker.
 	branch_fixed: (() -> Fixed?)?,
+	-- A chat that runs on a service's side (Cursor Cloud's): nothing of this
+	-- machine is its own, so there's no place to say it works (device,
+	-- worktree, branch) and no local agent or model to pick.
+	remote_only: (() -> boolean)?,
 	on_reach: ((reach: string) -> ())?,
 	-- On Cloud, what a new chat's machine reaches ("devices" | "isolated";
 	-- nil: `reach_default`, the account's). No default (an edge that can't
@@ -2675,6 +2679,10 @@ return ui.component(function(props: Props): Node
 				ui.row {
 					on_resize = measure(where_w, "w"),
 					min_w = 0,
+					-- (A chat on a service's side has no place here to say.)
+					hidden = function(): boolean
+						return props.remote_only ~= nil and props.remote_only()
+					end,
 					if static
 						then ui.show(function(): boolean
 							return (fixed :: any)() ~= nil
@@ -2734,7 +2742,15 @@ return ui.component(function(props: Props): Node
 				on_resize = measure(right_w, "w"),
 				items = "center",
 				shrink = 0,
-				ui.row { on_resize = measure(model_w, "w"), items = "center", shrink = 0, model },
+				ui.row {
+					on_resize = measure(model_w, "w"),
+					items = "center",
+					shrink = 0,
+					hidden = function(): boolean
+						return props.remote_only ~= nil and props.remote_only()
+					end,
+					model,
+				},
 				if props.usage
 					then ui.show(function(): boolean
 						local u = (props.usage :: () -> Usage?)()

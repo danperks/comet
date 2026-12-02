@@ -59,6 +59,7 @@ pub mod deferred;
 pub mod desktop_notify;
 pub mod computer_use;
 pub mod cursor_cli_login;
+pub mod cursor_cloud;
 mod cursor_sessions;
 pub mod device_stats;
 pub mod diff_sync;

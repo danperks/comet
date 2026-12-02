@@ -138,8 +138,16 @@ settings.add {
 -- `cloud_offered`): listed ahead of Zeron's own, and found by the search
 -- only then.
 settings.extra("cloud", function(): { any }
+	-- (Cursor Cloud's accounts are on the Cloud page too, for anyone signed
+	-- in: hosted Cloud being unavailable doesn't hide them. Billing is
+	-- hosted Cloud's alone.)
 	if not cloud.offered() then
-		return {}
+		if auth.state:get() ~= "signed_in" then
+			return {}
+		end
+		return {
+			{ id = cloud_page.ID, title = cloud_page.TITLE, icon = "cloud", group = "Cloud", view = cloud_page.view, private = true },
+		}
 	end
 	return {
 		{ id = cloud_page.ID, title = cloud_page.TITLE, icon = "cloud", group = "Cloud", view = cloud_page.view, private = true },
@@ -147,11 +155,14 @@ settings.extra("cloud", function(): { any }
 	}
 end)
 ui.effect(function()
-	if cloud.offered() then
+	if cloud.offered() or auth.state:get() == "signed_in" then
 		search.index(cloud_page.ID, ui.t("settings.cloud.title"), cloud_page.TERMS, cloud_page.ROWS)
-		search.index(billing_page.ID, ui.t("settings.billing.title"), billing_page.TERMS, billing_page.ROWS)
 	else
 		search.unindex(cloud_page.ID)
+	end
+	if cloud.offered() then
+		search.index(billing_page.ID, ui.t("settings.billing.title"), billing_page.TERMS, billing_page.ROWS)
+	else
 		search.unindex(billing_page.ID)
 	end
 end)

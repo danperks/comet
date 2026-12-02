@@ -35,6 +35,7 @@ local CloudTray = require("@app/screens/chat/cloud_tray")
 local Held = require("@app/screens/chat/held")
 local CloudMachine = require("@app/screens/chat/cloud_machine")
 local Where = require("@app/screens/chat/where")
+local Remote = require("@app/screens/chat/remote")
 local Warm = require("@app/screens/chat/warm")
 local DropOverlay = require("@ds/drop_overlay")
 local Asks = require("@app/screens/chat/asks")
@@ -1465,6 +1466,10 @@ local function Composer(): Node
 			branches = where.branches,
 			branches_empty = where.branches_empty,
 			branch_fixed = branch_fixed,
+			-- Cursor Cloud's chats: nothing of this machine is theirs.
+			remote_only = function(): boolean
+				return Remote.session(open())
+			end,
 			-- (Only ever the person's: the engine takes it from this app alone.)
 			on_reach = function(r: string)
 				local s = open()

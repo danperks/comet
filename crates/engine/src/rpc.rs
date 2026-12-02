@@ -1154,24 +1154,43 @@ impl EngineRpc {
     /// organization), which answers without any network call.
     fn cloud(&self) -> crate::cloud_client::CloudClient {
         use crate::cloud_client::CloudClient;
-        if self.engine_info.workspace_scope == WorkspaceScope::Local {
-            return CloudClient::unavailable();
+        match self.edge_target() {
+            Some((edge, org_id, token)) => CloudClient::new(edge, org_id, token),
+            None => CloudClient::unavailable(),
         }
-        let Some(edge) = self.workspace.edge() else {
-            return CloudClient::unavailable();
-        };
+    }
+
+    /// The edge client the IPC-only Cursor Cloud methods act through: the
+    /// same user, organization and edge as [`Self::cloud`] (a self-hosted
+    /// edge included), or the unavailable stand-in.
+    fn cursor_cloud(&self) -> crate::cursor_cloud::CursorCloudClient {
+        use crate::cursor_cloud::CursorCloudClient;
+        match self.edge_target() {
+            Some((edge, org_id, token)) => CursorCloudClient::new(edge, org_id, token),
+            None => CursorCloudClient::unavailable(),
+        }
+    }
+
+    /// `(edge url, organization, bearer source)` this runtime's signed-in
+    /// user reaches the edge with; `None` for a local profile, development
+    /// without an edge, signed out, or no organization.
+    fn edge_target(&self) -> Option<(String, String, std::sync::Arc<dyn zeron_rpc::TokenSource>)> {
+        if self.engine_info.workspace_scope == WorkspaceScope::Local {
+            return None;
+        }
+        let edge = self.workspace.edge()?;
         let org_id = match &self.auth {
             Some(auth) if auth.workos_enabled() => match auth.state() {
                 crate::auth::AuthState::SignedIn {
                     org_id: Some(org_id),
                     ..
                 } => org_id,
-                _ => return CloudClient::unavailable(),
+                _ => return None,
             },
             // Development bearer: the profile's org scopes every room.
             _ => self.workspace.org_id().to_string(),
         };
-        CloudClient::new(edge.url.clone(), org_id, edge.token.clone())
+        Some((edge.url.clone(), org_id, edge.token.clone()))
     }
 
     /// Whether the engine hosting `chat_id` can switch its provider: this one
@@ -3904,6 +3923,16 @@ impl RpcService for EngineRpc {
             ))
             .await;
         }
+        // Cursor Cloud: the same IPC-only, signed-in-user edge calls, for the
+        // virtual `cursor-agent:` / `cursor-bot:` sessions no engine hosts.
+        if crate::cursor_cloud::handles(method) {
+            return Box::pin(crate::cursor_cloud::dispatch(
+                self.cursor_cloud(),
+                method,
+                params,
+            ))
+            .await;
+        }
         if crate::agent_rpc::handles(method) {
             return crate::agent_rpc::handle(&self.agent_hubs, method, params).await;
         }
@@ -4862,6 +4891,9 @@ impl RpcService for EngineRpc {
             ))),
             methods::WATCH_SPACES => Ok(RpcReply::Stream(watch_stream(
                 self.workspace.watch_spaces(),
+            ))),
+            methods::WATCH_BOTS => Ok(RpcReply::Stream(watch_stream(
+                self.workspace.watch_bots(),
             ))),
             methods::WATCH_SESSIONS => {
                 // Local live statuses merged with remote devices' workspace rows.

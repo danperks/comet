@@ -4910,5 +4910,92 @@
       "open_machine": "Open {name} in Machines",
       "more": "{n} more on {name}"
     }
+  },
+  "cursor_cloud": {
+    "failed": "Couldn't reach Cursor Cloud.",
+    "offline": "Can't reach Zeron right now.",
+    "signed_out": "Sign in to Zeron to use Cursor Cloud.",
+    "outdated": "This Zeron engine is too old for Cursor Cloud. Update Zeron.",
+    "bots": {
+      "title": "Bots",
+      "new": "New Bot",
+      "actions": "Bot actions",
+      "open": "Open {name}",
+      "line": "{status} · {email}",
+      "status": {
+        "working": "Working",
+        "idle": "Idle",
+        "failed": "Failed"
+      },
+      "delete": "Delete bot",
+      "delete_title": "Delete {name}?",
+      "delete_body": "Removes the bot from your Cursor account. This can't be undone.",
+      "delete_failed": "Couldn't delete {name}"
+    },
+    "create": {
+      "account": "Cursor account",
+      "confirm": "Create"
+    },
+    "new_bot": {
+      "title": "New Bot",
+      "name": "Name",
+      "name_placeholder": "Release helper",
+      "description": "What it does",
+      "description_placeholder": "Optional"
+    },
+    "new_project": {
+      "title": "New Cursor Project",
+      "name": "Name",
+      "name_placeholder": "Billing rewrite",
+      "prompt": "First message",
+      "prompt_placeholder": "Optional: what the project should start on"
+    },
+    "new_agent": {
+      "title": "New Cloud Agent",
+      "prompt": "What should it do?",
+      "prompt_placeholder": "Describe the task",
+      "name": "Name",
+      "name_placeholder": "Optional"
+    },
+    "project": {
+      "open": "Open in Cursor",
+      "new_agent": "New Cloud Agent"
+    },
+    "chat": {
+      "open_in_cursor": "Open in Cursor"
+    },
+    "settings": {
+      "title": "Cursor Cloud",
+      "description": "Connect Cursor accounts to see their projects, Cloud Agents and Bots here.",
+      "terms": "cursor cloud agents bots grok api key account",
+      "accounts": {
+        "title": "Cursor accounts",
+        "terms": "cursor accounts connected sync remove"
+      },
+      "add": {
+        "title": "Add a Cursor API key",
+        "terms": "cursor api key crsr connect add account",
+        "key": "API key",
+        "key_hint": "From Cursor's dashboard. Zeron keeps it on the server; it never comes back to this app.",
+        "label": "Label",
+        "label_placeholder": "Work",
+        "confirm": "Add account"
+      },
+      "holds": "{projects} projects · {agents} agents · {bots} bots",
+      "synced": "{holds} · synced {when} ago",
+      "synced_now": "{holds} · synced just now",
+      "sync_failed": "{holds} · {error}",
+      "needs_attention": "Needs attention",
+      "sync": "Sync",
+      "sync_all": "Sync all accounts",
+      "remove": "Remove",
+      "remove_title": "Remove {name}?",
+      "remove_body": "Its projects, agents and bots leave this app. They stay on Cursor, and you can connect the account again.",
+      "create": "Create",
+      "new_project_description": "Start a project on a Cursor account.",
+      "new_agent_description": "Start an agent in the Cloud.",
+      "unreachable": "Couldn't read your Cursor accounts",
+      "limit": "{n} accounts is the most you can connect."
+    }
   }
 }

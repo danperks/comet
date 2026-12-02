@@ -37,6 +37,7 @@
 
 local route = require("@app/screens/shell/route")
 local view = require("@app/screens/shell/view")
+local Remote = require("@app/screens/chat/remote")
 
 local M = {}
 
@@ -303,6 +304,10 @@ end
 
 -- The session's panel's toggle (the title bar's Panel, ⌘R): the same.
 function M.toggle_panel()
+	-- (A Cursor Cloud chat has no panel.)
+	if Remote.id(route.chat:peek().session) then
+		return
+	end
 	if view.files:peek() and promote("right") then
 		sidebar_kept:set(nil)
 		return

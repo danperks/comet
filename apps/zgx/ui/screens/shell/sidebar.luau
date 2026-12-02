@@ -36,6 +36,10 @@ local activity = require("@app/screens/shell/activity")
 local forge_view = require("@ds/forge_view")
 local forge_agents = require("@app/screens/shell/forge_agents")
 local forge_agent_calls = require("@account/forge_agents")
+-- Cursor Cloud: Grok Bots, a section under Agents (screens/shell/cursor_bots),
+-- and what's made on a Cursor account (screens/shell/cursor_create).
+local cursor_bots = require("@app/screens/shell/cursor_bots")
+local cursor_create = require("@app/screens/shell/cursor_create")
 local archive_undo = require("@app/screens/shell/archive_undo")
 -- Forge: new chats typed and left, rows among the sessions
 -- (screens/shell/forge_draft_chats).
@@ -504,7 +508,8 @@ local groups = ui.computed(function(): Groups
 		if not seen[first.id] then
 			seen[first.id] = true
 			local l = route.look(first.id) or { hue = route.hue(first.id) }
-			table.insert(out.list, { id = first.id, name = first.name, hue = l.hue, src = l.src, emoji = l.emoji, sessions = {} })
+			-- (A Cursor project wears Cloud's glyph, not a letter: it's Cursor's.)
+			table.insert(out.list, { id = first.id, name = first.name, hue = l.hue, src = l.src, emoji = l.emoji, icon = if first.provider == "cursor-cloud" then "cloud" else nil, sessions = {} })
 		end
 	end
 	table.insert(out.list, { id = NO_PROJECT, name = locale.s("shell.sidebar.chats"), icon = "side-chat", sessions = {} })
@@ -1574,10 +1579,44 @@ local function project_of(id: string?): sessions.Project?
 	end
 	return nil
 end
+-- A Cursor project's account (`cursor-proj:<slot>:<id>`, an inbox
+-- `cursor-inbox:<slot>`): its menu opens it in Cursor and starts a Cloud Agent
+-- on it. Cursor keeps it, so there's no editing or removing it here.
+local function cursor_slot(p: sessions.Project): string?
+	if p.provider ~= "cursor-cloud" then
+		return nil
+	end
+	return string.match(p.id, "^cursor%-proj:([^:]+):") or string.match(p.id, "^cursor%-inbox:(.+)$") or ""
+end
+local function cursor_menu(p: sessions.Project, slot: string): { any }
+	local items: { any } = {}
+	local url = p.cursor_url
+	if url then
+		table.insert(items, {
+			label = locale.s("cursor_cloud.project.open"),
+			icon = "arrow-up-right",
+			on_select = function()
+				ui.invoke("open_url", url)
+			end,
+		})
+	end
+	table.insert(items, {
+		label = locale.s("cursor_cloud.project.new_agent"),
+		icon = "plus",
+		on_select = function()
+			cursor_create.new_agent(if slot ~= "" then slot else nil)
+		end,
+	})
+	return items
+end
 local function project_menu(id: string): { any }?
 	local p = project_of(id)
 	if not p then
 		return nil
+	end
+	local slot = cursor_slot(p)
+	if slot then
+		return cursor_menu(p, slot)
 	end
 	return {
 		{
@@ -1899,6 +1938,14 @@ M.Sidebar = ui.component(function(props: Props): Node
 		card = card,
 		-- (A device's "+", inside a project's group: on that device too.)
 		on_new = function(project: string?, device: string?)
+			-- (A Cursor project's: no engine runs it, so a new chat there is a
+			-- new Cloud Agent.)
+			local p = project_of(project)
+			local slot = if p then cursor_slot(p) else nil
+			if slot then
+				cursor_create.new_agent(if slot ~= "" then slot else nil)
+				return
+			end
 			route.new_chat(if device then project else checkout_here(project), if device then device_named(device, project) else nil)
 		end,
 		on_archive = M.archive,
@@ -1946,7 +1993,7 @@ M.Sidebar = ui.component(function(props: Props): Node
 		end,
 		notice = if props.island
 			then nil
-			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice(), forge_agents.Section(only_project) },
+			else ui.column { w_full = true, gap = "$zeron.list.gap", project_filter(), filter_notice(), forge_agents.Section(only_project), cursor_bots.Section() },
 		tip = if props.island then nil else foot_notes(),
 		-- (The rail has no list to scroll, and its own folds.)
 		offset = if props.island then nil else shared.offset,
@@ -1997,6 +2044,10 @@ M.Sidebar = ui.component(function(props: Props): Node
 	table.insert(holder, delete_dialog())
 	table.insert(holder, sleep_dialog())
 	table.insert(holder, project_dialogs())
+	table.insert(holder, cursor_bots.dialogs())
+	for _, dialog in cursor_create.Dialogs() do
+		table.insert(holder, dialog)
+	end
 	return ui.div(holder)
 end)
 

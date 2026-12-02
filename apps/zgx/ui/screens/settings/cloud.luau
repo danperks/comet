@@ -16,6 +16,7 @@ local cloud = require("@account/cloud")
 local github = require("@account/github")
 local search = require("@app/screens/settings/search")
 local machine_logic = require("@app/screens/chat/cloud_machine")
+local cursor_section = require("@app/screens/settings/cursor_cloud")
 
 local M = {}
 
@@ -29,6 +30,10 @@ M.ROWS = {
 	{ key = "github", title = "GitHub", terms = ui.t("settings.cloud.github.terms") },
 	{ key = "repos", title = ui.t("settings.cloud.repos.title"), terms = ui.t("settings.cloud.repos.terms") },
 }
+-- (Cursor Cloud's: its own rows, found here whether or not Cloud is on.)
+for _, r in cursor_section.ROWS do
+	table.insert(M.ROWS, r)
+end
 M.TERMS = ui.t("settings.cloud.terms")
 
 -- The ranges usage is shown over, as the shipping app's (a select's
@@ -845,6 +850,8 @@ function M.view(): Node
 			github_section(),
 			repositories(),
 		}),
+		-- (Cursor Cloud's: after hosted Cloud's, and there with or without it.)
+		cursor_section.Section(),
 	}
 end
 

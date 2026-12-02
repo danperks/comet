@@ -4910,5 +4910,92 @@
       "open_machine": "在“设备”中打开 {name}",
       "more": "{name} 上还有 {n} 个"
     }
+  },
+  "cursor_cloud": {
+    "failed": "无法连接 Cursor Cloud。",
+    "offline": "目前无法连接 Zeron。",
+    "signed_out": "请登录 Zeron 以使用 Cursor Cloud。",
+    "outdated": "此 Zeron 引擎版本过旧，不支持 Cursor Cloud。请更新 Zeron。",
+    "bots": {
+      "title": "机器人",
+      "new": "新建机器人",
+      "actions": "机器人操作",
+      "open": "打开 {name}",
+      "line": "{status} · {email}",
+      "status": {
+        "working": "工作中",
+        "idle": "空闲",
+        "failed": "失败"
+      },
+      "delete": "删除机器人",
+      "delete_title": "删除 {name}？",
+      "delete_body": "将从你的 Cursor 账户中移除该机器人，此操作无法撤销。",
+      "delete_failed": "无法删除 {name}"
+    },
+    "create": {
+      "account": "Cursor 账户",
+      "confirm": "创建"
+    },
+    "new_bot": {
+      "title": "新建机器人",
+      "name": "名称",
+      "name_placeholder": "发布助手",
+      "description": "用途",
+      "description_placeholder": "可选"
+    },
+    "new_project": {
+      "title": "新建 Cursor 项目",
+      "name": "名称",
+      "name_placeholder": "计费重写",
+      "prompt": "第一条消息",
+      "prompt_placeholder": "可选：项目从什么开始"
+    },
+    "new_agent": {
+      "title": "新建云端智能体",
+      "prompt": "它要做什么？",
+      "prompt_placeholder": "描述任务",
+      "name": "名称",
+      "name_placeholder": "可选"
+    },
+    "project": {
+      "open": "在 Cursor 中打开",
+      "new_agent": "新建云端智能体"
+    },
+    "chat": {
+      "open_in_cursor": "在 Cursor 中打开"
+    },
+    "settings": {
+      "title": "Cursor Cloud",
+      "description": "连接 Cursor 账户，即可在此查看其项目、云端智能体和机器人。",
+      "terms": "cursor cloud 云端 智能体 机器人 grok api 密钥 账户",
+      "accounts": {
+        "title": "Cursor 账户",
+        "terms": "cursor 账户 已连接 同步 移除"
+      },
+      "add": {
+        "title": "添加 Cursor API 密钥",
+        "terms": "cursor api 密钥 crsr 连接 添加 账户",
+        "key": "API 密钥",
+        "key_hint": "来自 Cursor 控制台。Zeron 将其保存在服务器上，不会返回到此应用。",
+        "label": "标签",
+        "label_placeholder": "工作",
+        "confirm": "添加账户"
+      },
+      "holds": "{projects} 个项目 · {agents} 个智能体 · {bots} 个机器人",
+      "synced": "{holds} · {when}前同步",
+      "synced_now": "{holds} · 刚刚同步",
+      "sync_failed": "{holds} · {error}",
+      "needs_attention": "需要处理",
+      "sync": "同步",
+      "sync_all": "同步所有账户",
+      "remove": "移除",
+      "remove_title": "移除 {name}？",
+      "remove_body": "其项目、智能体和机器人将从此应用中消失。它们仍保留在 Cursor 上，你可以重新连接该账户。",
+      "create": "创建",
+      "new_project_description": "在 Cursor 账户上新建项目。",
+      "new_agent_description": "在云端新建智能体。",
+      "unreachable": "无法读取你的 Cursor 账户",
+      "limit": "最多可连接 {n} 个账户。"
+    }
   }
 }

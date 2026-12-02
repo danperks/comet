@@ -85,6 +85,16 @@ export type Session = {
 	tasks: { any }?,
 	-- A line about it (a failed send, a run that stopped), or nil.
 	notice: any?,
+	-- Cursor Cloud's (screens/chat/remote): its provider ("cursor-cloud" for
+	-- an agent, "cursor-grokbot" for a bot), that it runs on Cursor's side
+	-- alone, its page in Cursor, its account's email, and what it's doing
+	-- there.
+	provider: string?,
+	remote_only: boolean?,
+	cursor_url: string?,
+	cursor_account_email: string?,
+	cursor_role: string?,
+	cursor_status: string?,
 }
 export type Catalog = { state: string, harnesses: { ds.Harness }, models: { ds.Model } }
 export type Request = {

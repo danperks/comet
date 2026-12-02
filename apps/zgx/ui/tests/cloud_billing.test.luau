@@ -48,9 +48,11 @@ local function open(page: string?, offer: boolean?): any
 	return app
 end
 
-test("Cloud and Billing are listed only while the account has Cloud", function()
+test("Billing is listed only while the account has Cloud (Cloud's page is Cursor Cloud's too)", function()
 	local app = open(nil, false)
-	expect(app:has(`{NAV} >> role:tab "Cloud"`)).to_be(false)
+	-- (Signed in with no hosted Cloud: the page holds Cursor Cloud's accounts
+	-- alone, and Billing is hosted Cloud's.)
+	expect(app:has(`{NAV} >> role:tab "Cloud"`)).to_be(true)
 	expect(app:has(`{NAV} >> role:tab "Billing"`)).to_be(false)
 	-- (Nor found by the search.)
 	app:type(`{NAV} >> #settings-search`, "credits")

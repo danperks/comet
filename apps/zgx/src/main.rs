@@ -38,6 +38,7 @@ mod auth;
 mod carried_settings;
 mod chat;
 mod cloud;
+mod cursor_cloud;
 mod dev;
 mod dictation;
 mod completion;
@@ -883,6 +884,9 @@ fn script_host_at(cx: &mut WindowContext, path: PathBuf, entry: &str) -> ScriptH
         // Cloud and Billing (src/cloud.rs): Settings' pages, the new chat's
         // Cloud choice.
         cloud::install(cx, &host);
+        // Cursor Cloud: the person's Cursor accounts, projects, agents and
+        // bots, through the engine (src/cursor_cloud.rs).
+        cursor_cloud::install(cx, &host);
         // The sessions behind the main window (src/sessions.rs).
         sessions::install(cx, &host);
         // Forge: Zeron Agents, their registry and prompts (src/forge_agents.rs).

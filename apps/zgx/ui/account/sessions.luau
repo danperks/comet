@@ -84,6 +84,13 @@ export type Chat = {
 	-- the "finished" chime rings on moving (screens/settings/chimes).
 	turn: string?,
 	turn_fresh: boolean?,
+	-- Cursor Cloud's (a mirror of an agent there: no engine runs it): its
+	-- provider ("cursor-cloud"), where it is in Cursor, its account's email,
+	-- and what the agent is doing there.
+	provider: string?,
+	cursor_url: string?,
+	cursor_account_email: string?,
+	cursor_status: string?,
 }
 -- ("agent" and "process": its own runtime's; "chat": a child chat it
 -- delegated to, with which, where, on what agent, and since when.)
@@ -112,7 +119,37 @@ export type Child = {
 -- A project's chosen picture: an emoji, or an uploaded image's https URL,
 -- on a palette hue (each optional; none of them is no icon).
 export type ProjectIcon = { emoji: string?, image: string?, hue: string? }
-export type Project = { id: string, name: string, device: string, path: string, git: boolean, github: string?, repository: string?, created: number?, icon: ProjectIcon? }
+-- (Cursor Cloud's: `provider` is "cursor-cloud", `cursor_url` its page in Cursor,
+-- `cursor_role` "project" or "inbox".)
+export type Project = {
+	id: string,
+	name: string,
+	device: string,
+	path: string,
+	git: boolean,
+	github: string?,
+	repository: string?,
+	created: number?,
+	icon: ProjectIcon?,
+	provider: string?,
+	cursor_url: string?,
+	cursor_account_email: string?,
+	cursor_role: string?,
+}
+-- A Grok Bot on a Cursor account: its chat is `id`, opened like a session's.
+export type Bot = {
+	id: string,
+	name: string,
+	description: string?,
+	provider: string,
+	device: string,
+	account_slot: string,
+	account_email: string?,
+	session_id: string,
+	status: string,
+	created: number?,
+	updated: number?,
+}
 -- `online`: its presence heartbeat fresh (this device always), published
 -- again as that changes; `seen`: while it's away, its last beat, in unix
 -- seconds ("last seen …"; online, none: its beat moves every few seconds and
@@ -130,6 +167,9 @@ export type Now = {
 	chats: { Chat },
 	-- Archived ones, as chats are, the most recently moved first.
 	archived: { Chat },
+	-- Cursor Cloud's Grok Bots, the most recently moved first (none, from an
+	-- engine before bots).
+	bots: { Bot }?,
 	-- Each chat's side chats, by its id, newest first.
 	children: { [string]: { Child } }?,
 	places: Places,
@@ -154,6 +194,9 @@ M.now = ui.shared("sessions", {
 -- (every few seconds while chats run), and what reads only the projects,
 -- the devices or the places doesn't run again for it. Read one of these,
 -- not `now:get().projects`, where the part is all that's used.
+M.bots = ui.computed(function(): { Bot }
+	return M.now:get().bots or {}
+end)
 M.projects = ui.computed(function(): { Project }
 	return M.now:get().projects
 end)

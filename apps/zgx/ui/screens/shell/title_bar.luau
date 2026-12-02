@@ -13,6 +13,8 @@ local fit = require("@app/screens/shell/fit")
 local boundary = require("@app/screens/shell/boundary")
 local locale = require("@ds/locale")
 local forge_agents = require("@app/screens/shell/forge_agents")
+-- Cursor Cloud's chats run on Cursor's side: no panel, a link to their page.
+local Remote = require("@app/screens/chat/remote")
 
 -- The actions' last width, kept across a reload of the scripts.
 local actions_width = ui.state("shell_titlebar_actions_w", 0)
@@ -71,6 +73,18 @@ return function(props: Props): Node
 	local function badge(): number
 		local l = lanes()
 		return if l and l.badge then (l.badge :: any)() else 0
+	end
+	-- The open chat's page in Cursor, when it's a Cursor Cloud chat with one.
+	local function cursor_url(): string?
+		local store: any = boundary.load("@app/screens/chat/store")
+		if not store or not store.session then
+			return nil
+		end
+		local open: any = store.session:get()
+		if open == nil or open.id ~= route.chat:get().session then
+			return nil
+		end
+		return Remote.url(open)
 	end
 	local actions = ui.row {
 		id = "titlebar-actions",
@@ -142,11 +156,37 @@ return function(props: Props): Node
 				),
 			}
 		),
+		-- Cursor Cloud's chat: its page in Cursor.
+		ui.show(
+			function(): boolean
+				return route.current:get().name == "session" and cursor_url() ~= nil
+			end,
+			ds.IconButton {
+				id = "titlebar-open-in-cursor",
+				icon = "arrow-up-right",
+				label = ui.t("cursor_cloud.chat.open_in_cursor"),
+				tooltip = locale.s("cursor_cloud.chat.open_in_cursor"),
+				tooltip_side = "bottom",
+				w = size,
+				h = size,
+				tone = "bar",
+				on_click = function()
+					local url = cursor_url()
+					if url then
+						ui.invoke("open_url", url)
+					end
+				end,
+			}
+		),
 		ui.show(
 			function(): boolean
 				-- (A plugin's page has a panel of its own too.)
 				-- (Under settings, as the chats stand there: in v3 it's beside them.)
 				local name = if props.panel_on_home == true then route.chat:get().name else route.current:get().name
+				-- (A Cursor Cloud chat has no panel: nothing of this machine is its.)
+				if name == "session" and Remote.id(route.chat:get().session) then
+					return false
+				end
 				return name == "session" or name == "plugin" or (props.panel_on_home == true and name == "home")
 			end,
 			-- The session's panel: the sidebar's glyph mirrored (its panel at

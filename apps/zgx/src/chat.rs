@@ -74,6 +74,8 @@ mod queue_now;
 mod turn_recovery;
 // (Forge: `ZERON_TRACE_OPEN_CHAT`, `open-chat-trace`.)
 mod open_trace;
+// A Cursor Cloud agent chat or Grok Bot, read from Cursor (src/chat/cursor_cloud.rs).
+mod cursor_cloud;
 
 /// Forge (link-previews): a Slack thread as a draft's chip says it
 /// (`forge_slack_threads::chip_label`).
@@ -125,6 +127,11 @@ struct Chats {
     listening: RefCell<Vec<engine::lists::Listening>>,
     /// The engine's outbox, on the connection there is.
     held_watch: RefCell<Option<Watch>>,
+    /// The Grok Bots the edge mirrors from the person's Cursor accounts, by
+    /// id (`WatchBots`): a bot has no chat row, so its chat view's title and
+    /// host come from here.
+    bots: RefCell<HashMap<String, Json>>,
+    bots_watch: RefCell<Option<Watch>>,
     /// Chats this window made that the engine's list may not have yet
     /// (`made`): its next list replaces them, or lets them go.
     made_here: RefCell<Vec<String>>,
@@ -1182,6 +1189,8 @@ impl Open {
 #[derive(Default)]
 struct Open {
     id: String,
+    /// A Cursor Cloud chat or bot: what reads it from Cursor, while it is open.
+    cursor: Option<Rc<cursor_cloud::Session>>,
     /// The transcript's entries, as the engine's doc has them (`Entry`).
     entries: Vec<Entry>,
     /// The plan as the newest settled entry holding one left it, and where
@@ -1413,6 +1422,13 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
             allowed?;
             let first = req.field("fresh").is_some_and(Value::truthy);
             let id = req.field("session").map(text).unwrap_or_default();
+            // A Cursor chat's message goes to Cursor, text alone: no engine
+            // has its turn, and nothing is queued or held for it.
+            if cursor_cloud::target_of(&id).is_some() {
+                let words = req.field("text").map(text).unwrap_or_default();
+                let message_id = req.field("message_id").map(text).filter(|m| !m.is_empty()).unwrap_or_else(new_id);
+                return cursor_cloud::send(&v, &id, words, message_id).await.map(|_| Value::Nil);
+            }
             // (Forge: its turn watched, to hand the prompt back if it shows nothing.)
             turn_recovery::sent(&v, &req);
             let sent = v.send(req).await;
@@ -1433,7 +1449,13 @@ pub fn install(_cx: &mut WindowContext, host: &ScriptHost) {
         } }
     });
     host.async_action("chat.interrupt", move |id| async move {
-        command(&text(&id), json!({ "kind": "interrupt" })).await?;
+        let id = text(&id);
+        // (A Cursor chat is stopped at Cursor: no engine has its turn.)
+        if cursor_cloud::target_of(&id).is_some() {
+            cursor_cloud::interrupt(&id).await?;
+            return Ok(Value::Nil);
+        }
+        command(&id, json!({ "kind": "interrupt" })).await?;
         Ok(Value::Nil)
     });
     // A background process of the chat's stopped, on its host (the shipping
@@ -1649,6 +1671,22 @@ impl Chats {
             me.publish_views();
         }));
         *self.listening.borrow_mut() = listening;
+        // (An engine from before bots ends this at once: none known.)
+        let weak = Rc::downgrade(self);
+        *self.bots_watch.borrow_mut() = Some(rpc.watch("WatchBots", json!({}), move |item| {
+            let Some(me) = weak.upgrade() else { return };
+            *me.bots.borrow_mut() = item
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|bot| Some((bot["id"].as_str()?.to_owned(), bot.clone())))
+                .collect();
+            for view in me.views() {
+                if view.open_id().is_some_and(|id| cursor_cloud::target_of(&id).is_some()) {
+                    view.publish_session();
+                }
+            }
+        }));
         let weak = Rc::downgrade(self);
         // (An engine without an outbox ends this at once, and nothing's held.)
         *self.held_watch.borrow_mut() = Some(rpc.watch("WatchHeldSends", json!({}), move |item| {
@@ -2289,7 +2327,7 @@ impl Chats {
     }
 
     fn chat(&self, id: &str) -> Option<Json> {
-        self.chats.borrow().get(id).cloned()
+        self.chats.borrow().get(id).cloned().or_else(|| cursor_cloud::bot_chat(id, &self.bots.borrow()))
     }
 
     /// What chat `id` (its row `chat`) is shown running: the config it was
@@ -2333,6 +2371,10 @@ impl Chats {
     /// Whether the chat's turn runs: working or waiting on an answer, and
     /// heard from lately.
     fn running(&self, id: &str) -> bool {
+        // (A Cursor chat's turn is Cursor's: it has no session row.)
+        if cursor_cloud::running(id) {
+            return true;
+        }
         let sessions = self.sessions.borrow();
         let Some(s) = sessions.get(id) else { return false };
         let live = matches!(s["status"].as_str(), Some("working" | "awaitingInput"));
@@ -2612,6 +2654,10 @@ impl View {
         if same {
             return;
         }
+        // (A Cursor chat let go stops being read.)
+        if let Some(open) = self.open.borrow_mut().as_mut() {
+            cursor_cloud::leave(open);
+        }
         let chats = CHATS.with(Rc::clone);
         let was_snapshot = self.snapshot.replace(false);
         self.generation.set(self.generation.get() + 1);
@@ -2660,6 +2706,9 @@ impl View {
         if self.open_id().as_deref() == Some(id.as_str()) {
             return;
         }
+        if let Some(open) = self.open.borrow_mut().as_mut() {
+            cursor_cloud::leave(open);
+        }
         self.generation.set(self.generation.get() + 1);
         self.snapshot.set(true);
         *self.open.borrow_mut() = Some(Open { id: id.clone(), ..Open::default() });
@@ -2703,6 +2752,12 @@ impl View {
         let Some(id) = self.open_id() else { return };
         // (Not made yet: nothing to watch until it is, `chat.created`.)
         if CHATS.with(|c| c.creating.borrow().contains_key(&id)) {
+            return;
+        }
+        // A Cursor Cloud chat or bot has no doc to watch: it is read from
+        // Cursor, and its frames come as a doc's would.
+        if let Some(target) = cursor_cloud::target_of(&id) {
+            cursor_cloud::start(self, target, id);
             return;
         }
         let generation = self.generation.get();
@@ -7224,6 +7279,7 @@ fn session_value(chats: &Chats, open: &Open, offline: bool) -> Value {
     if forge_opus_locked {
         fields.push(("forge_opus_locked", Value::Bool(true)));
     }
+    fields.extend(cursor_cloud::session_fields(&open.id, &chat));
     Value::record(fields)
 }
 
