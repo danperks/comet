@@ -1,6 +1,7 @@
 import type { VaultRpc } from "../vault/src/api";
 import type { CloudAccount, LifecycleParams, ProvisionParams } from "./cloud/cloud-account";
 import type { CloudIndex } from "./cloud/cloud-index";
+import type { CursorCloudAccount } from "./cursor-cloud/account-do";
 
 export interface Env {
   SESSION_ROOMS: DurableObjectNamespace;
@@ -92,6 +93,16 @@ export interface Env {
   CLOUD_WAKE?: Workflow<LifecycleParams>;
   CLOUD_SLEEP?: Workflow<LifecycleParams>;
   CLOUD_DELETE?: Workflow<LifecycleParams>;
+  /** Per-user Cursor Cloud account: Cursor API keys, synced projects, agents
+   * and bots (`cursorcloud1/{orgId}/{userId}`; cursor-cloud/account-do.ts).
+   * Standalone: needs neither VAULT nor any Cloud binding, so self-host has it. */
+  CURSOR_CLOUD?: DurableObjectNamespace<CursorCloudAccount>;
+  /** Key-encryption key for stored Cursor API keys: base64 of 32 bytes
+   * (wrangler secret). Set ⇒ keys are sealed with AES-256-GCM; unset ⇒ they
+   * are stored in an explicit plaintext envelope (self-host). */
+  CURSOR_CLOUD_KEK?: string;
+  /** Cursor API origin override (default `https://api.cursor.com`; tests point it at a fake). */
+  CURSOR_API_BASE_URL?: string;
   /** zeron-vault's `VaultApi` entrypoint (service binding; no HTTP). */
   VAULT?: VaultRpc;
   /** Provider for NEW Cloud sandboxes (cloud/providers): "boat" (default)

@@ -22,6 +22,7 @@ import { releaseRoute } from "../../src/releases";
 import { modelListRoute } from "../../src/model-list";
 import { runnerRefusal } from "../../src/runner-policy";
 import { handleVaultRoute } from "../../src/vault-routes";
+import { handleCursorCloudRoute } from "../../src/cursor-cloud/routes";
 import { handleUserDirectoryRoute } from "../../src/user-directory";
 import { handleOnboardingRoute } from "../../src/onboarding-routes";
 import { handlePluginKeyRoute } from "../../src/plugin-keys";
@@ -33,6 +34,7 @@ export { ScreenRelayRoom } from "../../src/screen-relay-room";
 export { RegistryRoom } from "../../src/registry-room";
 export { CloudAccount } from "../../src/cloud/cloud-account";
 export { CloudIndex } from "../../src/cloud/cloud-index";
+export { CursorCloudAccount } from "../../src/cursor-cloud/account-do";
 export { UserDirectory } from "../../src/user-directory";
 export { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "../../src/cloud/workflows";
 
@@ -244,6 +246,8 @@ export default {
     if (webhooks) return webhooks;
     const cloud = await handleCloudRoute(request, env, auth, url);
     if (cloud) return cloud;
+    const cursorCloud = await handleCursorCloudRoute(request, env, auth, url);
+    if (cursorCloud) return cursorCloud;
     const vault = await handleVaultRoute(request, env, auth, url);
     if (vault) return vault;
     const preview = previewRoute(request, env, auth);

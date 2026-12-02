@@ -13,6 +13,13 @@ const REFUSED: [string, string][] = [
   ["POST", "/auth/orgs/org_1/invitations"],
   ["GET", "/onboarding"],
   ["POST", "/onboarding"],
+  // Cursor Cloud: a person's Cursor API keys, never a sandbox's.
+  ["GET", "/cursor-cloud/o/accounts"],
+  ["POST", "/cursor-cloud/o/accounts"],
+  ["DELETE", "/cursor-cloud/o/accounts/k1"],
+  ["GET", "/cursor-cloud/o/bots"],
+  ["POST", "/cursor-cloud/o/agents/k1/bc-1/send"],
+  ["GET", "/cursor-cloud/o/agents/k1/bc-1/stream"],
   ["GET", "/cloud/o"],
   ["POST", "/cloud/o/enable"],
   ["DELETE", "/cloud/o"],

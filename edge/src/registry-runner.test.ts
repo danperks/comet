@@ -63,6 +63,11 @@ describe("runner registry writes, in either reach", () => {
         expect(runnerOpRefusal(CLOUD, undefined, upsert("preferences", "sidebar", { x: 1 }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, undefined, upsert("sidebarPins", "c1", { pinned: true }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, undefined, upsert("somethingNew", "x", { deviceId: CLOUD }), reach)).toMatch(/not writable/);
+        // Cursor Grok Bots are the user's, even one naming the runner as its host.
+        const bot = upsert("bots", "cursor-bot:k1:1", { deviceId: CLOUD, name: "b", provider: "cursor-grokbot" });
+        expect(runnerOpRefusal(CLOUD, undefined, bot, reach)).toMatch(/not writable/);
+        expect(runnerOpRefusal(CLOUD, row("bots", "cursor-bot:k1:1", { deviceId: CLOUD }), bot, reach)).toMatch(/not writable/);
+        expect(runnerOpRefusal(CLOUD, row("bots", "cursor-bot:k1:1", { deviceId: CLOUD }), del("bots", "cursor-bot:k1:1"), reach)).toMatch(/not writable/);
         // How the person runs an agent on Cloud is theirs, read by its machines alone.
         expect(runnerOpRefusal(CLOUD, undefined, upsert("cloudAgents", "codex", { zeronMcpOnly: true }), reach)).toMatch(/not writable/);
         expect(runnerOpRefusal(CLOUD, row("cloudAgents", "codex", { codeMode: true }), upsert("cloudAgents", "codex", { codeMode: false }), reach)).toMatch(/not writable/);
@@ -112,6 +117,12 @@ describe("isolated reach: acts as its device alone", () => {
 });
 
 describe("runner registry reads", () => {
+  it("never sees bots, in either reach", () => {
+    const bot = row("bots", "cursor-bot:k1:1", { deviceId: "cursor-cloud:k1" });
+    expect(runnerCanSee(CLOUD, bot, "devices")).toBe(false);
+    expect(runnerCanSee(CLOUD, bot, "isolated")).toBe(false);
+  });
+
   it("devices: every device, chat, project and session, none of the user's own kinds", () => {
     expect(runnerCanSee(CLOUD, row("devices", LAPTOP, { name: "Mac" }), "devices")).toBe(true);
     expect(runnerCanSee(CLOUD, row("chats", "c1", { deviceId: CLOUD }), "devices")).toBe(true);

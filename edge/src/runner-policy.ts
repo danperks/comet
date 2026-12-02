@@ -69,6 +69,10 @@ export const runnerRefusal = (auth: Verified, method: string, url: URL): string 
         return undefined;
       }
       return "runner tokens may only sync registry rows";
+    case "cursor-cloud":
+      // A person's Cursor API keys and what they reach: never a sandbox
+      // that runs arbitrary repository code.
+      return "runner tokens cannot use Cursor Cloud accounts";
     case "preview":
       // Its own services only, as a publisher (the route pins the device to
       // the runner's, and the room never shows it anyone else's).

@@ -3,6 +3,7 @@ import { kCurrentWorker } from "miniflare";
 import { defineConfig } from "vitest/config";
 import { cloudflareTest } from "@cloudflare/vitest-pool-workers";
 import { createBoatFake } from "./test/workerd/boat-fake.ts";
+import { createCursorFake } from "./test/workerd/cursor-fake.ts";
 import { createStripeFake } from "./test/workerd/stripe-fake.ts";
 import { createWorkOsFake } from "./test/workerd/workos-fake.ts";
 
@@ -30,8 +31,10 @@ const outbound = () => {
   const boat = createBoatFake();
   const stripe = createStripeFake();
   const workos = createWorkOsFake();
+  const cursor = createCursorFake();
   return (request: Parameters<typeof boat>[0]) => {
     const host = new URL(request.url).hostname;
+    if (host === "cursor.test") return cursor(request);
     return host === "stripe.test" ? stripe(request) : host === "api.workos.com" ? workos(request) : boat(request);
   };
 };
@@ -54,7 +57,8 @@ export default defineConfig({
           REGISTRY_ROOMS: { className: "RegistryRoom", useSQLite: true },
           CLOUD_ACCOUNTS: { className: "CloudAccount", useSQLite: true },
           CLOUD_INDEX: { className: "CloudIndex", useSQLite: true },
-          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true }
+          USER_DIRECTORY: { className: "UserDirectory", useSQLite: true },
+          CURSOR_CLOUD: { className: "CursorCloudAccount", useSQLite: true }
         },
         workflows: {
           CLOUD_PROVISION: { name: "test-cloud-provision", className: "ProvisionWorkflow" },
@@ -85,6 +89,9 @@ export default defineConfig({
           STRIPE_API_URL: "https://stripe.test",
           CLOUD_MAX_AWAKE: "2",
           ADMIN_TOKEN: "test-admin-token",
+          // Cursor Cloud: a fake upstream, and a (throwaway) KEK so keys are sealed.
+          CURSOR_API_BASE_URL: "https://cursor.test",
+          CURSOR_CLOUD_KEK: "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY=",
           WORKOS_WEBHOOK_SECRET: "workos_whsec_test",
           RUNNER_JWT_PRIVATE_KEY: JSON.stringify(runnerKeys.privateKey.export({ format: "jwk" })),
           RUNNER_JWT_PUBLIC_KEY: JSON.stringify(runnerKeys.publicKey.export({ format: "jwk" }))

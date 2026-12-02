@@ -30,6 +30,11 @@ export type RunnerReach = "devices" | "isolated";
 
 export const isRunnerReach = (value: unknown): value is RunnerReach => value === "devices" || value === "isolated";
 
+/** `bots` (Cursor Grok Bots, cursor-cloud/) is deliberately NOT here: a bot row
+ * is the user's, written by their CursorCloudAccount, so a runner neither
+ * writes nor sees one (`runnerOpRefusal` refuses every kind outside this
+ * set; `runnerCanSee` hides it). */
+
 /** Kinds whose rows name their host device in `fields.deviceId`
  * (crates/doc/src/registry.rs: spaces, chats, sessions). */
 const HOSTED_KINDS = new Set(["chats", "spaces", "sessions"]);

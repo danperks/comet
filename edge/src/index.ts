@@ -61,6 +61,11 @@
  *   POST /admin/cloud/limits            — ADMIN_TOKEN (a user's awake/chat caps)
  *   POST /stripe/webhook | GET /billing/done — pre-bearer billing (Stripe-signed / static page)
  *
+ * Cursor Cloud + Bots (cursor-cloud/routes.ts; user bearer, never a runner):
+ *   GET|POST /cursor-cloud/:orgId/accounts, DELETE …/accounts/:slotId, POST …/sync,
+ *   GET …/models|environments, POST …/projects|agents, …/agents/:slot/:id/{transcript,stream,send,steer,cancel},
+ *   GET|POST …/bots, DELETE …/bots/:slot/:id, …/bots/:slot/:id/{entries,send,interrupt}
+ *
  * User directory (user-directory.ts):
  *   POST /workos/webhook                — pre-bearer, WorkOS-signed user, org and membership events
  *   GET  /admin/users[?format=csv]      — ADMIN_TOKEN (every user's profile + join date)
@@ -96,6 +101,8 @@ import { RegistryRoom } from "./registry-room";
 import { ChatRoom } from "./chat-room";
 import { CloudAccount } from "./cloud/cloud-account";
 import { CloudIndex } from "./cloud/cloud-index";
+import { CursorCloudAccount } from "./cursor-cloud/account-do";
+import { handleCursorCloudRoute } from "./cursor-cloud/routes";
 import { DeleteWorkflow, ProvisionWorkflow, SleepWorkflow, WakeWorkflow } from "./cloud/workflows";
 import {
   autoWakeCloudDevice,
@@ -117,7 +124,7 @@ import { handleUserDirectoryRoute, UserDirectory } from "./user-directory";
 import { handleWebhookManageRoute, handleWebhookTriggerRoute } from "./webhooks";
 import installSh from "./install.sh";
 
-export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, ScreenRelayRoom, CloudAccount, CloudIndex, UserDirectory };
+export { SessionRoom, DeviceRoom, RegistryRoom, ChatRoom, PreviewRoom, ScreenRelayRoom, CloudAccount, CloudIndex, CursorCloudAccount, UserDirectory };
 export { ProvisionWorkflow, WakeWorkflow, SleepWorkflow, DeleteWorkflow };
 
 const ID_RE = /^[A-Za-z0-9_-]{1,128}$/;
@@ -237,6 +244,8 @@ export default {
 
     const cloudRouted = await handleCloudRoute(request, env, auth, url);
     if (cloudRouted) return cloudRouted;
+    const cursorCloudRouted = await handleCursorCloudRoute(request, env, auth, url);
+    if (cursorCloudRouted) return cursorCloudRouted;
     const vaultRouted = await handleVaultRoute(request, env, auth, url);
     if (vaultRouted) return vaultRouted;
 
