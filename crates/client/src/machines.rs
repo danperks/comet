@@ -774,6 +774,8 @@ mod tests {
             sleep_until_ms: None,
             waits_on_process: false,
             woke_at_ms: None,
+            provider: None,
+            cursor_url: None,
         })
     }
 
@@ -790,6 +792,8 @@ mod tests {
             is_cloud: false,
             github_repo: None,
             created_at_ms: 0,
+            provider: None,
+            cursor_url: None,
             group_key: id.into(),
             group_name: id.into(),
             indicator: ChatIndicator::Idle,

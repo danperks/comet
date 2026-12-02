@@ -237,6 +237,8 @@ mod tests {
             sleep_until_ms: None,
             waits_on_process: false,
             woke_at_ms: None,
+            provider: None,
+            cursor_url: None,
         })
     }
 

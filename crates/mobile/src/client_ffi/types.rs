@@ -567,6 +567,19 @@ pub struct SessionRow {
     /// Waiting on a background process its agent said it waits on: the
     /// person may stop waiting (`CoreClient::stop_waiting`).
     pub waits_on_process: bool,
+    /// `cursor-cloud` on a Cursor Cloud agent chat (`cursor-agent:*`); `None`
+    /// on every ordinary session.
+    pub provider: Option<String>,
+    /// Cursor Cloud: the agent's page on cursor.com.
+    pub cursor_url: Option<String>,
+    /// A Cursor Cloud agent: no host to dial, so host-only chrome (files,
+    /// terminals, screen, worktrees) does not apply.
+    pub is_cursor_cloud: bool,
+}
+
+/// Whether a row on `device_id` / with `provider` is a Cursor Cloud one.
+pub(super) fn is_cursor_cloud(provider: Option<&str>, device_id: &str) -> bool {
+    provider.is_some() || zeron_proto::cursor_cloud::is_cursor_cloud_device(device_id)
 }
 
 impl From<&zc::SessionRow> for SessionRow {
@@ -615,6 +628,9 @@ impl From<&zc::SessionRow> for SessionRow {
             sleep_until_ms: r.sleep_until_ms,
             woke_at_ms: r.woke_at_ms,
             waits_on_process: r.waits_on_process,
+            provider: r.provider.clone(),
+            cursor_url: r.cursor_url.clone(),
+            is_cursor_cloud: is_cursor_cloud(r.provider.as_deref(), &r.device_id),
         }
     }
 }
@@ -677,6 +693,13 @@ pub struct ProjectView {
     pub github_repo: Option<String>,
     pub git_detected: bool,
     pub created_at_ms: i64,
+    /// `cursor-cloud` on a Cursor project or an account's inbox of standalone
+    /// agents; `None` on every ordinary project.
+    pub provider: Option<String>,
+    /// Cursor Cloud: the project's page on cursor.com.
+    pub cursor_url: Option<String>,
+    /// A Cursor Cloud project (or inbox): the edge hosts it, no device does.
+    pub is_cursor_cloud: bool,
     /// Shared by every checkout of one repository, on any device.
     pub group_key: String,
     /// The repository group's name, shared like `color_index`.
@@ -702,6 +725,9 @@ impl From<&zc::ProjectView> for ProjectView {
             github_repo: p.github_repo.clone(),
             git_detected: p.git_detected,
             created_at_ms: p.created_at_ms,
+            provider: p.provider.clone(),
+            cursor_url: p.cursor_url.clone(),
+            is_cursor_cloud: is_cursor_cloud(p.provider.as_deref(), &p.device_id),
             group_key: p.group_key.clone(),
             group_name: p.group_name.clone(),
             indicator: p.indicator.into(),
@@ -780,6 +806,49 @@ pub struct WorkspaceSnapshot {
     /// Non-archived Agents, oldest first. Their coordinator chats are in
     /// none of the session lists above.
     pub agents: Vec<super::AgentRowView>,
+    /// Grok Bots mirrored from Cursor accounts, newest activity first.
+    pub bots: Vec<BotRow>,
+}
+
+/// A Grok Bot (`cursor-bot:<slot>:<sessionId>`): a first-class row, opened
+/// like a session with `CoreClient::open_session(id)`.
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Record)]
+pub struct BotRow {
+    /// `cursor-bot:<slot>:<sessionId>`.
+    pub id: String,
+    pub name: String,
+    pub description: Option<String>,
+    /// `cursor-grokbot`.
+    pub provider: String,
+    /// The virtual host, `cursor-cloud:<slot>`.
+    pub device_id: String,
+    /// Which of the person's Cursor accounts (`k…` slot).
+    pub account_slot: String,
+    pub account_email: Option<String>,
+    /// Cursor's session id, as the edge's bot routes take it.
+    pub bot_session_id: String,
+    /// `idle` or `running`.
+    pub status: String,
+    pub created_at_ms: i64,
+    pub updated_at_ms: i64,
+}
+
+impl From<&zeron_proto::Bot> for BotRow {
+    fn from(b: &zeron_proto::Bot) -> Self {
+        Self {
+            id: b.id.clone(),
+            name: b.name.clone(),
+            description: b.description.clone(),
+            provider: b.provider.clone(),
+            device_id: b.device_id.clone(),
+            account_slot: b.account_slot.clone(),
+            account_email: b.account_email.clone(),
+            bot_session_id: b.bot_session_id.clone(),
+            status: b.status.clone(),
+            created_at_ms: b.created_at.timestamp_millis(),
+            updated_at_ms: b.updated_at.timestamp_millis(),
+        }
+    }
 }
 
 impl From<&zc::WorkspaceSnapshot> for WorkspaceSnapshot {
@@ -796,6 +865,7 @@ impl From<&zc::WorkspaceSnapshot> for WorkspaceSnapshot {
             archived: rows(&w.archived),
             devices: w.devices.iter().map(Into::into).collect(),
             agents: w.agents.iter().map(|a| (&**a).into()).collect(),
+            bots: w.bots.iter().map(Into::into).collect(),
         }
     }
 }

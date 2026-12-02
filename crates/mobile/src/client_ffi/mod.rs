@@ -12,6 +12,7 @@
 //! (`snapshot()` / `subscribe()`), never over FFI.
 
 mod cloud;
+mod cursor_cloud;
 pub(crate) mod companions;
 mod providers;
 pub use providers::UsageWindowInfo;
@@ -39,6 +40,7 @@ use zeron_client as zc;
 
 pub use agents::*;
 pub use cloud::*;
+pub use cursor_cloud::*;
 pub use session::*;
 pub use types::*;
 
@@ -180,6 +182,11 @@ impl CoreClient {
         // Archived chats stay on disk until this list asks for them.
         self.client.warm_archive();
         rows(&self.client.workspace().archived)
+    }
+
+    /// Grok Bots mirrored from the person's Cursor accounts.
+    pub fn bots(&self) -> Vec<BotRow> {
+        self.client.workspace().bots.iter().map(Into::into).collect()
     }
 
     pub fn devices(&self) -> Vec<DeviceView> {

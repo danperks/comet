@@ -249,6 +249,11 @@ pub struct SessionRow {
     /// agent said it waits on: one the person may stop waiting on
     /// (`StopWaiting`). A background agent's wait isn't theirs to end.
     pub waits_on_process: bool,
+    /// [`zeron_proto::cursor_cloud::PROVIDER`] on a chat the edge mirrors from
+    /// a Cursor Cloud agent; `None` on every ordinary chat.
+    pub provider: Option<String>,
+    /// Cursor Cloud: the agent's page on cursor.com.
+    pub cursor_url: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -283,6 +288,11 @@ pub struct ProjectView {
     pub github_repo: Option<String>,
     pub git_detected: bool,
     pub created_at_ms: i64,
+    /// [`zeron_proto::cursor_cloud::PROVIDER`] on a project the edge mirrors
+    /// from Cursor Cloud (a Cursor project, or an account's inbox).
+    pub provider: Option<String>,
+    /// Cursor Cloud: the project's page on cursor.com.
+    pub cursor_url: Option<String>,
     /// The repository project this checkout belongs to
     /// ([`zeron_proto::view::project_key`]): clones and worktrees of one
     /// repository, on any device, share it.
@@ -675,6 +685,8 @@ fn hash_row(row: &SessionRow) -> u64 {
     row.sleep_until_ms.hash(&mut h);
     row.woke_at_ms.hash(&mut h);
     row.waits_on_process.hash(&mut h);
+    row.provider.hash(&mut h);
+    row.cursor_url.hash(&mut h);
     row.delegated.hash(&mut h);
     row.waiting_on.hash(&mut h);
     row.waiting_since_ms.hash(&mut h);
@@ -838,6 +850,8 @@ fn build_row(chat: &Chat, rc: &RowContext<'_>, cx: &DeriveContext<'_>) -> Arc<Se
         sleep_until_ms,
         woke_at_ms,
         waits_on_process,
+        provider: chat.provider.clone(),
+        cursor_url: chat.cursor_url.clone(),
     };
     row.revision = hash_row(&row);
     // Unchanged rows keep their Arc across snapshots (pointer-equal diffing).
@@ -1026,6 +1040,8 @@ pub(crate) fn derive(
                 github_repo: space.github_repo.clone(),
                 git_detected: space.git_detected,
                 created_at_ms: space.created_at.timestamp_millis(),
+                provider: space.provider.clone(),
+                cursor_url: space.cursor_url.clone(),
                 group_key: project_key(space),
                 group_name: representative.display_name().to_owned(),
                 indicator,
@@ -1185,6 +1201,8 @@ fn snapshot_hash(s: &WorkspaceSnapshot) -> u64 {
         project.is_cloud.hash(&mut h);
         project.github_repo.hash(&mut h);
         project.git_detected.hash(&mut h);
+        project.provider.hash(&mut h);
+        project.cursor_url.hash(&mut h);
         ids(&mut h, &project.sessions);
     }
     ids(&mut h, &s.projectless);

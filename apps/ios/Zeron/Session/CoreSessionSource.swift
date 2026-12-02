@@ -111,6 +111,11 @@ final class CoreSessionSource: SessionSource {
         next.running = c.live.turnRunning && c.live.canInterrupt
         next.canSteer = c.host.capabilities.midTurnSteering ?? false
         next.placeholder = "Message \(row?.harnessLabel ?? "the agent")"
+        // A Grok Bot is no chat row: it has no project, host or model.
+        if let bot = app?.bots.first(where: { $0.id == chatId }) {
+            next.subtitle = ["Grok Bot", Set(app?.bots.map(\.accountSlot) ?? []).count > 1 ? bot.accountEmail : nil].compactMap { $0 }.joined(separator: " · ")
+            next.placeholder = "Message \(bot.name)"
+        }
         var chips: [ComposerChip] = []
         if let pending = pendingConfig {
             // The pick waiting for the next turn, on its provider's mark.

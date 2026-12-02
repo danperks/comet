@@ -46,6 +46,8 @@ enum ZeronSessionHooks {
         TurnRecoveryPresenter.attach(controller, chatId: chatId, app: app, composer: composer)
         ComposerPills.attach(controller, chatId: chatId, app: app, composer: composer)
         SlashMenuPresenter.attach(controller, chatId: chatId, app: app, composer: composer)
+        // A Cursor Cloud agent or bot has no host: no screen, files or Agent button.
+        if CursorCloud.isSession(chatId, row: app.row(chatId)) { return }
         ScreenShareEntry.attach(controller, chatId: chatId, app: app)
         FileBrowserEntry.attach(controller, chatId: chatId, app: app, composer: composer)
         AgentEntry.attach(controller, chatId: chatId, app: app)
@@ -63,7 +65,8 @@ enum ZeronSessionHooks {
 
     /// Extra entries for the session's ⋯ menu, after upstream's.
     static func menuItems(_ controller: UIViewController, chatId: String, app: AppModel) -> [UIMenuElement] {
-        PlanPresenter.menuItems(controller, chatId: chatId, app: app)
+        if CursorCloud.isSession(chatId, row: app.row(chatId)) { return [] }
+        return PlanPresenter.menuItems(controller, chatId: chatId, app: app)
             + GitEntry.menuItems(controller, chatId: chatId, app: app)
             + controller.sessionVoiceMenuItems(app: app)
             + ScreenShareEntry.menuItems(controller, chatId: chatId, app: app)

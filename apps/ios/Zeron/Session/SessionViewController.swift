@@ -21,6 +21,8 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private var voiceItem: UIBarButtonItem!
     private var browserItem: UIBarButtonItem!
     private var terminalItem: UIBarButtonItem!
+    /// "Open in Cursor" on a Cursor Cloud agent's chat.
+    private var cursorItem: UIBarButtonItem!
     private var transcriptWorkspaceToken: AnyObject?
     /// Shown beside another session (the inspector holds a side chat): it
     /// isn't the split's current session.
@@ -74,7 +76,11 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         }
         navigationItem.largeTitleDisplayMode = .never
         // The title opens the overview (files, agents, side chats, terminals).
-        titleButton.addAction(UIAction { [weak self] _ in self?.showCompanions(section: nil) }, for: .touchUpInside)
+        titleButton.addAction(UIAction { [weak self] _ in
+            // The overview is files, side chats and terminals: a host's.
+            guard let self, !self.isCursorCloud else { return }
+            self.showCompanions(section: nil)
+        }, for: .touchUpInside)
         navigationItem.titleView = titleButton
         // System overflow carries the old deck's actions. iPhone Duo relocates
         // navigationItem groups into the vertical bar; a custom toolbar would stay put.
@@ -107,6 +113,11 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         voiceItem = voice
         browserItem = browser
         terminalItem = terminal
+        let cursor = UIBarButtonItem(title: "Open in Cursor", image: UIImage(systemName: "arrow.up.right.square"), primaryAction: UIAction { [weak self] _ in
+            self?.openInCursor()
+        })
+        cursor.accessibilityIdentifier = "session-open-in-cursor"
+        cursorItem = cursor
         navigationItem.leftItemsSupplementBackButton = false
         navigationItem.additionalOverflowItems = sessionOverflow(title: "", subtitle: "")
         installSessionNavItems(showsNewChat: true)
@@ -359,7 +370,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         navigationItem.title = heading.title
         titleButton.set(title: heading.title, subtitle: decision.subtitle, icon: headerIcon(decision, side: 22))
         navigationItem.additionalOverflowItems = sessionOverflow(title: heading.title, subtitle: decision.subtitle)
-        setNewChatVisible(decision.showsNewChat)
+        setNewChatVisible(decision.showsNewChat && !isCursorCloud)
     }
 
     /// Redraw the title when the chat's heading or its Agent decision moved.
@@ -435,11 +446,16 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         if let agent = ZeronSessionHooks.agentBarItem(self) {
             actions.append(agent)
         }
+        // A Cursor Cloud session has no host: no voice, browser, terminal,
+        // screen or new chat beside it, only its page at Cursor.
+        if isCursorCloud {
+            actions = CursorCloud.url(app.row(chatId)) == nil ? [] : [cursorItem]
+        }
         SessionNavInstall.apply(
             to: navigationItem,
             actions: actions,
             newChat: newChatItem,
-            showsNewChat: showsNewChat,
+            showsNewChat: showsNewChat && !isCursorCloud,
             overflow: navigationItem.additionalOverflowItems ?? UIDeferredMenuElement { _ in }
         )
     }
@@ -518,7 +534,16 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         present(nav, animated: true)
     }
 
+    /// A Cursor Cloud agent chat or a Grok Bot (no host behind it).
+    private var isCursorCloud: Bool { CursorCloud.isSession(chatId, row: app.row(chatId)) }
+
+    private func openInCursor() {
+        guard let url = CursorCloud.url(app.row(chatId)) else { return }
+        UIApplication.shared.open(url)
+    }
+
     func openTerminal() {
+        guard !isCursorCloud else { return }
         let tabs = app.terminals.tabs(for: chatId)
         presentCompanion(TerminalViewController(app: app, chatId: chatId, tab: tabs.first(where: \.isLive)))
     }
@@ -1067,6 +1092,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         let header = subtitle.isEmpty ? title : "\(title)\n\(subtitle)"
         let menu = UIMenu(title: header, options: .displayInline, children: [UIDeferredMenuElement.uncached { [weak self] done in
             guard let self else { return done([]) }
+            if self.isCursorCloud { return done(self.cursorOverflow()) }
             let vm = self.app.session(self.chatId)
             let pinned = vm?.pinned ?? false
             let isSide = self.parentId != nil
@@ -1112,6 +1138,42 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
             ] + ZeronSessionHooks.menuItems(self, chatId: self.chatId, app: self.app))
         }])
         return UIDeferredMenuElement.uncached { done in done([menu]) }
+    }
+
+    /// The ⋯ menu of a Cursor Cloud session: what has no host to ask is left out.
+    private func cursorOverflow() -> [UIMenuElement] {
+        var items: [UIMenuElement] = []
+        if let url = CursorCloud.url(app.row(chatId)) {
+            items.append(UIAction(title: "Open in Cursor", image: UIImage(systemName: "arrow.up.right.square")) { _ in UIApplication.shared.open(url) })
+        }
+        if let bot = app.bots.first(where: { $0.id == chatId }) {
+            items.append(UIAction(title: "Copy Transcript", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+                guard let self else { return }
+                UIPasteboard.general.string = self.engine.frame().plainText()
+            })
+            items.append(UIAction(title: "Delete Bot…", image: UIImage(systemName: "trash"), attributes: .destructive) { [weak self] _ in
+                guard let self else { return }
+                BotsHome.confirmDelete(bot, from: self, app: self.app) { [weak self] deleted in
+                    if deleted { self?.leave() }
+                }
+            })
+            return items
+        }
+        let pinned = app.session(chatId)?.pinned ?? false
+        items.append(UIAction(title: pinned ? "Unpin" : "Pin", image: UIImage(systemName: pinned ? "pin.slash" : "pin")) { [weak self] _ in
+            guard let self else { return }
+            self.app.setPinned(self.chatId, !pinned)
+        })
+        items.append(UIAction(title: "Copy Transcript", image: UIImage(systemName: "doc.on.doc")) { [weak self] _ in
+            guard let self else { return }
+            UIPasteboard.general.string = self.engine.frame().plainText()
+        })
+        items.append(UIAction(title: "Archive", image: UIImage(systemName: "archivebox")) { [weak self] _ in
+            guard let self else { return }
+            self.app.archive(self.chatId)
+            self.leave()
+        })
+        return items
     }
 
     private func fork() {
