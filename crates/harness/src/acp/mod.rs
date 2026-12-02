@@ -2093,11 +2093,13 @@ fn prepend_path(cmd: &mut Command, dir: &Path) {
 /// `auth_required` (-32000), or its words.
 fn still_signed_out(error: &HarnessError) -> bool {
     let text = error.to_string().to_ascii_lowercase();
+    let text = text.split("; stderr:").next().unwrap_or_default();
     text.contains("-32000")
         || text.contains("auth_required")
         || text.contains("authentication required")
         || text.contains("not logged in")
         || text.contains("please log in")
+        || text.contains("failed to initialize session services")
 }
 
 /// Each line `stream` prints, reported (and any page in it opened).
@@ -6227,9 +6229,16 @@ fn signed_out(agent_name: &str, error: &HarnessError) -> String {
     format!("{agent_name} isn't signed in: {error}")
 }
 
-/// acp reserves -32000 for auth_required.
+/// acp reserves -32000 for auth_required; Cursor's `cursor-agent acp`
+/// reports a logged-out CLI as `-32603` ("Failed to initialize session
+/// services") on `session/new` and `session/load`.
 fn is_auth_required(error: &HarnessError) -> bool {
-    matches!(error, HarnessError::Protocol(message) if message.contains("(code -32000)"))
+    let HarnessError::Protocol(message) = error else {
+        return false;
+    };
+    let lower = message.to_ascii_lowercase();
+    let head = lower.split("; stderr:").next().unwrap_or_default();
+    head.contains("(code -32000)") || head.contains("failed to initialize session services")
 }
 
 const EFFORT_SUFFIXES: [(&str, &str, ReasoningLevel); 6] = [
@@ -9466,6 +9475,32 @@ mod tests {
                 "_meta": { "defaultAuthMethodId": "m" },
             });
             assert_eq!(run_auth_method(&init), Err(named.to_owned()));
+        }
+    }
+
+    #[test]
+    fn cursor_logged_out_32603_is_classified_as_auth_required_and_signed_out() {
+        for message in [
+            "session/new: Authentication required (code -32000): no auth method id provided",
+            r#"session/new: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
+            r#"session/load: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
+        ] {
+            let err = HarnessError::Protocol(message.into());
+            assert!(is_auth_required(&err), "is_auth_required: {message}");
+            assert!(still_signed_out(&err), "still_signed_out: {message}");
+            assert!(
+                !session_unrestorable(HarnessId::Cursor, &err),
+                "signed-out load must keep session: {message}"
+            );
+        }
+        for message in [
+            "session/load: session store is locked (code -32603)",
+            r#"session/new: agent exited during setup; stderr: {"message":"Failed to initialize session services"}"#,
+            "session/new: agent exited during setup; stderr: Authentication required (code -32000)",
+        ] {
+            let err = HarnessError::Protocol(message.into());
+            assert!(!is_auth_required(&err), "should not be auth_required: {message}");
+            assert!(!still_signed_out(&err), "should not be still_signed_out: {message}");
         }
     }
 

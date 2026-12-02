@@ -72,12 +72,15 @@ impl CatalogFailure {
         if auth_status
             || [
                 "not logged in",
+                "isn't signed in",
+                "not signed in",
                 "authentication",
                 "unauthenticated",
                 "not authenticated",
                 "unauthorized",
                 "auth_required",
                 "api key",
+                "failed to initialize session services",
             ]
             .iter()
             .any(|pattern| text.contains(pattern))
@@ -111,10 +114,18 @@ mod tests {
             ("invalid API key", CatalogFailureCode::AuthRequired),
             ("HTTP 401", CatalogFailureCode::AuthRequired),
             ("status: 403", CatalogFailureCode::AuthRequired),
+            (
+                r#"session/new: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
+                CatalogFailureCode::AuthRequired,
+            ),
             ("spawn ENOENT", CatalogFailureCode::MissingExecutable),
             ("operation timed out", CatalogFailureCode::Timeout),
             ("model v401 not found", CatalogFailureCode::Failed),
             ("rate limit 429", CatalogFailureCode::Failed),
+            (
+                r#"session/new: agent exited during setup; stderr: {"message":"Failed to initialize session services"}"#,
+                CatalogFailureCode::Failed,
+            ),
             (
                 "Grok model discovery did not complete within 10s; stderr: AuthRequired { error_description=\"Authentication required\" }",
                 CatalogFailureCode::Timeout,

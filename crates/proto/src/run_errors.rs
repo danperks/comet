@@ -31,6 +31,8 @@ const SIGNED_OUT: &[&str] = &[
     // ACP's auth_required (-32000), passed through as the agent words it.
     "authentication required",
     "authentication_error",
+    // Cursor ACP's logged-out -32603 on session/new and session/load.
+    "failed to initialize session services",
     "sign in to claude again",
     "sign in again",
     "log in again",
@@ -60,6 +62,13 @@ const LIMIT_REACHED: &[&str] = &[
     "you have hit your",
     "hit your limit",
     "quota",
+    "usage balance exhausted",
+    "balance exhausted",
+    "payment required",
+    "http 402",
+    "status 402",
+    "(402)",
+    "add a payment method",
     "http 429",
     "status 429",
     "(429)",
@@ -112,6 +121,8 @@ mod tests {
             "Cursor is not connected (its login is separate from `cursor-agent login`): connect it in Settings → Accounts, or set CURSOR_API_KEY from cursor.com/settings, then retry.",
             "Cursor SDK is not authenticated (its login is separate from `cursor-agent login`): set CURSOR_API_KEY from cursor.com/settings, then retry.",
             "harness protocol error: session/new: Authentication required (code -32000): no auth method id provided",
+            r#"harness protocol error: session/new: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
+            r#"harness protocol error: Cursor could not restore session 6112710f-3399-42c0-a355-3170f93805db; the next message tries again: harness protocol error: session/load: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
         ] {
             assert_eq!(
                 provider_problem(signed_out),
@@ -124,6 +135,8 @@ mod tests {
             "Claude 5-hour limit reached — the turn was blocked. Try again after it resets.",
             "You've hit your usage limit. Upgrade to Pro or try again later.",
             "429 Too Many Requests",
+            "Grok: API error (status 402 Payment Required): Grok Build usage balance exhausted",
+            "Add a payment method to continue",
         ] {
             assert_eq!(
                 provider_problem(limited),
@@ -137,8 +150,10 @@ mod tests {
             "You're out of Cloud credits. Add credits to keep going.",
             "Harness exited with status 1",
             "Listening on port 4012",
+            "Listening on port 4020",
             "harness protocol error: Grok could not restore session 01a18a62; the next message tries again: harness protocol error: session/load: the history replay did not finish within 90s; stderr: AuthRequired(AuthRequiredError { www_authenticate_header: \"Bearer realm=\\\"https://mcp.buildkite.com\\\", error_description=\\\"Authentication required\\\"\" })",
             "harness protocol error: session/new: agent exited during setup; stderr: ERROR worker quit with fatal: Transport channel closed, when AuthRequired(AuthRequiredError { error_description=\"Missing bearer token\" }) Unauthorized",
+            r#"harness protocol error: session/new: agent exited during setup; stderr: {"message":"Failed to initialize session services"}"#,
         ] {
             assert_eq!(provider_problem(other), None, "{other}");
         }

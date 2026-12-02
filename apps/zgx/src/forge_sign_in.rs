@@ -499,6 +499,8 @@ mod tests {
         for message in [
             "[unknown] Invalid User API Key: the key is not valid",
             "harness protocol error: session/new: Authentication required (code -32000): sign in first",
+            r#"harness protocol error: session/new: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
+            r#"harness protocol error: Cursor could not restore session 6112710f-3399-42c0-a355-3170f93805db; the next message tries again: harness protocol error: session/load: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
         ] {
             let part = json!({ "id": "p1", "kind": "error", "message": message });
             let card = block(&part).unwrap_or_else(|| panic!("{message}"));
@@ -509,6 +511,10 @@ mod tests {
         for message in [
             "",
             "the model is overloaded",
+            // Billing/usage limits keep their error text on desktop (forge_sign_in
+            // replaces the message with "Sign in to {name}" only for SignedOut).
+            "Grok: API error (status 402 Payment Required): Grok Build usage balance exhausted",
+            "Add a payment method to continue",
             // What an agent's stderr happened to end on is not the cause.
             "agent exited with status 1; stderr: Authentication required",
             // Nor is a timeout.

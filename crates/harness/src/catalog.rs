@@ -173,6 +173,7 @@ fn needs_cooldown(error: &str) -> bool {
         "auth_required",
         "401",
         "api key",
+        "failed to initialize session services",
     ]
     .iter()
     .any(|pattern| lower.contains(pattern))
@@ -243,6 +244,10 @@ mod tests {
             ("timed out", CatalogFailureCode::Timeout),
             ("offline", CatalogFailureCode::Failed),
             ("not logged in", CatalogFailureCode::AuthRequired),
+            (
+                r#"session/new: Internal error (code -32603): {"message":"Failed to initialize session services"}"#,
+                CatalogFailureCode::AuthRequired,
+            ),
             ("spawn ENOENT", CatalogFailureCode::MissingExecutable),
         ] {
             let cache = Catalog::default();

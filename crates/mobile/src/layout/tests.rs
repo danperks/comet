@@ -1767,10 +1767,16 @@ fn errors_render_as_cards_with_a_log_in_button_when_signing_in_fixes_them() {
         error("other", "Claude is overloaded right now — try again shortly."),
         // A signed-out Grok, as its ACP server words it.
         error("acp-auth", "harness protocol error: session/new: Authentication required (code -32000): no auth method id provided"),
+        // A signed-out Cursor ACP server (`session/new` and `session/load`).
+        error("cursor-acp-new", r#"harness protocol error: session/new: Internal error (code -32603): {"message":"Failed to initialize session services"}"#),
+        error("cursor-acp-load", r#"harness protocol error: Cursor could not restore session 6112710f-3399-42c0-a355-3170f93805db; the next message tries again: harness protocol error: session/load: Internal error (code -32603): {"message":"Failed to initialize session services"}"#),
+        // Billing/usage exhausted errors on Grok and Cursor.
+        error("grok-402", "Grok: API error (status 402 Payment Required): Grok Build usage balance exhausted"),
+        error("cursor-payment", "Add a payment method to continue"),
     ];
     w.input = input;
     let frame = w.pass();
-    for (i, wants_button) in [(0, true), (1, true), (2, false), (3, true)] {
+    for (i, wants_button) in [(0, true), (1, true), (2, false), (3, true), (4, true), (5, true), (6, true), (7, true)] {
         let d = frame.display(i).unwrap();
         // The card: a red wash under lighter red text.
         assert!(d.boxes.iter().any(|b| b.color == display::ColorRole::DangerWash), "row {i}");
