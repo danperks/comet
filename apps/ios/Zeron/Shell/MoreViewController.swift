@@ -111,7 +111,9 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
         // Devices go on/offline and the org name backfills after opening.
         appToken = app.observe { [weak self] in self?.reload() }
         cloudToken = app.cloud.observe { [weak self] in self?.reload() }
+        cursorToken = app.cursor.observe { [weak self] in self?.reload() }
         app.cloud.refresh()
+        app.cursor.refreshIfStale()
         // Back from iOS Settings (notifications may have been allowed there).
         foregroundObserver = NotificationCenter.default.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
             self?.refreshNotificationStatus()
@@ -200,6 +202,7 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
     private var wallpaperObserver: NSObjectProtocol?
     private var appToken: AnyObject?
     private var cloudToken: AnyObject?
+    private var cursorToken: AnyObject?
 
     private func reload() {
         var s = NSDiffableDataSourceSnapshot<String, Row>()
@@ -219,6 +222,17 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             let credits = cloud.credits.map { "\(CloudUI.credits($0)) credits" }
             let plan = cloud.billing?.plan.map { "\($0.name) plan" }
             agents.append(Row(id: "billing", title: "Billing", subtitle: [plan, credits].compactMap { $0 }.joined(separator: " · ").nonEmpty ?? "Plans and credits", symbol: "creditcard"))
+        }
+        // Cursor Cloud rides the edge, not Zeron Cloud: on a self-hosted edge
+        // where Cloud is withheld it is still here.
+        if !app.isDemo {
+            let accounts = app.cursor.accounts
+            let detail = switch accounts.count {
+            case 0: app.cursor.error == nil || app.cursor.loaded ? "Connect Cursor API keys for cloud agents and bots" : "Not available on this server"
+            case 1: accounts[0].displayName
+            default: "\(accounts.count) accounts"
+            }
+            agents.append(Row(id: "cursorCloud", title: "Cursor Cloud", subtitle: detail, symbol: "cursorarrow.rays"))
         }
         s.appendItems(agents)
         s.appendSections(["Devices"])
@@ -290,6 +304,8 @@ final class MoreViewController: UIViewController, UICollectionViewDelegate {
             navigationController?.pushViewController(CloudSettingsViewController(app: app), animated: true)
         case "billing":
             navigationController?.pushViewController(BillingViewController(app: app), animated: true)
+        case "cursorCloud":
+            navigationController?.pushViewController(CursorCloudSettingsViewController(app: app), animated: true)
         case "sessionList": navigationController?.pushViewController(SessionListSettingsViewController(app: app), animated: true)
         case "transcriptDensity": navigationController?.pushViewController(TranscriptDensitySettingsViewController(app: app), animated: true)
         case let id where id.hasPrefix("appearance:"):

@@ -9,6 +9,8 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         case session(String)
         case header(String)
         case agent(String)
+        /// A Grok Bot (or the Bots group's new-bot row).
+        case bot(String)
         /// "Show N more" at a section's foot (Activity's Archived).
         case more(String)
     }
@@ -19,6 +21,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     private(set) var sessions: [String: SessionRowVM] = [:]
     private(set) var folders: [String: FolderRowVM] = [:]
     private(set) var agents: [String: AgentRowVM] = [:]
+    private(set) var bots: [String: BotRowVM] = [:]
     private var headers: [String: String] = [:]
     private var token: AnyObject?
     private var sleepToken: AnyObject?
@@ -119,11 +122,16 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
             guard let vm = self?.agents[id] else { return }
             cell.configure(vm)
         }
+        let botReg = UICollectionView.CellRegistration<BotCell, String> { [weak self] cell, _, id in
+            guard let vm = self?.bots[id] else { return }
+            cell.configure(vm)
+        }
         dataSource = UICollectionViewDiffableDataSource(collectionView: collectionView) { [weak self] cv, path, item in
             switch item {
             case let .session(id): cv.dequeueConfiguredReusableCell(using: sessionReg, for: path, item: id)
             case let .folder(id): cv.dequeueConfiguredReusableCell(using: folderReg, for: path, item: id)
             case let .agent(id): cv.dequeueConfiguredReusableCell(using: agentReg, for: path, item: id)
+            case let .bot(id): cv.dequeueConfiguredReusableCell(using: botReg, for: path, item: id)
             case let .header(id) where self?.collapsible == true: cv.dequeueConfiguredReusableCell(using: sectionReg, for: path, item: id)
             case let .header(id): cv.dequeueConfiguredReusableCell(using: headerReg, for: path, item: id)
             case let .more(id): cv.dequeueConfiguredReusableCell(using: moreReg, for: path, item: id)
@@ -162,6 +170,9 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     /// Agent rows heading the list (the front page's Agents group).
     func buildAgents() -> (id: String, header: String, rows: [AgentRowVM])? { nil }
 
+    /// Grok Bot rows after the Agents group (the front page's Bots group).
+    func buildBots() -> (id: String, header: String, rows: [BotRowVM])? { nil }
+
     /// Workspace changes keep arriving while a chat is pushed over the list
     /// (every registry event of a working fleet); rebuilding the snapshot
     /// then is wasted main-thread work. Off-window, remember and rebuild
@@ -191,6 +202,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         var nextSessions: [String: SessionRowVM] = [:]
         var nextFolders: [String: FolderRowVM] = [:]
         var nextAgents: [String: AgentRowVM] = [:]
+        var nextBots: [String: BotRowVM] = [:]
         var changed: [Item] = []
         /// Appends a section's header; true when the section is folded.
         func appendHeader(_ id: String, _ title: String, count: Int, live: StatusGlyph.Kind?, into items: inout [Item]) -> Bool {
@@ -211,6 +223,19 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
                     if let old = agents[r.id], old != r { changed.append(.agent(r.id)) }
                     nextAgents[r.id] = r
                     items.append(.agent(r.id))
+                }
+            }
+            snapshot.appendItems(items, toSection: group.id)
+        }
+        if let group = buildBots() {
+            snapshot.appendSections([group.id])
+            var items: [Item] = []
+            let live: StatusGlyph.Kind? = group.rows.contains { $0.running } ? .spinner : nil
+            if !appendHeader(group.id, group.header, count: group.rows.filter { !$0.isNewRow }.count, live: live, into: &items) {
+                for r in group.rows where nextBots[r.id] == nil {
+                    if let old = bots[r.id], old != r { changed.append(.bot(r.id)) }
+                    nextBots[r.id] = r
+                    items.append(.bot(r.id))
                 }
             }
             snapshot.appendItems(items, toSection: group.id)
@@ -244,6 +269,7 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         sessions = nextSessions
         folders = nextFolders
         agents = nextAgents
+        bots = nextBots
         let present = Set(snapshot.itemIdentifiers)
         snapshot.reconfigureItems(changed.filter { present.contains($0) })
         dataSource.apply(snapshot, animatingDifferences: animated && view.window != nil)
@@ -286,6 +312,12 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
         case let .agent(id):
             // An Agent is its coordinator chat.
             if let chatId = agents[id]?.chatId { openSession(chatId) }
+        case let .bot(id):
+            if id == BotsHome.newRowId {
+                BotsHome.promptNew(from: self, app: app)
+            } else {
+                openSession(id)
+            }
         case let .header(id) where collapsible:
             toggleSection(id)
         case let .more(id):
@@ -381,6 +413,15 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
     }
 
     private func trailingSwipe(_ path: IndexPath) -> UISwipeActionsConfiguration? {
+        if case let .bot(id) = dataSource.itemIdentifier(for: path) {
+            guard id != BotsHome.newRowId, let bot = app.bots.first(where: { $0.id == id }) else { return nil }
+            let delete = UIContextualAction(style: .destructive, title: "Delete") { [weak self] _, _, done in
+                guard let self else { return done(false) }
+                BotsHome.confirmDelete(bot, from: self, app: self.app, done: done)
+            }
+            delete.image = UIImage(systemName: "trash.fill")
+            return UISwipeActionsConfiguration(actions: [delete])
+        }
         guard let id = sessionId(path) else { return nil }
         if isArchivedRow(path) {
             let restore = UIContextualAction(style: .normal, title: "Unarchive") { [weak self] _, _, done in
@@ -433,6 +474,10 @@ class SessionListController: UIViewController, UICollectionViewDelegate {
 
     func collectionView(_ collectionView: UICollectionView, contextMenuConfigurationForItemsAt indexPaths: [IndexPath], point: CGPoint) -> UIContextMenuConfiguration? {
         if let path = indexPaths.first, case let .header(id) = dataSource.itemIdentifier(for: path), let menu = headerMenu(id) {
+            return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
+        }
+        if let path = indexPaths.first, case let .bot(id) = dataSource.itemIdentifier(for: path), let vm = bots[id] {
+            guard let menu = BotsHome.menu(vm, from: self, app: app) else { return nil }
             return UIContextMenuConfiguration(identifier: nil, previewProvider: nil) { _ in menu }
         }
         if let path = indexPaths.first, case let .agent(id) = dataSource.itemIdentifier(for: path), let agent = agents[id] {
@@ -853,12 +898,16 @@ class SessionsViewController: SessionListController {
             out.append((f.id, f.name, [], app.sessions(inFolder: f.id)))
         }
         out += ZeronHooks.homeSections(app)
-        out += SessionListLook.sections(app, headerless: out.isEmpty && app.agents.isEmpty, collapsed: &collapsed)
+        out += SessionListLook.sections(app, headerless: out.isEmpty && app.agents.isEmpty && BotsHome.section(app) == nil, collapsed: &collapsed)
         return out
     }
 
     override func buildAgents() -> (id: String, header: String, rows: [AgentRowVM])? {
         query.trimmingCharacters(in: .whitespaces).isEmpty ? AgentsHome.section(app) : nil
+    }
+
+    override func buildBots() -> (id: String, header: String, rows: [BotRowVM])? {
+        query.trimmingCharacters(in: .whitespaces).isEmpty ? BotsHome.section(app) : nil
     }
 
 
@@ -927,6 +976,7 @@ class SessionsViewController: SessionListController {
 
     override func headerMenu(_ id: String) -> UIMenu? {
         if id == "recent" || id.hasPrefix(ActivityList.Section.list) { return nil }
+        if id == BotsHome.sectionId { return BotsHome.headerMenu(from: self, app: app) }
         if id == AgentsHome.sectionId {
             return UIMenu(children: [
                 UIAction(title: "New Agent…", image: UIImage(systemName: "plus")) { [weak self] _ in

@@ -91,6 +91,8 @@ final class AppModel {
     @MainActor lazy var terminals = TerminalStore(app: self)
     /// Cloud for this account (status, GitHub, agent logins, billing).
     @MainActor lazy var cloud = CloudStore(app: self)
+    /// The person's Cursor accounts (Cursor Cloud agents, projects and Grok Bots).
+    @MainActor lazy var cursor = CursorCloudStore(app: self)
     /// The chats whose agents sleep, as their hosts list them.
     @MainActor lazy var sleeps = SleepDirectory(app: self)
     private(set) var client: CoreClient?
@@ -100,6 +102,8 @@ final class AppModel {
     private(set) var agents: [AgentRowVM] = []
     /// Their rows as the core has them (settings included).
     private(set) var agentRows: [AgentRowView] = []
+    /// Grok Bots mirrored from Cursor accounts, newest activity first.
+    private(set) var bots: [BotRow] = []
     private(set) var connectivity: Connectivity?
     /// Synced transcript density (Summary / In progress / Full / Expanded),
     /// initialized from the local cache and kept in sync with desktop.
@@ -404,12 +408,14 @@ final class AppModel {
         clock = nil
         if forgetOnSignOut { try? FileManager.default.removeItem(at: Self.coreDir) }
         cloud.reset()
+        cursor.reset()
         forgetOnSignOut = false
         // Nothing of the account stays in memory.
         frontPage = FrontPage()
         archived = []
         agents = []
         agentRows = []
+        bots = []
         rows = [:]
         vmCache = [:]
         rawProjects = []
@@ -547,6 +553,9 @@ final class AppModel {
     /// project written here): rebuild now rather than on the next frame.
     func workspaceDidChange() { refreshWorkspace() }
 
+    /// The Cursor accounts changed: the Bots section appears or goes.
+    func cursorCloudDidChange() { observers.values.forEach { $0() } }
+
     private func refreshWorkspace() {
         guard let client else { return }
         // Lift only the rows that changed since the revision we hold; the
@@ -599,6 +608,7 @@ final class AppModel {
         let archivedVMs = vms(ws.archived)
         let agentVMs = ws.agents.map(AgentRowVM.init)
         let agentsChanged = ws.agents != agentRows
+        let botsChanged = ws.bots != bots
         var counts = LiveCounts()
         var seen = Set<String>()
         for row in page.sessions + page.sectionSessions.values.flatMap({ $0 }) where seen.insert(row.id).inserted {
@@ -612,7 +622,7 @@ final class AppModel {
         if vmCache.count != all.count { vmCache = vmCache.filter { all[$0.key] != nil } }
         // Devices coming and going (Settings, host pickers) count as changes.
         let hosts = hostOptions
-        let changed = rowsChanged || page != frontPage || archivedVMs != archived || agentsChanged || counts != live || hosts != lastHosts || densityChanged
+        let changed = rowsChanged || page != frontPage || archivedVMs != archived || agentsChanged || botsChanged || counts != live || hosts != lastHosts || densityChanged
         lastHosts = hosts
         live = counts
         if !freshSideChats.isEmpty { sweepFreshSideChats() }
@@ -620,6 +630,8 @@ final class AppModel {
         archived = archivedVMs
         agents = agentVMs
         agentRows = ws.agents
+        bots = ws.bots
+        if ws.synced, !isDemo { MainActor.assumeIsolated { cursor.refreshIfStale() } }
         if changed { observers.values.forEach { $0() } }
         workspaceObservers.values.forEach { $0() }
         sweepIdle(pinsReady: ws.pinsReady)

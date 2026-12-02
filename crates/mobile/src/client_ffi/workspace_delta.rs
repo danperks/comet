@@ -13,7 +13,7 @@ use std::sync::Arc;
 
 use zeron_client as zc;
 
-use super::{AgentRowView, CoreClient, DeviceView, SessionRow};
+use super::{AgentRowView, BotRow, CoreClient, DeviceView, SessionRow};
 
 fn ids(rows: &[Arc<zc::SessionRow>]) -> Vec<String> {
     rows.iter().map(|r| r.id.clone()).collect()
@@ -49,6 +49,10 @@ pub struct ProjectSummary {
     pub github_repo: Option<String>,
     pub git_detected: bool,
     pub created_at_ms: i64,
+    /// `cursor-cloud` on a Cursor project or an account's inbox.
+    pub provider: Option<String>,
+    pub cursor_url: Option<String>,
+    pub is_cursor_cloud: bool,
     pub group_key: String,
     pub group_name: String,
     pub indicator: super::ChatIndicator,
@@ -70,6 +74,9 @@ impl From<&zc::ProjectView> for ProjectSummary {
             github_repo: p.github_repo.clone(),
             git_detected: p.git_detected,
             created_at_ms: p.created_at_ms,
+            provider: p.provider.clone(),
+            cursor_url: p.cursor_url.clone(),
+            is_cursor_cloud: super::types::is_cursor_cloud(p.provider.as_deref(), &p.device_id),
             group_key: p.group_key.clone(),
             group_name: p.group_name.clone(),
             indicator: p.indicator.into(),
@@ -110,6 +117,8 @@ pub struct WorkspaceDelta {
     pub archived: Vec<String>,
     pub devices: Vec<DeviceView>,
     pub agents: Vec<AgentRowView>,
+    /// Grok Bots mirrored from Cursor accounts, newest activity first.
+    pub bots: Vec<BotRow>,
     /// The front page's recent sessions grouped as Organize/Sort say.
     pub groups: Vec<SessionGroupIds>,
     /// Rows newer than `since_revision`; every listed row when `full`.
@@ -184,6 +193,7 @@ impl CoreClient {
             archived: ids(&w.archived),
             devices: w.devices.iter().map(Into::into).collect(),
             agents: w.agents.iter().map(|a| (&**a).into()).collect(),
+            bots: w.bots.iter().map(Into::into).collect(),
             groups,
             rows,
             full,

@@ -1616,6 +1616,11 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func assignSection(chatId: String, sectionId: String?) throws 
     
     /**
+     * Grok Bots mirrored from the person's Cursor accounts.
+     */
+    func bots()  -> [BotRow]
+    
+    /**
      * Side chats / subagent chats of `parent_id`, recency order.
      */
     func childSessions(parentId: String)  -> [SessionRow]
@@ -2065,6 +2070,58 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func forkSideChat(sourceId: String) async throws  -> String
     
     /**
+     * The person's Cursor accounts. An edge without Cursor Cloud errors.
+     */
+    func cursorCloudAccounts() async throws  -> CursorCloudAccountsInfo
+    
+    /**
+     * Add an account by API key (`crsr_…`): the edge verifies it with
+     * Cursor, stores it encrypted, and syncs the account. The key is sent
+     * once and never read back.
+     */
+    func cursorCloudAddAccount(apiKey: String, label: String?) async throws  -> CursorCloudAddedAccountInfo
+    
+    /**
+     * The bots the edge holds for every account (the workspace's `bots` is
+     * the synced mirror of the same rows).
+     */
+    func cursorCloudBots() async throws  -> [CursorCloudBotInfo]
+    
+    func cursorCloudCreateAgent(input: CursorCloudCreateAgentInput) async throws  -> CursorCloudCreatedAgentInfo
+    
+    func cursorCloudCreateBot(input: CursorCloudCreateBotInput) async throws  -> CursorCloudCreatedBotInfo
+    
+    func cursorCloudCreateProject(input: CursorCloudCreateProjectInput) async throws  -> CursorCloudCreatedProjectInfo
+    
+    /**
+     * Remove a bot (`slot_id` and `bot_id` as `CursorCloudBotInfo` /
+     * `BotRow.account_slot` + `bot_session_id` carry them); `remote`
+     * deletes it at Cursor too.
+     */
+    func cursorCloudDeleteBot(slotId: String, botId: String, remote: Bool) async throws  -> CursorCloudBotRemovedInfo
+    
+    /**
+     * Cloud environments per account.
+     */
+    func cursorCloudEnvironments(slotId: String?, refresh: Bool) async throws  -> [CursorCloudSlotEnvironments]
+    
+    /**
+     * Models per account (`refresh` skips the edge's cache).
+     */
+    func cursorCloudModels(slotId: String?, refresh: Bool) async throws  -> [CursorCloudSlotModels]
+    
+    /**
+     * Remove an account: its projects, agents and bots leave every device.
+     */
+    func cursorCloudRemoveAccount(slotId: String) async throws  -> CursorCloudRemovedInfo
+    
+    /**
+     * Re-read Cursor into the registry: one account (`slot_id`) or all.
+     * `force` re-pushes every row.
+     */
+    func cursorCloudSync(slotId: String?, force: Bool) async throws  -> [CursorCloudSyncResultInfo]
+    
+    /**
      * One unary host call; returns the reply as JSON text. An engine
      * without `method` throws `Unsupported`.
      */
@@ -2306,6 +2363,18 @@ open func assignSection(chatId: String, sectionId: String?)throws   {try rustCal
         FfiConverterOptionString.lower(sectionId),uniffiCallStatus
     )
 }
+}
+    
+    /**
+     * Grok Bots mirrored from the person's Cursor accounts.
+     */
+open func bots() -> [BotRow]  {
+    return try!  FfiConverterSequenceTypeBotRow.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_coreclient_bots(
+            self.uniffiCloneHandle(),uniffiCallStatus
+    )
+})
 }
     
     /**
@@ -3842,6 +3911,212 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
             completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
             freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
             liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * The person's Cursor accounts. An edge without Cursor Cloud errors.
+     */
+open func cursorCloudAccounts()async throws  -> CursorCloudAccountsInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_accounts(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudAccountsInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Add an account by API key (`crsr_…`): the edge verifies it with
+     * Cursor, stores it encrypted, and syncs the account. The key is sent
+     * once and never read back.
+     */
+open func cursorCloudAddAccount(apiKey: String, label: String?)async throws  -> CursorCloudAddedAccountInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_add_account(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(apiKey),FfiConverterOptionString.lower(label)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudAddedAccountInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * The bots the edge holds for every account (the workspace's `bots` is
+     * the synced mirror of the same rows).
+     */
+open func cursorCloudBots()async throws  -> [CursorCloudBotInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_bots(
+                        self.uniffiCloneHandle()
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCursorCloudBotInfo.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+open func cursorCloudCreateAgent(input: CursorCloudCreateAgentInput)async throws  -> CursorCloudCreatedAgentInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_create_agent(
+                        self.uniffiCloneHandle(),FfiConverterTypeCursorCloudCreateAgentInput_lower(input)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudCreatedAgentInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+open func cursorCloudCreateBot(input: CursorCloudCreateBotInput)async throws  -> CursorCloudCreatedBotInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_create_bot(
+                        self.uniffiCloneHandle(),FfiConverterTypeCursorCloudCreateBotInput_lower(input)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudCreatedBotInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+open func cursorCloudCreateProject(input: CursorCloudCreateProjectInput)async throws  -> CursorCloudCreatedProjectInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_create_project(
+                        self.uniffiCloneHandle(),FfiConverterTypeCursorCloudCreateProjectInput_lower(input)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudCreatedProjectInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Remove a bot (`slot_id` and `bot_id` as `CursorCloudBotInfo` /
+     * `BotRow.account_slot` + `bot_session_id` carry them); `remote`
+     * deletes it at Cursor too.
+     */
+open func cursorCloudDeleteBot(slotId: String, botId: String, remote: Bool)async throws  -> CursorCloudBotRemovedInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_delete_bot(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(slotId),FfiConverterString.lower(botId),FfiConverterBool.lower(remote)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudBotRemovedInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Cloud environments per account.
+     */
+open func cursorCloudEnvironments(slotId: String?, refresh: Bool)async throws  -> [CursorCloudSlotEnvironments]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_environments(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(slotId),FfiConverterBool.lower(refresh)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCursorCloudSlotEnvironments.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Models per account (`refresh` skips the edge's cache).
+     */
+open func cursorCloudModels(slotId: String?, refresh: Bool)async throws  -> [CursorCloudSlotModels]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_models(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(slotId),FfiConverterBool.lower(refresh)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCursorCloudSlotModels.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Remove an account: its projects, agents and bots leave every device.
+     */
+open func cursorCloudRemoveAccount(slotId: String)async throws  -> CursorCloudRemovedInfo  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_remove_account(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(slotId)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterTypeCursorCloudRemovedInfo_lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
+     * Re-read Cursor into the registry: one account (`slot_id`) or all.
+     * `force` re-pushes every row.
+     */
+open func cursorCloudSync(slotId: String?, force: Bool)async throws  -> [CursorCloudSyncResultInfo]  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_cursor_cloud_sync(
+                        self.uniffiCloneHandle(),FfiConverterOptionString.lower(slotId),FfiConverterBool.lower(force)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterSequenceTypeCursorCloudSyncResultInfo.lift,
             errorHandler: FfiConverterTypeCoreError_lift
         )
 }
@@ -10738,6 +11013,136 @@ public func FfiConverterTypeBillingPlanInfo_lower(_ value: BillingPlanInfo) -> R
 }
 
 
+/**
+ * A Grok Bot (`cursor-bot:<slot>:<sessionId>`): a first-class row, opened
+ * like a session with `CoreClient::open_session(id)`.
+ */
+public struct BotRow: Equatable, Hashable {
+    /**
+     * `cursor-bot:<slot>:<sessionId>`.
+     */
+    public var id: String
+    public var name: String
+    public var description: String?
+    /**
+     * `cursor-grokbot`.
+     */
+    public var provider: String
+    /**
+     * The virtual host, `cursor-cloud:<slot>`.
+     */
+    public var deviceId: String
+    /**
+     * Which of the person's Cursor accounts (`k…` slot).
+     */
+    public var accountSlot: String
+    public var accountEmail: String?
+    /**
+     * Cursor's session id, as the edge's bot routes take it.
+     */
+    public var botSessionId: String
+    /**
+     * `idle` or `running`.
+     */
+    public var status: String
+    public var createdAtMs: Int64
+    public var updatedAtMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * `cursor-bot:<slot>:<sessionId>`.
+         */id: String, name: String, description: String?, 
+        /**
+         * `cursor-grokbot`.
+         */provider: String, 
+        /**
+         * The virtual host, `cursor-cloud:<slot>`.
+         */deviceId: String, 
+        /**
+         * Which of the person's Cursor accounts (`k…` slot).
+         */accountSlot: String, accountEmail: String?, 
+        /**
+         * Cursor's session id, as the edge's bot routes take it.
+         */botSessionId: String, 
+        /**
+         * `idle` or `running`.
+         */status: String, createdAtMs: Int64, updatedAtMs: Int64) {
+        self.id = id
+        self.name = name
+        self.description = description
+        self.provider = provider
+        self.deviceId = deviceId
+        self.accountSlot = accountSlot
+        self.accountEmail = accountEmail
+        self.botSessionId = botSessionId
+        self.status = status
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension BotRow: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeBotRow: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> BotRow {
+        return
+            try BotRow(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf), 
+                provider: FfiConverterString.read(from: &buf), 
+                deviceId: FfiConverterString.read(from: &buf), 
+                accountSlot: FfiConverterString.read(from: &buf), 
+                accountEmail: FfiConverterOptionString.read(from: &buf), 
+                botSessionId: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                createdAtMs: FfiConverterInt64.read(from: &buf), 
+                updatedAtMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: BotRow, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterString.write(value.deviceId, into: &buf)
+        FfiConverterString.write(value.accountSlot, into: &buf)
+        FfiConverterOptionString.write(value.accountEmail, into: &buf)
+        FfiConverterString.write(value.botSessionId, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterInt64.write(value.updatedAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBotRow_lift(_ buf: RustBuffer) throws -> BotRow {
+    return try FfiConverterTypeBotRow.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeBotRow_lower(_ value: BotRow) -> RustBuffer {
+    return FfiConverterTypeBotRow.lower(value)
+}
+
+
 public struct BoxPrim: Equatable, Hashable {
     public var x: Float
     public var y: Float
@@ -12041,6 +12446,1398 @@ public func FfiConverterTypeCreatedAgent_lift(_ buf: RustBuffer) throws -> Creat
 #endif
 public func FfiConverterTypeCreatedAgent_lower(_ value: CreatedAgent) -> RustBuffer {
     return FfiConverterTypeCreatedAgent.lower(value)
+}
+
+
+/**
+ * One Cursor API key's account. Never carries the key.
+ */
+public struct CursorCloudAccountInfo: Equatable, Hashable {
+    /**
+     * The account's slot (`k…`), what every other call names it by.
+     */
+    public var slotId: String
+    public var label: String?
+    public var email: String?
+    /**
+     * The key's name at Cursor.
+     */
+    public var apiKeyName: String?
+    /**
+     * What to call it: label, else email, else slot.
+     */
+    public var displayName: String
+    public var createdAtMs: Int64
+    public var lastSyncAtMs: Int64?
+    public var lastError: String?
+    /**
+     * `encrypted` or `plaintext`.
+     */
+    public var keyStorage: String?
+    public var projects: UInt32
+    public var agents: UInt32
+    public var bots: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The account's slot (`k…`), what every other call names it by.
+         */slotId: String, label: String?, email: String?, 
+        /**
+         * The key's name at Cursor.
+         */apiKeyName: String?, 
+        /**
+         * What to call it: label, else email, else slot.
+         */displayName: String, createdAtMs: Int64, lastSyncAtMs: Int64?, lastError: String?, 
+        /**
+         * `encrypted` or `plaintext`.
+         */keyStorage: String?, projects: UInt32, agents: UInt32, bots: UInt32) {
+        self.slotId = slotId
+        self.label = label
+        self.email = email
+        self.apiKeyName = apiKeyName
+        self.displayName = displayName
+        self.createdAtMs = createdAtMs
+        self.lastSyncAtMs = lastSyncAtMs
+        self.lastError = lastError
+        self.keyStorage = keyStorage
+        self.projects = projects
+        self.agents = agents
+        self.bots = bots
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudAccountInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudAccountInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudAccountInfo {
+        return
+            try CursorCloudAccountInfo(
+                slotId: FfiConverterString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf), 
+                email: FfiConverterOptionString.read(from: &buf), 
+                apiKeyName: FfiConverterOptionString.read(from: &buf), 
+                displayName: FfiConverterString.read(from: &buf), 
+                createdAtMs: FfiConverterInt64.read(from: &buf), 
+                lastSyncAtMs: FfiConverterOptionInt64.read(from: &buf), 
+                lastError: FfiConverterOptionString.read(from: &buf), 
+                keyStorage: FfiConverterOptionString.read(from: &buf), 
+                projects: FfiConverterUInt32.read(from: &buf), 
+                agents: FfiConverterUInt32.read(from: &buf), 
+                bots: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudAccountInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+        FfiConverterOptionString.write(value.email, into: &buf)
+        FfiConverterOptionString.write(value.apiKeyName, into: &buf)
+        FfiConverterString.write(value.displayName, into: &buf)
+        FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterOptionInt64.write(value.lastSyncAtMs, into: &buf)
+        FfiConverterOptionString.write(value.lastError, into: &buf)
+        FfiConverterOptionString.write(value.keyStorage, into: &buf)
+        FfiConverterUInt32.write(value.projects, into: &buf)
+        FfiConverterUInt32.write(value.agents, into: &buf)
+        FfiConverterUInt32.write(value.bots, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudAccountInfo_lift(_ buf: RustBuffer) throws -> CursorCloudAccountInfo {
+    return try FfiConverterTypeCursorCloudAccountInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudAccountInfo_lower(_ value: CursorCloudAccountInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudAccountInfo.lower(value)
+}
+
+
+public struct CursorCloudAccountsInfo: Equatable, Hashable {
+    /**
+     * How many keys the edge keeps per person.
+     */
+    public var maxAccounts: UInt32
+    public var accounts: [CursorCloudAccountInfo]
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * How many keys the edge keeps per person.
+         */maxAccounts: UInt32, accounts: [CursorCloudAccountInfo]) {
+        self.maxAccounts = maxAccounts
+        self.accounts = accounts
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudAccountsInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudAccountsInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudAccountsInfo {
+        return
+            try CursorCloudAccountsInfo(
+                maxAccounts: FfiConverterUInt32.read(from: &buf), 
+                accounts: FfiConverterSequenceTypeCursorCloudAccountInfo.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudAccountsInfo, into buf: inout [UInt8]) {
+        FfiConverterUInt32.write(value.maxAccounts, into: &buf)
+        FfiConverterSequenceTypeCursorCloudAccountInfo.write(value.accounts, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudAccountsInfo_lift(_ buf: RustBuffer) throws -> CursorCloudAccountsInfo {
+    return try FfiConverterTypeCursorCloudAccountsInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudAccountsInfo_lower(_ value: CursorCloudAccountsInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudAccountsInfo.lower(value)
+}
+
+
+/**
+ * `cursor_cloud_add_account`'s answer.
+ */
+public struct CursorCloudAddedAccountInfo: Equatable, Hashable {
+    public var account: CursorCloudAccountInfo
+    /**
+     * The key was already added: nothing new.
+     */
+    public var deduplicated: Bool
+    /**
+     * The first sync of a new account.
+     */
+    public var sync: CursorCloudSyncResultInfo?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(account: CursorCloudAccountInfo, 
+        /**
+         * The key was already added: nothing new.
+         */deduplicated: Bool, 
+        /**
+         * The first sync of a new account.
+         */sync: CursorCloudSyncResultInfo?) {
+        self.account = account
+        self.deduplicated = deduplicated
+        self.sync = sync
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudAddedAccountInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudAddedAccountInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudAddedAccountInfo {
+        return
+            try CursorCloudAddedAccountInfo(
+                account: FfiConverterTypeCursorCloudAccountInfo.read(from: &buf), 
+                deduplicated: FfiConverterBool.read(from: &buf), 
+                sync: FfiConverterOptionTypeCursorCloudSyncResultInfo.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudAddedAccountInfo, into buf: inout [UInt8]) {
+        FfiConverterTypeCursorCloudAccountInfo.write(value.account, into: &buf)
+        FfiConverterBool.write(value.deduplicated, into: &buf)
+        FfiConverterOptionTypeCursorCloudSyncResultInfo.write(value.sync, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudAddedAccountInfo_lift(_ buf: RustBuffer) throws -> CursorCloudAddedAccountInfo {
+    return try FfiConverterTypeCursorCloudAddedAccountInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudAddedAccountInfo_lower(_ value: CursorCloudAddedAccountInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudAddedAccountInfo.lower(value)
+}
+
+
+/**
+ * A bot as the edge's `GET /bots` and `POST /bots` return it.
+ */
+public struct CursorCloudBotInfo: Equatable, Hashable {
+    /**
+     * The row id, `cursor-bot:<slot>:<sessionId>`: what `open_session` takes.
+     */
+    public var id: String
+    public var slotId: String
+    /**
+     * Cursor's session id.
+     */
+    public var botId: String
+    public var name: String
+    public var description: String?
+    public var provider: String
+    /**
+     * `idle` or `running`.
+     */
+    public var status: String
+    public var accountEmail: String?
+    public var createdAtMs: Int64
+    public var updatedAtMs: Int64
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * The row id, `cursor-bot:<slot>:<sessionId>`: what `open_session` takes.
+         */id: String, slotId: String, 
+        /**
+         * Cursor's session id.
+         */botId: String, name: String, description: String?, provider: String, 
+        /**
+         * `idle` or `running`.
+         */status: String, accountEmail: String?, createdAtMs: Int64, updatedAtMs: Int64) {
+        self.id = id
+        self.slotId = slotId
+        self.botId = botId
+        self.name = name
+        self.description = description
+        self.provider = provider
+        self.status = status
+        self.accountEmail = accountEmail
+        self.createdAtMs = createdAtMs
+        self.updatedAtMs = updatedAtMs
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudBotInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudBotInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudBotInfo {
+        return
+            try CursorCloudBotInfo(
+                id: FfiConverterString.read(from: &buf), 
+                slotId: FfiConverterString.read(from: &buf), 
+                botId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf), 
+                provider: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                accountEmail: FfiConverterOptionString.read(from: &buf), 
+                createdAtMs: FfiConverterInt64.read(from: &buf), 
+                updatedAtMs: FfiConverterInt64.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudBotInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterString.write(value.botId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+        FfiConverterString.write(value.provider, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterOptionString.write(value.accountEmail, into: &buf)
+        FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterInt64.write(value.updatedAtMs, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudBotInfo_lift(_ buf: RustBuffer) throws -> CursorCloudBotInfo {
+    return try FfiConverterTypeCursorCloudBotInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudBotInfo_lower(_ value: CursorCloudBotInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudBotInfo.lower(value)
+}
+
+
+public struct CursorCloudBotRemovedInfo: Equatable, Hashable {
+    public var removed: Bool
+    /**
+     * Also deleted at Cursor.
+     */
+    public var remote: Bool
+    public var tombstonePending: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(removed: Bool, 
+        /**
+         * Also deleted at Cursor.
+         */remote: Bool, tombstonePending: Bool) {
+        self.removed = removed
+        self.remote = remote
+        self.tombstonePending = tombstonePending
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudBotRemovedInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudBotRemovedInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudBotRemovedInfo {
+        return
+            try CursorCloudBotRemovedInfo(
+                removed: FfiConverterBool.read(from: &buf), 
+                remote: FfiConverterBool.read(from: &buf), 
+                tombstonePending: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudBotRemovedInfo, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.removed, into: &buf)
+        FfiConverterBool.write(value.remote, into: &buf)
+        FfiConverterBool.write(value.tombstonePending, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudBotRemovedInfo_lift(_ buf: RustBuffer) throws -> CursorCloudBotRemovedInfo {
+    return try FfiConverterTypeCursorCloudBotRemovedInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudBotRemovedInfo_lower(_ value: CursorCloudBotRemovedInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudBotRemovedInfo.lower(value)
+}
+
+
+/**
+ * A standalone Cursor Cloud agent (it lands in the account's inbox).
+ */
+public struct CursorCloudCreateAgentInput: Equatable, Hashable {
+    public var slotId: String?
+    public var name: String?
+    public var prompt: String?
+    /**
+     * One of the account's models (`cursor_cloud_models`).
+     */
+    public var modelId: String?
+    public var repoUrl: String?
+    public var startingRef: String?
+    /**
+     * More create fields for Cursor, a JSON object.
+     */
+    public var extraJson: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String?, name: String?, prompt: String?, 
+        /**
+         * One of the account's models (`cursor_cloud_models`).
+         */modelId: String?, repoUrl: String?, startingRef: String?, 
+        /**
+         * More create fields for Cursor, a JSON object.
+         */extraJson: String?) {
+        self.slotId = slotId
+        self.name = name
+        self.prompt = prompt
+        self.modelId = modelId
+        self.repoUrl = repoUrl
+        self.startingRef = startingRef
+        self.extraJson = extraJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudCreateAgentInput: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudCreateAgentInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudCreateAgentInput {
+        return
+            try CursorCloudCreateAgentInput(
+                slotId: FfiConverterOptionString.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                prompt: FfiConverterOptionString.read(from: &buf), 
+                modelId: FfiConverterOptionString.read(from: &buf), 
+                repoUrl: FfiConverterOptionString.read(from: &buf), 
+                startingRef: FfiConverterOptionString.read(from: &buf), 
+                extraJson: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudCreateAgentInput, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.slotId, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.prompt, into: &buf)
+        FfiConverterOptionString.write(value.modelId, into: &buf)
+        FfiConverterOptionString.write(value.repoUrl, into: &buf)
+        FfiConverterOptionString.write(value.startingRef, into: &buf)
+        FfiConverterOptionString.write(value.extraJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreateAgentInput_lift(_ buf: RustBuffer) throws -> CursorCloudCreateAgentInput {
+    return try FfiConverterTypeCursorCloudCreateAgentInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreateAgentInput_lower(_ value: CursorCloudCreateAgentInput) -> RustBuffer {
+    return FfiConverterTypeCursorCloudCreateAgentInput.lower(value)
+}
+
+
+public struct CursorCloudCreateBotInput: Equatable, Hashable {
+    public var slotId: String?
+    public var name: String
+    public var description: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String?, name: String, description: String?) {
+        self.slotId = slotId
+        self.name = name
+        self.description = description
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudCreateBotInput: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudCreateBotInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudCreateBotInput {
+        return
+            try CursorCloudCreateBotInput(
+                slotId: FfiConverterOptionString.read(from: &buf), 
+                name: FfiConverterString.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudCreateBotInput, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.slotId, into: &buf)
+        FfiConverterString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreateBotInput_lift(_ buf: RustBuffer) throws -> CursorCloudCreateBotInput {
+    return try FfiConverterTypeCursorCloudCreateBotInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreateBotInput_lower(_ value: CursorCloudCreateBotInput) -> RustBuffer {
+    return FfiConverterTypeCursorCloudCreateBotInput.lower(value)
+}
+
+
+/**
+ * A new Cursor project: its coordinator agent starts on `prompt`.
+ */
+public struct CursorCloudCreateProjectInput: Equatable, Hashable {
+    /**
+     * Which account; the edge picks the only one when `None`.
+     */
+    public var slotId: String?
+    public var name: String?
+    public var prompt: String?
+    /**
+     * A GitHub repository URL the project works on.
+     */
+    public var repoUrl: String?
+    public var startingRef: String?
+    /**
+     * More create fields for Cursor, a JSON object.
+     */
+    public var extraJson: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(
+        /**
+         * Which account; the edge picks the only one when `None`.
+         */slotId: String?, name: String?, prompt: String?, 
+        /**
+         * A GitHub repository URL the project works on.
+         */repoUrl: String?, startingRef: String?, 
+        /**
+         * More create fields for Cursor, a JSON object.
+         */extraJson: String?) {
+        self.slotId = slotId
+        self.name = name
+        self.prompt = prompt
+        self.repoUrl = repoUrl
+        self.startingRef = startingRef
+        self.extraJson = extraJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudCreateProjectInput: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudCreateProjectInput: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudCreateProjectInput {
+        return
+            try CursorCloudCreateProjectInput(
+                slotId: FfiConverterOptionString.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                prompt: FfiConverterOptionString.read(from: &buf), 
+                repoUrl: FfiConverterOptionString.read(from: &buf), 
+                startingRef: FfiConverterOptionString.read(from: &buf), 
+                extraJson: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudCreateProjectInput, into buf: inout [UInt8]) {
+        FfiConverterOptionString.write(value.slotId, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.prompt, into: &buf)
+        FfiConverterOptionString.write(value.repoUrl, into: &buf)
+        FfiConverterOptionString.write(value.startingRef, into: &buf)
+        FfiConverterOptionString.write(value.extraJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreateProjectInput_lift(_ buf: RustBuffer) throws -> CursorCloudCreateProjectInput {
+    return try FfiConverterTypeCursorCloudCreateProjectInput.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreateProjectInput_lower(_ value: CursorCloudCreateProjectInput) -> RustBuffer {
+    return FfiConverterTypeCursorCloudCreateProjectInput.lower(value)
+}
+
+
+public struct CursorCloudCreatedAgentInfo: Equatable, Hashable {
+    public var slotId: String
+    public var agentId: String
+    public var name: String?
+    public var url: String?
+    /**
+     * The agent's chat (`cursor-agent:<slot>:<id>`): open it.
+     */
+    public var chatId: String
+    public var spaceId: String
+    public var run: CursorCloudRunInfo?
+    public var synced: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, agentId: String, name: String?, url: String?, 
+        /**
+         * The agent's chat (`cursor-agent:<slot>:<id>`): open it.
+         */chatId: String, spaceId: String, run: CursorCloudRunInfo?, synced: Bool) {
+        self.slotId = slotId
+        self.agentId = agentId
+        self.name = name
+        self.url = url
+        self.chatId = chatId
+        self.spaceId = spaceId
+        self.run = run
+        self.synced = synced
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudCreatedAgentInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudCreatedAgentInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudCreatedAgentInfo {
+        return
+            try CursorCloudCreatedAgentInfo(
+                slotId: FfiConverterString.read(from: &buf), 
+                agentId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                url: FfiConverterOptionString.read(from: &buf), 
+                chatId: FfiConverterString.read(from: &buf), 
+                spaceId: FfiConverterString.read(from: &buf), 
+                run: FfiConverterOptionTypeCursorCloudRunInfo.read(from: &buf), 
+                synced: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudCreatedAgentInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterString.write(value.agentId, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.url, into: &buf)
+        FfiConverterString.write(value.chatId, into: &buf)
+        FfiConverterString.write(value.spaceId, into: &buf)
+        FfiConverterOptionTypeCursorCloudRunInfo.write(value.run, into: &buf)
+        FfiConverterBool.write(value.synced, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreatedAgentInfo_lift(_ buf: RustBuffer) throws -> CursorCloudCreatedAgentInfo {
+    return try FfiConverterTypeCursorCloudCreatedAgentInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreatedAgentInfo_lower(_ value: CursorCloudCreatedAgentInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudCreatedAgentInfo.lower(value)
+}
+
+
+public struct CursorCloudCreatedBotInfo: Equatable, Hashable {
+    public var bot: CursorCloudBotInfo
+    /**
+     * `false` when the session already existed.
+     */
+    public var created: Bool
+    /**
+     * The row reached the registry already (else the next sync brings it).
+     */
+    public var synced: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(bot: CursorCloudBotInfo, 
+        /**
+         * `false` when the session already existed.
+         */created: Bool, 
+        /**
+         * The row reached the registry already (else the next sync brings it).
+         */synced: Bool) {
+        self.bot = bot
+        self.created = created
+        self.synced = synced
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudCreatedBotInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudCreatedBotInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudCreatedBotInfo {
+        return
+            try CursorCloudCreatedBotInfo(
+                bot: FfiConverterTypeCursorCloudBotInfo.read(from: &buf), 
+                created: FfiConverterBool.read(from: &buf), 
+                synced: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudCreatedBotInfo, into buf: inout [UInt8]) {
+        FfiConverterTypeCursorCloudBotInfo.write(value.bot, into: &buf)
+        FfiConverterBool.write(value.created, into: &buf)
+        FfiConverterBool.write(value.synced, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreatedBotInfo_lift(_ buf: RustBuffer) throws -> CursorCloudCreatedBotInfo {
+    return try FfiConverterTypeCursorCloudCreatedBotInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreatedBotInfo_lower(_ value: CursorCloudCreatedBotInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudCreatedBotInfo.lower(value)
+}
+
+
+public struct CursorCloudCreatedProjectInfo: Equatable, Hashable {
+    public var slotId: String
+    public var projectId: String
+    public var name: String?
+    public var url: String?
+    /**
+     * The project's space (`cursor-proj:<slot>:<id>`).
+     */
+    public var spaceId: String
+    /**
+     * The coordinator's chat (`cursor-agent:…`), when it has one: open it.
+     */
+    public var coordinatorChatId: String?
+    public var run: CursorCloudRunInfo?
+    /**
+     * The rows reached the registry already (else the next sync brings them).
+     */
+    public var synced: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, projectId: String, name: String?, url: String?, 
+        /**
+         * The project's space (`cursor-proj:<slot>:<id>`).
+         */spaceId: String, 
+        /**
+         * The coordinator's chat (`cursor-agent:…`), when it has one: open it.
+         */coordinatorChatId: String?, run: CursorCloudRunInfo?, 
+        /**
+         * The rows reached the registry already (else the next sync brings them).
+         */synced: Bool) {
+        self.slotId = slotId
+        self.projectId = projectId
+        self.name = name
+        self.url = url
+        self.spaceId = spaceId
+        self.coordinatorChatId = coordinatorChatId
+        self.run = run
+        self.synced = synced
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudCreatedProjectInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudCreatedProjectInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudCreatedProjectInfo {
+        return
+            try CursorCloudCreatedProjectInfo(
+                slotId: FfiConverterString.read(from: &buf), 
+                projectId: FfiConverterString.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                url: FfiConverterOptionString.read(from: &buf), 
+                spaceId: FfiConverterString.read(from: &buf), 
+                coordinatorChatId: FfiConverterOptionString.read(from: &buf), 
+                run: FfiConverterOptionTypeCursorCloudRunInfo.read(from: &buf), 
+                synced: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudCreatedProjectInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterString.write(value.projectId, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterOptionString.write(value.url, into: &buf)
+        FfiConverterString.write(value.spaceId, into: &buf)
+        FfiConverterOptionString.write(value.coordinatorChatId, into: &buf)
+        FfiConverterOptionTypeCursorCloudRunInfo.write(value.run, into: &buf)
+        FfiConverterBool.write(value.synced, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreatedProjectInfo_lift(_ buf: RustBuffer) throws -> CursorCloudCreatedProjectInfo {
+    return try FfiConverterTypeCursorCloudCreatedProjectInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudCreatedProjectInfo_lower(_ value: CursorCloudCreatedProjectInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudCreatedProjectInfo.lower(value)
+}
+
+
+/**
+ * An environment's id and name; whatever else Cursor sent is `details_json`.
+ */
+public struct CursorCloudEnvironmentInfo: Equatable, Hashable {
+    public var id: String
+    public var name: String?
+    /**
+     * The environment's other fields, a JSON object.
+     */
+    public var detailsJson: String
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, name: String?, 
+        /**
+         * The environment's other fields, a JSON object.
+         */detailsJson: String) {
+        self.id = id
+        self.name = name
+        self.detailsJson = detailsJson
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudEnvironmentInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudEnvironmentInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudEnvironmentInfo {
+        return
+            try CursorCloudEnvironmentInfo(
+                id: FfiConverterString.read(from: &buf), 
+                name: FfiConverterOptionString.read(from: &buf), 
+                detailsJson: FfiConverterString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudEnvironmentInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterOptionString.write(value.name, into: &buf)
+        FfiConverterString.write(value.detailsJson, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudEnvironmentInfo_lift(_ buf: RustBuffer) throws -> CursorCloudEnvironmentInfo {
+    return try FfiConverterTypeCursorCloudEnvironmentInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudEnvironmentInfo_lower(_ value: CursorCloudEnvironmentInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudEnvironmentInfo.lower(value)
+}
+
+
+public struct CursorCloudModelInfo: Equatable, Hashable {
+    public var id: String
+    public var displayName: String
+    public var description: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, displayName: String, description: String?) {
+        self.id = id
+        self.displayName = displayName
+        self.description = description
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudModelInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudModelInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudModelInfo {
+        return
+            try CursorCloudModelInfo(
+                id: FfiConverterString.read(from: &buf), 
+                displayName: FfiConverterString.read(from: &buf), 
+                description: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudModelInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.displayName, into: &buf)
+        FfiConverterOptionString.write(value.description, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudModelInfo_lift(_ buf: RustBuffer) throws -> CursorCloudModelInfo {
+    return try FfiConverterTypeCursorCloudModelInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudModelInfo_lower(_ value: CursorCloudModelInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudModelInfo.lower(value)
+}
+
+
+public struct CursorCloudRemovedInfo: Equatable, Hashable {
+    public var removed: Bool
+    /**
+     * Registry tombstones the edge still owes (its next sync retries them).
+     */
+    public var tombstonesPending: UInt32
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(removed: Bool, 
+        /**
+         * Registry tombstones the edge still owes (its next sync retries them).
+         */tombstonesPending: UInt32) {
+        self.removed = removed
+        self.tombstonesPending = tombstonesPending
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudRemovedInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudRemovedInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudRemovedInfo {
+        return
+            try CursorCloudRemovedInfo(
+                removed: FfiConverterBool.read(from: &buf), 
+                tombstonesPending: FfiConverterUInt32.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudRemovedInfo, into buf: inout [UInt8]) {
+        FfiConverterBool.write(value.removed, into: &buf)
+        FfiConverterUInt32.write(value.tombstonesPending, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudRemovedInfo_lift(_ buf: RustBuffer) throws -> CursorCloudRemovedInfo {
+    return try FfiConverterTypeCursorCloudRemovedInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudRemovedInfo_lower(_ value: CursorCloudRemovedInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudRemovedInfo.lower(value)
+}
+
+
+public struct CursorCloudRunInfo: Equatable, Hashable {
+    public var id: String
+    public var status: String
+    public var active: Bool
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(id: String, status: String, active: Bool) {
+        self.id = id
+        self.status = status
+        self.active = active
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudRunInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudRunInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudRunInfo {
+        return
+            try CursorCloudRunInfo(
+                id: FfiConverterString.read(from: &buf), 
+                status: FfiConverterString.read(from: &buf), 
+                active: FfiConverterBool.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudRunInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.id, into: &buf)
+        FfiConverterString.write(value.status, into: &buf)
+        FfiConverterBool.write(value.active, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudRunInfo_lift(_ buf: RustBuffer) throws -> CursorCloudRunInfo {
+    return try FfiConverterTypeCursorCloudRunInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudRunInfo_lower(_ value: CursorCloudRunInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudRunInfo.lower(value)
+}
+
+
+public struct CursorCloudSlotEnvironments: Equatable, Hashable {
+    public var slotId: String
+    public var label: String?
+    public var email: String?
+    public var environments: [CursorCloudEnvironmentInfo]
+    public var stale: Bool
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, label: String?, email: String?, environments: [CursorCloudEnvironmentInfo], stale: Bool, error: String?) {
+        self.slotId = slotId
+        self.label = label
+        self.email = email
+        self.environments = environments
+        self.stale = stale
+        self.error = error
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudSlotEnvironments: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudSlotEnvironments: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudSlotEnvironments {
+        return
+            try CursorCloudSlotEnvironments(
+                slotId: FfiConverterString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf), 
+                email: FfiConverterOptionString.read(from: &buf), 
+                environments: FfiConverterSequenceTypeCursorCloudEnvironmentInfo.read(from: &buf), 
+                stale: FfiConverterBool.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudSlotEnvironments, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+        FfiConverterOptionString.write(value.email, into: &buf)
+        FfiConverterSequenceTypeCursorCloudEnvironmentInfo.write(value.environments, into: &buf)
+        FfiConverterBool.write(value.stale, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudSlotEnvironments_lift(_ buf: RustBuffer) throws -> CursorCloudSlotEnvironments {
+    return try FfiConverterTypeCursorCloudSlotEnvironments.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudSlotEnvironments_lower(_ value: CursorCloudSlotEnvironments) -> RustBuffer {
+    return FfiConverterTypeCursorCloudSlotEnvironments.lower(value)
+}
+
+
+/**
+ * One account's catalog (models or environments).
+ */
+public struct CursorCloudSlotModels: Equatable, Hashable {
+    public var slotId: String
+    public var label: String?
+    public var email: String?
+    public var models: [CursorCloudModelInfo]
+    /**
+     * A cached copy: Cursor could not be reached.
+     */
+    public var stale: Bool
+    public var error: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, label: String?, email: String?, models: [CursorCloudModelInfo], 
+        /**
+         * A cached copy: Cursor could not be reached.
+         */stale: Bool, error: String?) {
+        self.slotId = slotId
+        self.label = label
+        self.email = email
+        self.models = models
+        self.stale = stale
+        self.error = error
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudSlotModels: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudSlotModels: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudSlotModels {
+        return
+            try CursorCloudSlotModels(
+                slotId: FfiConverterString.read(from: &buf), 
+                label: FfiConverterOptionString.read(from: &buf), 
+                email: FfiConverterOptionString.read(from: &buf), 
+                models: FfiConverterSequenceTypeCursorCloudModelInfo.read(from: &buf), 
+                stale: FfiConverterBool.read(from: &buf), 
+                error: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudSlotModels, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterOptionString.write(value.label, into: &buf)
+        FfiConverterOptionString.write(value.email, into: &buf)
+        FfiConverterSequenceTypeCursorCloudModelInfo.write(value.models, into: &buf)
+        FfiConverterBool.write(value.stale, into: &buf)
+        FfiConverterOptionString.write(value.error, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudSlotModels_lift(_ buf: RustBuffer) throws -> CursorCloudSlotModels {
+    return try FfiConverterTypeCursorCloudSlotModels.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudSlotModels_lower(_ value: CursorCloudSlotModels) -> RustBuffer {
+    return FfiConverterTypeCursorCloudSlotModels.lower(value)
+}
+
+
+/**
+ * One slot's sync: what Cursor holds, and what changed in the registry.
+ */
+public struct CursorCloudSyncResultInfo: Equatable, Hashable {
+    public var slotId: String
+    public var projects: UInt32
+    public var agents: UInt32
+    public var bots: UInt32
+    public var upserted: UInt32
+    public var deleted: UInt32
+    /**
+     * Set when the sync failed.
+     */
+    public var errorCode: String?
+    public var errorMessage: String?
+
+    // Default memberwise initializers are never public by default, so we
+    // declare one manually.
+    public init(slotId: String, projects: UInt32, agents: UInt32, bots: UInt32, upserted: UInt32, deleted: UInt32, 
+        /**
+         * Set when the sync failed.
+         */errorCode: String?, errorMessage: String?) {
+        self.slotId = slotId
+        self.projects = projects
+        self.agents = agents
+        self.bots = bots
+        self.upserted = upserted
+        self.deleted = deleted
+        self.errorCode = errorCode
+        self.errorMessage = errorMessage
+    }
+
+    
+
+    
+}
+
+#if compiler(>=6)
+extension CursorCloudSyncResultInfo: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeCursorCloudSyncResultInfo: FfiConverterRustBuffer {
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> CursorCloudSyncResultInfo {
+        return
+            try CursorCloudSyncResultInfo(
+                slotId: FfiConverterString.read(from: &buf), 
+                projects: FfiConverterUInt32.read(from: &buf), 
+                agents: FfiConverterUInt32.read(from: &buf), 
+                bots: FfiConverterUInt32.read(from: &buf), 
+                upserted: FfiConverterUInt32.read(from: &buf), 
+                deleted: FfiConverterUInt32.read(from: &buf), 
+                errorCode: FfiConverterOptionString.read(from: &buf), 
+                errorMessage: FfiConverterOptionString.read(from: &buf)
+        )
+    }
+
+    public static func write(_ value: CursorCloudSyncResultInfo, into buf: inout [UInt8]) {
+        FfiConverterString.write(value.slotId, into: &buf)
+        FfiConverterUInt32.write(value.projects, into: &buf)
+        FfiConverterUInt32.write(value.agents, into: &buf)
+        FfiConverterUInt32.write(value.bots, into: &buf)
+        FfiConverterUInt32.write(value.upserted, into: &buf)
+        FfiConverterUInt32.write(value.deleted, into: &buf)
+        FfiConverterOptionString.write(value.errorCode, into: &buf)
+        FfiConverterOptionString.write(value.errorMessage, into: &buf)
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudSyncResultInfo_lift(_ buf: RustBuffer) throws -> CursorCloudSyncResultInfo {
+    return try FfiConverterTypeCursorCloudSyncResultInfo.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeCursorCloudSyncResultInfo_lower(_ value: CursorCloudSyncResultInfo) -> RustBuffer {
+    return FfiConverterTypeCursorCloudSyncResultInfo.lower(value)
 }
 
 
@@ -15398,6 +17195,12 @@ public struct ProjectSummary: Equatable, Hashable {
     public var githubRepo: String?
     public var gitDetected: Bool
     public var createdAtMs: Int64
+    /**
+     * `cursor-cloud` on a Cursor project or an account's inbox.
+     */
+    public var provider: String?
+    public var cursorUrl: String?
+    public var isCursorCloud: Bool
     public var groupKey: String
     public var groupName: String
     public var indicator: ChatIndicator
@@ -15406,7 +17209,10 @@ public struct ProjectSummary: Equatable, Hashable {
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
-    public init(id: String, name: String, path: String, colorIndex: UInt32, deviceId: String, deviceName: String?, deviceOnline: Bool, isCloud: Bool, githubRepo: String?, gitDetected: Bool, createdAtMs: Int64, groupKey: String, groupName: String, indicator: ChatIndicator, unseenCount: UInt32, sessionIds: [String]) {
+    public init(id: String, name: String, path: String, colorIndex: UInt32, deviceId: String, deviceName: String?, deviceOnline: Bool, isCloud: Bool, githubRepo: String?, gitDetected: Bool, createdAtMs: Int64, 
+        /**
+         * `cursor-cloud` on a Cursor project or an account's inbox.
+         */provider: String?, cursorUrl: String?, isCursorCloud: Bool, groupKey: String, groupName: String, indicator: ChatIndicator, unseenCount: UInt32, sessionIds: [String]) {
         self.id = id
         self.name = name
         self.path = path
@@ -15418,6 +17224,9 @@ public struct ProjectSummary: Equatable, Hashable {
         self.githubRepo = githubRepo
         self.gitDetected = gitDetected
         self.createdAtMs = createdAtMs
+        self.provider = provider
+        self.cursorUrl = cursorUrl
+        self.isCursorCloud = isCursorCloud
         self.groupKey = groupKey
         self.groupName = groupName
         self.indicator = indicator
@@ -15452,6 +17261,9 @@ public struct FfiConverterTypeProjectSummary: FfiConverterRustBuffer {
                 githubRepo: FfiConverterOptionString.read(from: &buf), 
                 gitDetected: FfiConverterBool.read(from: &buf), 
                 createdAtMs: FfiConverterInt64.read(from: &buf), 
+                provider: FfiConverterOptionString.read(from: &buf), 
+                cursorUrl: FfiConverterOptionString.read(from: &buf), 
+                isCursorCloud: FfiConverterBool.read(from: &buf), 
                 groupKey: FfiConverterString.read(from: &buf), 
                 groupName: FfiConverterString.read(from: &buf), 
                 indicator: FfiConverterTypeChatIndicator.read(from: &buf), 
@@ -15472,6 +17284,9 @@ public struct FfiConverterTypeProjectSummary: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.githubRepo, into: &buf)
         FfiConverterBool.write(value.gitDetected, into: &buf)
         FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterOptionString.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.cursorUrl, into: &buf)
+        FfiConverterBool.write(value.isCursorCloud, into: &buf)
         FfiConverterString.write(value.groupKey, into: &buf)
         FfiConverterString.write(value.groupName, into: &buf)
         FfiConverterTypeChatIndicator.write(value.indicator, into: &buf)
@@ -15515,6 +17330,19 @@ public struct ProjectView: Equatable, Hashable {
     public var gitDetected: Bool
     public var createdAtMs: Int64
     /**
+     * `cursor-cloud` on a Cursor project or an account's inbox of standalone
+     * agents; `None` on every ordinary project.
+     */
+    public var provider: String?
+    /**
+     * Cursor Cloud: the project's page on cursor.com.
+     */
+    public var cursorUrl: String?
+    /**
+     * A Cursor Cloud project (or inbox): the edge hosts it, no device does.
+     */
+    public var isCursorCloud: Bool
+    /**
      * Shared by every checkout of one repository, on any device.
      */
     public var groupKey: String
@@ -15542,6 +17370,16 @@ public struct ProjectView: Equatable, Hashable {
          * `owner/name`, when the project has a GitHub repository.
          */githubRepo: String?, gitDetected: Bool, createdAtMs: Int64, 
         /**
+         * `cursor-cloud` on a Cursor project or an account's inbox of standalone
+         * agents; `None` on every ordinary project.
+         */provider: String?, 
+        /**
+         * Cursor Cloud: the project's page on cursor.com.
+         */cursorUrl: String?, 
+        /**
+         * A Cursor Cloud project (or inbox): the edge hosts it, no device does.
+         */isCursorCloud: Bool, 
+        /**
          * Shared by every checkout of one repository, on any device.
          */groupKey: String, 
         /**
@@ -15564,6 +17402,9 @@ public struct ProjectView: Equatable, Hashable {
         self.githubRepo = githubRepo
         self.gitDetected = gitDetected
         self.createdAtMs = createdAtMs
+        self.provider = provider
+        self.cursorUrl = cursorUrl
+        self.isCursorCloud = isCursorCloud
         self.groupKey = groupKey
         self.groupName = groupName
         self.indicator = indicator
@@ -15598,6 +17439,9 @@ public struct FfiConverterTypeProjectView: FfiConverterRustBuffer {
                 githubRepo: FfiConverterOptionString.read(from: &buf), 
                 gitDetected: FfiConverterBool.read(from: &buf), 
                 createdAtMs: FfiConverterInt64.read(from: &buf), 
+                provider: FfiConverterOptionString.read(from: &buf), 
+                cursorUrl: FfiConverterOptionString.read(from: &buf), 
+                isCursorCloud: FfiConverterBool.read(from: &buf), 
                 groupKey: FfiConverterString.read(from: &buf), 
                 groupName: FfiConverterString.read(from: &buf), 
                 indicator: FfiConverterTypeChatIndicator.read(from: &buf), 
@@ -15618,6 +17462,9 @@ public struct FfiConverterTypeProjectView: FfiConverterRustBuffer {
         FfiConverterOptionString.write(value.githubRepo, into: &buf)
         FfiConverterBool.write(value.gitDetected, into: &buf)
         FfiConverterInt64.write(value.createdAtMs, into: &buf)
+        FfiConverterOptionString.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.cursorUrl, into: &buf)
+        FfiConverterBool.write(value.isCursorCloud, into: &buf)
         FfiConverterString.write(value.groupKey, into: &buf)
         FfiConverterString.write(value.groupName, into: &buf)
         FfiConverterTypeChatIndicator.write(value.indicator, into: &buf)
@@ -17310,6 +19157,20 @@ public struct SessionRow: Equatable, Hashable {
      * person may stop waiting (`CoreClient::stop_waiting`).
      */
     public var waitsOnProcess: Bool
+    /**
+     * `cursor-cloud` on a Cursor Cloud agent chat (`cursor-agent:*`); `None`
+     * on every ordinary session.
+     */
+    public var provider: String?
+    /**
+     * Cursor Cloud: the agent's page on cursor.com.
+     */
+    public var cursorUrl: String?
+    /**
+     * A Cursor Cloud agent: no host to dial, so host-only chrome (files,
+     * terminals, screen, worktrees) does not apply.
+     */
+    public var isCursorCloud: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -17379,7 +19240,18 @@ public struct SessionRow: Equatable, Hashable {
         /**
          * Waiting on a background process its agent said it waits on: the
          * person may stop waiting (`CoreClient::stop_waiting`).
-         */waitsOnProcess: Bool) {
+         */waitsOnProcess: Bool, 
+        /**
+         * `cursor-cloud` on a Cursor Cloud agent chat (`cursor-agent:*`); `None`
+         * on every ordinary session.
+         */provider: String?, 
+        /**
+         * Cursor Cloud: the agent's page on cursor.com.
+         */cursorUrl: String?, 
+        /**
+         * A Cursor Cloud agent: no host to dial, so host-only chrome (files,
+         * terminals, screen, worktrees) does not apply.
+         */isCursorCloud: Bool) {
         self.id = id
         self.revision = revision
         self.title = title
@@ -17419,6 +19291,9 @@ public struct SessionRow: Equatable, Hashable {
         self.sleepUntilMs = sleepUntilMs
         self.wokeAtMs = wokeAtMs
         self.waitsOnProcess = waitsOnProcess
+        self.provider = provider
+        self.cursorUrl = cursorUrl
+        self.isCursorCloud = isCursorCloud
     }
 
     
@@ -17475,7 +19350,10 @@ public struct FfiConverterTypeSessionRow: FfiConverterRustBuffer {
                 roomGen: FfiConverterUInt32.read(from: &buf), 
                 sleepUntilMs: FfiConverterOptionInt64.read(from: &buf), 
                 wokeAtMs: FfiConverterOptionInt64.read(from: &buf), 
-                waitsOnProcess: FfiConverterBool.read(from: &buf)
+                waitsOnProcess: FfiConverterBool.read(from: &buf), 
+                provider: FfiConverterOptionString.read(from: &buf), 
+                cursorUrl: FfiConverterOptionString.read(from: &buf), 
+                isCursorCloud: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -17519,6 +19397,9 @@ public struct FfiConverterTypeSessionRow: FfiConverterRustBuffer {
         FfiConverterOptionInt64.write(value.sleepUntilMs, into: &buf)
         FfiConverterOptionInt64.write(value.wokeAtMs, into: &buf)
         FfiConverterBool.write(value.waitsOnProcess, into: &buf)
+        FfiConverterOptionString.write(value.provider, into: &buf)
+        FfiConverterOptionString.write(value.cursorUrl, into: &buf)
+        FfiConverterBool.write(value.isCursorCloud, into: &buf)
     }
 }
 
@@ -20187,6 +22068,10 @@ public struct WorkspaceDelta: Equatable, Hashable {
     public var devices: [DeviceView]
     public var agents: [AgentRowView]
     /**
+     * Grok Bots mirrored from Cursor accounts, newest activity first.
+     */
+    public var bots: [BotRow]
+    /**
      * The front page's recent sessions grouped as Organize/Sort say.
      */
     public var groups: [SessionGroupIds]
@@ -20202,6 +22087,9 @@ public struct WorkspaceDelta: Equatable, Hashable {
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
     public init(revision: UInt64, computedAtMs: Int64, pinsReady: Bool, synced: Bool, front: FrontPageIds, projects: [ProjectSummary], projectless: [String], pullRequests: PullRequestIds, archived: [String], devices: [DeviceView], agents: [AgentRowView], 
+        /**
+         * Grok Bots mirrored from Cursor accounts, newest activity first.
+         */bots: [BotRow], 
         /**
          * The front page's recent sessions grouped as Organize/Sort say.
          */groups: [SessionGroupIds], 
@@ -20222,6 +22110,7 @@ public struct WorkspaceDelta: Equatable, Hashable {
         self.archived = archived
         self.devices = devices
         self.agents = agents
+        self.bots = bots
         self.groups = groups
         self.rows = rows
         self.full = full
@@ -20254,6 +22143,7 @@ public struct FfiConverterTypeWorkspaceDelta: FfiConverterRustBuffer {
                 archived: FfiConverterSequenceString.read(from: &buf), 
                 devices: FfiConverterSequenceTypeDeviceView.read(from: &buf), 
                 agents: FfiConverterSequenceTypeAgentRowView.read(from: &buf), 
+                bots: FfiConverterSequenceTypeBotRow.read(from: &buf), 
                 groups: FfiConverterSequenceTypeSessionGroupIds.read(from: &buf), 
                 rows: FfiConverterSequenceTypeSessionRow.read(from: &buf), 
                 full: FfiConverterBool.read(from: &buf)
@@ -20272,6 +22162,7 @@ public struct FfiConverterTypeWorkspaceDelta: FfiConverterRustBuffer {
         FfiConverterSequenceString.write(value.archived, into: &buf)
         FfiConverterSequenceTypeDeviceView.write(value.devices, into: &buf)
         FfiConverterSequenceTypeAgentRowView.write(value.agents, into: &buf)
+        FfiConverterSequenceTypeBotRow.write(value.bots, into: &buf)
         FfiConverterSequenceTypeSessionGroupIds.write(value.groups, into: &buf)
         FfiConverterSequenceTypeSessionRow.write(value.rows, into: &buf)
         FfiConverterBool.write(value.full, into: &buf)
@@ -20325,6 +22216,10 @@ public struct WorkspaceSnapshot: Equatable, Hashable {
      * none of the session lists above.
      */
     public var agents: [AgentRowView]
+    /**
+     * Grok Bots mirrored from Cursor accounts, newest activity first.
+     */
+    public var bots: [BotRow]
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -20344,7 +22239,10 @@ public struct WorkspaceSnapshot: Equatable, Hashable {
         /**
          * Non-archived Agents, oldest first. Their coordinator chats are in
          * none of the session lists above.
-         */agents: [AgentRowView]) {
+         */agents: [AgentRowView], 
+        /**
+         * Grok Bots mirrored from Cursor accounts, newest activity first.
+         */bots: [BotRow]) {
         self.revision = revision
         self.computedAtMs = computedAtMs
         self.pinsReady = pinsReady
@@ -20356,6 +22254,7 @@ public struct WorkspaceSnapshot: Equatable, Hashable {
         self.archived = archived
         self.devices = devices
         self.agents = agents
+        self.bots = bots
     }
 
     
@@ -20384,7 +22283,8 @@ public struct FfiConverterTypeWorkspaceSnapshot: FfiConverterRustBuffer {
                 pullRequests: FfiConverterTypePullRequestGroups.read(from: &buf), 
                 archived: FfiConverterSequenceTypeSessionRow.read(from: &buf), 
                 devices: FfiConverterSequenceTypeDeviceView.read(from: &buf), 
-                agents: FfiConverterSequenceTypeAgentRowView.read(from: &buf)
+                agents: FfiConverterSequenceTypeAgentRowView.read(from: &buf), 
+                bots: FfiConverterSequenceTypeBotRow.read(from: &buf)
         )
     }
 
@@ -20400,6 +22300,7 @@ public struct FfiConverterTypeWorkspaceSnapshot: FfiConverterRustBuffer {
         FfiConverterSequenceTypeSessionRow.write(value.archived, into: &buf)
         FfiConverterSequenceTypeDeviceView.write(value.devices, into: &buf)
         FfiConverterSequenceTypeAgentRowView.write(value.agents, into: &buf)
+        FfiConverterSequenceTypeBotRow.write(value.bots, into: &buf)
     }
 }
 
@@ -26573,6 +28474,54 @@ fileprivate struct FfiConverterOptionTypeContextUsage: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeCursorCloudRunInfo: FfiConverterRustBuffer {
+    typealias SwiftType = CursorCloudRunInfo?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCursorCloudRunInfo.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCursorCloudRunInfo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterOptionTypeCursorCloudSyncResultInfo: FfiConverterRustBuffer {
+    typealias SwiftType = CursorCloudSyncResultInfo?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeCursorCloudSyncResultInfo.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeCursorCloudSyncResultInfo.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeFirstUnread: FfiConverterRustBuffer {
     typealias SwiftType = FirstUnread?
 
@@ -27542,6 +29491,31 @@ fileprivate struct FfiConverterSequenceTypeBillingPlanInfo: FfiConverterRustBuff
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterSequenceTypeBotRow: FfiConverterRustBuffer {
+    typealias SwiftType = [BotRow]
+
+    public static func write(_ value: [BotRow], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeBotRow.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [BotRow] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [BotRow]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeBotRow.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterSequenceTypeBoxPrim: FfiConverterRustBuffer {
     typealias SwiftType = [BoxPrim]
 
@@ -27684,6 +29658,181 @@ fileprivate struct FfiConverterSequenceTypeCodeSpan: FfiConverterRustBuffer {
         seq.reserveCapacity(Int(len))
         for _ in 0 ..< len {
             seq.append(try FfiConverterTypeCodeSpan.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudAccountInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudAccountInfo]
+
+    public static func write(_ value: [CursorCloudAccountInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudAccountInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudAccountInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudAccountInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudAccountInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudBotInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudBotInfo]
+
+    public static func write(_ value: [CursorCloudBotInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudBotInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudBotInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudBotInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudBotInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudEnvironmentInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudEnvironmentInfo]
+
+    public static func write(_ value: [CursorCloudEnvironmentInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudEnvironmentInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudEnvironmentInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudEnvironmentInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudEnvironmentInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudModelInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudModelInfo]
+
+    public static func write(_ value: [CursorCloudModelInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudModelInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudModelInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudModelInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudModelInfo.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudSlotEnvironments: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudSlotEnvironments]
+
+    public static func write(_ value: [CursorCloudSlotEnvironments], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudSlotEnvironments.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudSlotEnvironments] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudSlotEnvironments]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudSlotEnvironments.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudSlotModels: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudSlotModels]
+
+    public static func write(_ value: [CursorCloudSlotModels], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudSlotModels.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudSlotModels] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudSlotModels]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudSlotModels.read(from: &buf))
+        }
+        return seq
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+fileprivate struct FfiConverterSequenceTypeCursorCloudSyncResultInfo: FfiConverterRustBuffer {
+    typealias SwiftType = [CursorCloudSyncResultInfo]
+
+    public static func write(_ value: [CursorCloudSyncResultInfo], into buf: inout [UInt8]) {
+        let len = Int32(value.count)
+        writeInt(&buf, len)
+        for item in value {
+            FfiConverterTypeCursorCloudSyncResultInfo.write(item, into: &buf)
+        }
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> [CursorCloudSyncResultInfo] {
+        let len: Int32 = try readInt(&buf)
+        var seq = [CursorCloudSyncResultInfo]()
+        seq.reserveCapacity(Int(len))
+        for _ in 0 ..< len {
+            seq.append(try FfiConverterTypeCursorCloudSyncResultInfo.read(from: &buf))
         }
         return seq
     }
@@ -29647,6 +31796,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_assign_section() != 63363) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_bots() != 34810) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zeron_mobile_checksum_method_coreclient_child_sessions() != 10159) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -29960,6 +32112,39 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat() != 15467) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_accounts() != 48141) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_add_account() != 42365) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_bots() != 63891) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_create_agent() != 15782) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_create_bot() != 1009) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_create_project() != 31748) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_delete_bot() != 62385) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_environments() != 64852) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_models() != 58604) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_remove_account() != 19132) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_sync() != 12897) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_coreclient_host_call_json() != 18402) {

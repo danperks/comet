@@ -9,6 +9,7 @@ final class CloudSettingsViewController: UIViewController, UICollectionViewDeleg
     private var collectionView: UICollectionView!
     private var dataSource: UICollectionViewDiffableDataSource<String, Row>!
     private var token: AnyObject?
+    private var cursorToken: AnyObject?
 
     struct Row: Hashable {
         let id: String
@@ -97,8 +98,24 @@ final class CloudSettingsViewController: UIViewController, UICollectionViewDeleg
                 : cv.dequeueConfiguredReusableSupplementary(using: footerReg, for: path)
         }
         token = cloud.observe { [weak self] in self?.reload() }
+        cursorToken = app.cursor.observe { [weak self] in self?.reload() }
+        app.cursor.refreshIfStale()
         reload()
         cloud.refresh()
+    }
+
+    /// What the Cursor Cloud row says: the accounts connected.
+    @MainActor private var cursorSummary: String {
+        let accounts = app.cursor.accounts
+        switch accounts.count {
+        case 0: return "Connect Cursor API keys for cloud agents and bots"
+        case 1: return accounts[0].displayName
+        default: return "\(accounts.count) accounts"
+        }
+    }
+
+    @MainActor private var cursorRow: Row {
+        Row(id: "cursorCloud", title: "Cursor Cloud", subtitle: cursorSummary, image: CloudUI.symbol("cursorarrow.rays"))
     }
 
     private func reload() {
@@ -107,6 +124,9 @@ final class CloudSettingsViewController: UIViewController, UICollectionViewDeleg
         guard cloud.info == nil || cloud.available else {
             s.appendSections(["status"])
             s.appendItems([Row(id: "unavailable", title: "Cloud isn't available", subtitle: cloud.error ?? "This account can't use Cloud yet.", image: CloudUI.symbol("cloud"), tint: Palette.secondary, accessory: nil, disclosure: false)])
+            // Cursor Cloud needs only the edge, not Zeron's Cloud.
+            s.appendSections(["Cursor"])
+            s.appendItems([cursorRow])
             dataSource.apply(s, animatingDifferences: false)
             return
         }
@@ -114,6 +134,8 @@ final class CloudSettingsViewController: UIViewController, UICollectionViewDeleg
             s.appendSections(["status"])
             s.appendItems([Row(id: problem.billing ? "status:billing" : "status", title: problem.title, subtitle: problem.detail, image: CloudUI.symbol("exclamationmark.triangle"), tint: Palette.warning, accessory: problem.billing ? "Add credits" : nil, disclosure: problem.billing)])
         }
+        s.appendSections(["Cursor"])
+        s.appendItems([cursorRow])
         s.appendSections(["GitHub"])
         s.appendItems([Row(
             id: "github",
@@ -153,6 +175,8 @@ final class CloudSettingsViewController: UIViewController, UICollectionViewDeleg
             } else {
                 present(GitHubConnectViewController.sheet(app: app), animated: true)
             }
+        case "cursorCloud":
+            navigationController?.pushViewController(CursorCloudSettingsViewController(app: app), animated: true)
         case "status:billing":
             navigationController?.pushViewController(BillingViewController(app: app), animated: true)
         case "repos:choose":
