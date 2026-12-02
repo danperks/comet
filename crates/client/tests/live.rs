@@ -62,6 +62,7 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         github_repo: None,
         icon: None,
         created_at: now,
+        ..Default::default()
     };
     let chat = Chat {
         id: CHAT.into(),
@@ -102,6 +103,7 @@ fn host_rows(now: chrono::DateTime<Utc>) -> (Device, Space, Chat) {
         parent_chat_id: None,
         child_kind: None,
         sleep: None,
+        ..Default::default()
     };
     (device, space, chat)
 }

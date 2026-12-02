@@ -19,7 +19,7 @@ use zeron_doc::WorkspaceState;
 use zeron_proto::agents::AgentRow;
 use zeron_proto::view::{attention_rank, display_status, project_key, representative_space};
 use zeron_proto::{
-    ChangeRequestState, ChangeRequestSummary, Chat, ChatIndicator, CheckoutChangeRequestStatus,
+    Bot, ChangeRequestState, ChangeRequestSummary, Chat, ChatIndicator, CheckoutChangeRequestStatus,
     Device, Session, SidebarPreferences, SleepState, Space, WaitingKind,
 };
 
@@ -358,6 +358,8 @@ pub struct WorkspaceSnapshot {
     pub devices: Vec<DeviceView>,
     /// Non-archived Agents, oldest first.
     pub agents: Vec<Arc<AgentView>>,
+    /// Grok Bots mirrored from Cursor accounts, newest activity first.
+    pub bots: Vec<Bot>,
     /// Cloud's per-session machines: never listed, but a chat hosted on one
     /// still needs its version and capabilities.
     cloud_machines: Vec<DeviceView>,
@@ -596,6 +598,8 @@ pub(crate) fn device_online(
     now_ms: i64,
 ) -> bool {
     device_id == self_device_id
+        // A Cursor account is not a machine that checks in: the edge hosts it.
+        || zeron_proto::cursor_cloud::is_cursor_cloud_device(device_id)
         || presence
             .get(device_id)
             .is_some_and(|at| now_ms - at < PRESENCE_FRESH_MS)
@@ -1118,6 +1122,9 @@ pub(crate) fn derive(
         },
     );
 
+    let mut bots = state.bots.clone();
+    bots.sort_by(|a, b| b.updated_at.cmp(&a.updated_at).then_with(|| a.id.cmp(&b.id)));
+
     let mut snapshot = WorkspaceSnapshot {
         revision: 0,
         computed_at_ms: now_ms,
@@ -1134,6 +1141,7 @@ pub(crate) fn derive(
         archived,
         devices,
         agents,
+        bots,
         cloud_machines,
         sessions: rows,
         children,
@@ -1194,6 +1202,9 @@ fn snapshot_hash(s: &WorkspaceSnapshot) -> u64 {
         agent.status.hash(&mut h);
         serde_json::to_string(&agent.row).ok().hash(&mut h);
         ids(&mut h, &agent.workers);
+    }
+    for bot in &s.bots {
+        serde_json::to_string(bot).ok().hash(&mut h);
     }
     // Order-independent over the map: a per-entry hash folded with a
     // commutative sum, so a 2 000-row workspace costs no sort per derive.
@@ -1302,6 +1313,7 @@ mod tests {
                 github_repo: None,
                 created_at: ts(0),
                 icon: None,
+                ..Default::default()
             })
             .unwrap();
             let mut state = doc.read_all().unwrap();
@@ -1342,6 +1354,7 @@ mod tests {
                             room_gen: None,
                             child_kind: None,
                             sleep: None,
+                            ..Default::default()
                         })
                         .unwrap(),
                     2 => {
@@ -1633,6 +1646,7 @@ mod tests {
                 session("work", "mini", SessionStatus::Working, None),
             ],
             spaces: Vec::new(),
+            bots: Vec::new(),
         };
         let derive = |state: &WorkspaceState| {
             super::derive(

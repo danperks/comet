@@ -323,6 +323,7 @@ fn chat(id: &str, device_id: &str) -> Chat {
         last_seen_at: None,
         room_gen: None,
         sleep: None,
+        ..Default::default()
     }
 }
 
@@ -339,6 +340,7 @@ fn space(id: &str, device_id: &str, path: &str) -> Space {
         github_repo: None,
         icon: None,
         created_at: ts(1_500),
+        ..Default::default()
     }
 }
 
@@ -2461,6 +2463,7 @@ fn multi_op_batches_keep_their_ops_in_place() {
         spaces: vec![space("space-1", "dev-a", "/p")],
         chats: vec![chat("chat-1", "dev-a")],
         sessions: vec![],
+        bots: vec![],
     };
     doc.seed_from_workspace(&state).unwrap();
     let seed = doc.pending[0].clone();

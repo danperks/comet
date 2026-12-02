@@ -42,12 +42,15 @@ pub const KIND_SPACES: &str = "spaces";
 pub const KIND_CHATS: &str = "chats";
 pub const KIND_SESSIONS: &str = "sessions";
 pub const KIND_PREFERENCES: &str = "preferences";
+/// Grok Bots mirrored from Cursor accounts (written by the edge only).
+pub const KIND_BOTS: &str = "bots";
 
 /// Readiness only; membership and order live on individual pins.
 pub const SIDEBAR_PINS_STATE_ID: &str = "sidebarPins";
 pub const KIND_SIDEBAR_PINS: &str = "sidebarPins";
 mod agent_notify;
 mod agents;
+mod bots;
 pub use agents::{AgentNameRepair, AgentStateRepair, KIND_AGENTS, agent_state_for_coordinator};
 mod chat_workspace;
 /// A repository's name and icon, shared by its copies; see `repository_looks`.
@@ -1755,6 +1758,21 @@ impl RegistryDoc {
         if let Some(icon) = &space.icon {
             set.insert("icon".into(), json!(icon));
         }
+        // (Cursor Cloud's stamps, which only the edge sets: carried through
+        // when present, never written as clears.)
+        for (field, value) in [
+            ("provider", &space.provider),
+            ("cursorAccountSlot", &space.cursor_account_slot),
+            ("cursorAccountEmail", &space.cursor_account_email),
+            ("cursorProjectId", &space.cursor_project_id),
+            ("cursorCoordinatorAgentId", &space.cursor_coordinator_agent_id),
+            ("cursorUrl", &space.cursor_url),
+            ("cursorStatus", &space.cursor_status),
+        ] {
+            if let Some(value) = value {
+                set.insert(field.into(), json!(value));
+            }
+        }
         self.write(KIND_SPACES, &space.id.clone(), OpKind::Upsert, set);
         Ok(())
     }
@@ -1938,6 +1956,22 @@ impl RegistryDoc {
             ("parentChatId", opt_str(chat.parent_chat_id.as_deref())),
             ("childKind", opt_str(chat.child_kind.map(zeron_proto::ChildKind::as_str))),
         ]);
+        let mut set = set;
+        // (Cursor Cloud's stamps, which only the edge sets: carried through
+        // when present, never written as clears.)
+        for (field, value) in [
+            ("provider", &chat.provider),
+            ("cursorAccountSlot", &chat.cursor_account_slot),
+            ("cursorAgentId", &chat.cursor_agent_id),
+            ("cursorProjectId", &chat.cursor_project_id),
+            ("cursorRole", &chat.cursor_role),
+            ("cursorStatus", &chat.cursor_status),
+            ("cursorUrl", &chat.cursor_url),
+        ] {
+            if let Some(value) = value {
+                set.insert(field.into(), json!(value));
+            }
+        }
         self.write(KIND_CHATS, &chat.id.clone(), OpKind::Upsert, set);
         Ok(())
     }
@@ -2512,6 +2546,7 @@ impl RegistryDoc {
             spaces: self.read_spaces()?,
             chats: self.read_chats()?,
             sessions: self.read_sessions()?,
+            bots: self.bots(),
         })
     }
 
@@ -2553,6 +2588,9 @@ impl RegistryDoc {
                 |s| s.chat_id.as_str(),
                 self.session(id)?,
             );
+        }
+        for id in changes.ids(KIND_BOTS) {
+            put(&mut state.bots, id, |b| b.id.as_str(), self.bot(id));
         }
         Ok(())
     }

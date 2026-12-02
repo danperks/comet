@@ -87,6 +87,7 @@ fn chat_row(id: &str, generation: u32, has_messages: bool) -> Chat {
         parent_chat_id: None,
         child_kind: None,
         sleep: None,
+        ..Default::default()
     }
 }
 
@@ -116,6 +117,7 @@ impl Registry {
                 github_repo: None,
                 icon: None,
                 created_at: now,
+                ..Default::default()
             })
             .unwrap();
             for chat in chats {

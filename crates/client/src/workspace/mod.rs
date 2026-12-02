@@ -187,6 +187,7 @@ impl WorkspaceStore {
                         spaces: vec![],
                         chats: vec![],
                         sessions: vec![],
+                        bots: vec![],
                     }
                 })),
                 prefs: doc.sidebar_preferences(),
@@ -209,6 +210,11 @@ impl WorkspaceStore {
                 .cloned()
         };
         find().or_else(|| self.warm_chats(&[chat_id.to_owned()]).then(find).flatten())
+    }
+
+    /// A Grok Bot row (`cursor-bot:<slot>:<sessionId>`).
+    pub(crate) fn bot(&self, id: &str) -> Option<zeron_proto::Bot> {
+        self.state().0.bots.iter().find(|b| b.id == id).cloned()
     }
 
     /// Whether any chat is cold (its rows on disk only).
@@ -407,6 +413,7 @@ pub(crate) mod test_support {
             room_gen: None,
             child_kind: None,
             sleep: None,
+            ..Default::default()
         }
     }
 
@@ -573,6 +580,7 @@ mod tests {
             room_gen: None,
             child_kind: None,
             sleep: None,
+            ..Default::default()
         }
     }
 

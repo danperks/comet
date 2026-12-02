@@ -262,6 +262,9 @@ pub(crate) struct SessionCore {
     seen_before_view: Mutex<Option<Option<i64>>>,
     /// Last open/attach/detach (warm-set eviction order).
     touched_ms: std::sync::atomic::AtomicI64,
+    /// A Cursor agent or bot: its transcript comes from the edge's Cursor
+    /// routes, not from a room ([`crate::cursor_cloud::session`]).
+    cursor: std::sync::OnceLock<Arc<crate::cursor_cloud::session::CursorSession>>,
 }
 
 impl SessionCore {
@@ -271,6 +274,27 @@ impl SessionCore {
         doc: SessionDoc,
         persisted: crate::live::room::Persisted,
     ) -> Arc<Self> {
+        Self::build(chat_id, client, doc, persisted, false)
+    }
+
+    /// A session with no room, outbox or saved copy: its transcript is
+    /// written into this doc as the edge's Cursor routes answer.
+    pub(crate) fn new_virtual(
+        chat_id: &str,
+        client: &Arc<ClientInner>,
+        doc: SessionDoc,
+    ) -> Arc<Self> {
+        Self::build(chat_id, client, doc, Default::default(), true)
+    }
+
+    fn build(
+        chat_id: &str,
+        client: &Arc<ClientInner>,
+        doc: SessionDoc,
+        persisted: crate::live::room::Persisted,
+        local_only: bool,
+    ) -> Arc<Self> {
+        let live_backend = || client.live().filter(|_| !local_only);
         let doc = Arc::new(doc);
         let dirty = Arc::new(Mutex::new(Dirty::all()));
         let sink = dirty.clone();
@@ -284,13 +308,13 @@ impl SessionCore {
         let composer = Arc::new(empty_composer(chat_id));
         let refresh_wake = Arc::new(tokio::sync::Notify::new());
         let tasks = client.cancel.child_token();
-        let persister = client.live().map(|live| {
+        let persister = live_backend().map(|live| {
             let persister =
                 crate::live::room::Persister::new(&doc, live.store.clone(), chat_id, persisted);
             persister.start(tasks.clone());
             persister
         });
-        let outbox_pending = Arc::new(AtomicBool::new(client.live().is_some_and(|live| {
+        let outbox_pending = Arc::new(AtomicBool::new(live_backend().is_some_and(|live| {
             live.store
                 .has_pending_chat_updates(chat_id)
                 .unwrap_or(false)
@@ -300,8 +324,7 @@ impl SessionCore {
         // room (if one is open; otherwise the next one loads the outbox).
         // Journaling never waits for a socket: a write with no room open is
         // what makes one wanted.
-        let outbox = client
-            .live()
+        let outbox = live_backend()
             .zip(persister.as_ref())
             .map(|(live, persister)| {
                 let store = live.store.clone();
@@ -343,12 +366,10 @@ impl SessionCore {
                 tracker: Tracker::new(),
                 queue: Vec::new(),
                 commands: Vec::new(),
-                held: client
-                    .live()
+                held: live_backend()
                     .and_then(|live| live.store.held_sends_for(chat_id).ok())
                     .unwrap_or_default(),
-                kept: client
-                    .live()
+                kept: live_backend()
                     .map(|live| live.escorts.kept_for_chat(chat_id))
                     .unwrap_or_default()
                     .into_iter()
@@ -375,6 +396,7 @@ impl SessionCore {
             view_attached: AtomicBool::new(false),
             seen_before_view: Mutex::new(None),
             touched_ms: std::sync::atomic::AtomicI64::new(now_ms()),
+            cursor: std::sync::OnceLock::new(),
         });
         // Coalesced republish for remote imports (a backfill of N rows costs
         // ~one refresh per frame, not N).
@@ -618,6 +640,49 @@ impl SessionCore {
         Ok(result)
     }
 
+    /// A serialized doc write for a session that has no room: no outbox, no
+    /// registry persist, no delivery wake. Then an incremental refresh.
+    pub(crate) fn write_local<R>(
+        &self,
+        f: impl FnOnce(&SessionDoc) -> std::result::Result<R, zeron_doc::DocError>,
+    ) -> Result<R> {
+        let result = {
+            let _gate = lock(&self.write_gate);
+            f(&self.doc)?
+        };
+        self.refresh();
+        Ok(result)
+    }
+
+    /// The Cursor driver of a virtual session.
+    pub(crate) fn cursor(&self) -> Option<&Arc<crate::cursor_cloud::session::CursorSession>> {
+        self.cursor.get()
+    }
+
+    pub(crate) fn attach_cursor(&self, cursor: Arc<crate::cursor_cloud::session::CursorSession>) {
+        let _ = self.cursor.set(cursor);
+    }
+
+    /// A Cursor turn is running (the edge says so; nothing in the doc may yet).
+    pub(crate) fn cursor_running(&self) -> bool {
+        self.cursor.get().is_some_and(|cursor| cursor.running())
+    }
+
+    /// Tasks tied to this session's life.
+    pub(crate) fn child_token(&self) -> tokio_util::sync::CancellationToken {
+        self.tasks.child_token()
+    }
+
+    /// Whether a send would queue instead of deliver: a Cursor session needs
+    /// only the network (its edge calls are plain HTTP, no room or host).
+    fn degraded(&self, client: &Arc<ClientInner>) -> bool {
+        if self.cursor.get().is_some() {
+            return !client.network_online()
+                || client.connectivity().state == ConnectivityState::Offline;
+        }
+        client.chat_delivery_degraded(&self.chat_id)
+    }
+
     pub(crate) fn snapshot(&self) -> Arc<SessionSnapshot> {
         self.transcript_tx.borrow().clone()
     }
@@ -669,7 +734,8 @@ impl SessionCore {
         let Ok(client) = self.client() else { return };
         let dirty = std::mem::take(&mut *lock(&self.dirty));
         let now = now_ms();
-        let degraded = client.chat_delivery_degraded(&self.chat_id);
+        let degraded = self.degraded(&client);
+        let cursor_running = self.cursor_running();
         let workspace = client.workspace.snapshot();
         let (indicator_working, working_since_ms) = workspace
             .session(&self.chat_id)
@@ -745,7 +811,7 @@ impl SessionCore {
                 // Saved mid-turn and with no way to hear the rest, a streaming tail
                 // is only a copy of what was. "Writing…" with a clock running would
                 // read as stuck, for as long as the host stays away.
-                working: (indicator_working || streaming) && !degraded,
+                working: (indicator_working || streaming || cursor_running) && !degraded,
                 working_since_ms,
                 cloud_booting,
                 restored_at_ms,
@@ -790,12 +856,14 @@ impl SessionCore {
         let workspace = client.workspace.snapshot();
         let row = workspace.session(&self.chat_id).cloned();
         let snapshot = self.snapshot();
-        let degraded = client.chat_delivery_degraded(&self.chat_id);
+        let degraded = self.degraded(client);
+        let cursor_running = self.cursor_running();
         let room = client.room_state(&self.chat_id);
         let mut st = lock(&self.state);
         let host_id = row
             .as_ref()
             .map(|r| r.device_id.clone())
+            .or_else(|| self.cursor.get().map(|c| c.host_device_id().to_owned()))
             .unwrap_or_default();
         let device = workspace.device(&host_id);
         let capabilities =
@@ -807,19 +875,28 @@ impl SessionCore {
         let busy = matches!(
             host_indicator,
             ChatIndicator::Working | ChatIndicator::AwaitingInput
-        );
-        let turn_running = host_indicator == ChatIndicator::Working || snapshot.streaming;
+        ) || cursor_running;
+        let turn_running =
+            host_indicator == ChatIndicator::Working || snapshot.streaming || cursor_running;
         let transcript_load = self.transcript_load(client, &snapshot, row.as_deref(), device);
         let mut next = ComposerState {
             chat_id: self.chat_id.clone(),
             revision: 0,
             title: row
                 .as_ref()
-                .map_or_else(|| "New session".into(), |r| r.title.clone()),
+                .map(|r| r.title.clone())
+                .or_else(|| {
+                    self.cursor
+                        .get()
+                        .and_then(|cursor| cursor.title(&client.workspace))
+                })
+                .unwrap_or_else(|| "New session".into()),
             host: HostInfo {
                 device_id: host_id.clone(),
-                name: device.map(|d| d.name.clone()),
-                online: device.is_some_and(|d| d.online),
+                name: device
+                    .map(|d| d.name.clone())
+                    .or_else(|| self.cursor.get().map(|c| c.host_name(&client.workspace))),
+                online: device.is_some_and(|d| d.online) || self.cursor.get().is_some(),
                 capabilities,
             },
             live: LiveStatus {
@@ -871,6 +948,9 @@ impl SessionCore {
     ) -> TranscriptLoad {
         if client.is_demo() || !snapshot.entries.is_empty() {
             return TranscriptLoad::Ready;
+        }
+        if let Some(cursor) = self.cursor.get() {
+            return cursor.load(snapshot.hydrated, client.network_online());
         }
         let attached_at = self.attached_at_ms.load(Ordering::Acquire);
         let room = self.room();
@@ -1550,6 +1630,11 @@ impl SessionHandle {
         self.core
             .detached_ms
             .store(if attached { 0 } else { now_ms() }, Ordering::Release);
+        if attached && !was
+            && let Some(cursor) = self.core.cursor()
+        {
+            cursor.on_attach();
+        }
         if attached && !was {
             self.core.attached_at_ms.store(now_ms(), Ordering::Release);
             // On screen: open the room (closed while nobody looked), or
@@ -1643,6 +1728,16 @@ impl SessionHandle {
     /// `pending://` refs; their bytes are escorted to the host.
     pub fn send(&self, request: SendRequest) -> Result<SendOutcome> {
         let client = self.core.client()?;
+        if let Some(cursor) = self.core.cursor() {
+            let outcome = cursor.send(&client, request)?;
+            if let SendOutcome::Started { message_id } | SendOutcome::Steered { message_id } =
+                &outcome
+            {
+                let id = message_id.clone();
+                self.core.update_state(|st| st.last_submitted = Some(id));
+            }
+            return Ok(outcome);
+        }
         let chat = client
             .workspace
             .chat(&self.core.chat_id)
@@ -1878,6 +1973,9 @@ impl SessionHandle {
     /// Stop the live turn.
     pub fn interrupt(&self) -> Result<()> {
         let client = self.core.client()?;
+        if let Some(cursor) = self.core.cursor() {
+            return cursor.interrupt(&client);
+        }
         self.core.queue_command(
             &client.config.device_id,
             SessionCommandPayload::Interrupt {},

@@ -6,6 +6,7 @@ mod support;
 mod browser_proxy;
 mod cloud_attachments;
 mod companions;
+mod cursor_cloud;
 mod demo;
 mod host_bridge;
 mod live;

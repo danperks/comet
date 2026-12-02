@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use chrono::{TimeZone, Utc};
 use tokio_util::sync::CancellationToken;
-use zeron_doc::RegistryDoc;
+use zeron_doc::{RegistryDoc, SessionDoc};
 use zeron_proto::{Chat, ChatConfig, SidebarPinChange, SidebarSectionChange};
 
 use crate::attachments::{self, AttachmentCache};
@@ -146,6 +146,24 @@ impl ClientInner {
 
     pub(crate) fn session_core(&self, chat_id: &str) -> Option<Arc<SessionCore>> {
         lock(&self.sessions).get(chat_id).cloned()
+    }
+
+    /// What a Cursor Cloud chat or bot talks to on the edge, and the virtual
+    /// device that hosts it. `None` for every other session (and in demo,
+    /// which has no edge).
+    pub(crate) fn cursor_target(
+        &self,
+        chat_id: &str,
+    ) -> Option<(zeron_proto::cursor_cloud::CursorTarget, String)> {
+        if self.is_demo() {
+            return None;
+        }
+        if zeron_proto::cursor_cloud::parse_bot_id(chat_id).is_some() {
+            let bot = self.workspace.bot(chat_id)?;
+            return Some((bot.cursor_target(), bot.device_id));
+        }
+        let chat = self.workspace.chat(chat_id)?;
+        Some((chat.cursor_target()?, chat.device_id))
     }
 
     pub(crate) fn cores(&self) -> Vec<Arc<SessionCore>> {
@@ -618,7 +636,10 @@ impl ClientInner {
         let mut idle: Vec<(i64, String)> = sessions
             .values()
             .filter(|core| {
-                !core.view_attached() && !core.has_pending_sends() && !core.snapshot().streaming
+                !core.view_attached()
+                    && !core.has_pending_sends()
+                    && !core.snapshot().streaming
+                    && !core.cursor_running()
             })
             .map(|core| (core.touched_ms(), core.chat_id.clone()))
             .collect();
@@ -1101,6 +1122,7 @@ impl Client {
             parent_chat_id: None,
             child_kind: None,
             sleep: None,
+            ..Default::default()
         };
         let id = chat.id.clone();
         self.inner.registry_write(|doc| doc.upsert_chat(&chat))?;
@@ -1537,6 +1559,7 @@ impl Client {
             github_repo: None,
             icon: None,
             created_at: Utc::now(),
+            ..Default::default()
         };
         let id = space.id.clone();
         // The owning host writes the row itself (it knows git state and runs
@@ -1631,6 +1654,11 @@ impl Client {
         if let Some(core) = self.inner.session_core(chat_id) {
             return Ok(SessionHandle { core });
         }
+        // A Cursor Cloud agent chat or a Grok Bot: its transcript and its
+        // sends go through the edge's Cursor routes, not a room.
+        if let Some((target, host)) = self.inner.cursor_target(chat_id) {
+            return self.open_cursor_session(chat_id, target, host);
+        }
         if self.inner.workspace.chat(chat_id).is_none() {
             return Err(ClientError::NotFound(chat_id.to_owned()));
         }
@@ -1685,6 +1713,35 @@ impl Client {
         if let Some(demo) = self.inner.demo() {
             demo.session_opened(&core);
         }
+        self.inner.evict_sessions();
+        Ok(SessionHandle { core })
+    }
+
+    fn open_cursor_session(
+        &self,
+        chat_id: &str,
+        target: zeron_proto::cursor_cloud::CursorTarget,
+        host: String,
+    ) -> Result<SessionHandle> {
+        let doc = SessionDoc::init(chat_id)?;
+        let core = SessionCore::new_virtual(chat_id, &self.inner, doc);
+        let (core, fresh) = {
+            let mut sessions = lock(&self.inner.sessions);
+            match sessions.entry(chat_id.to_owned()) {
+                std::collections::hash_map::Entry::Occupied(open) => (open.get().clone(), false),
+                std::collections::hash_map::Entry::Vacant(slot) => {
+                    slot.insert(core.clone());
+                    (core, true)
+                }
+            }
+        };
+        if fresh {
+            let driver = crate::cursor_cloud::session::CursorSession::new(&core, &self.inner, target, host);
+            core.attach_cursor(driver.clone());
+            driver.start();
+        }
+        core.touch();
+        core.refresh();
         self.inner.evict_sessions();
         Ok(SessionHandle { core })
     }

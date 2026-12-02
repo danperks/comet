@@ -513,6 +513,7 @@ pub(crate) fn spaces(now: i64) -> Vec<Space> {
             github_repo: None,
             icon: None,
             created_at: ms(now - ago),
+            ..Default::default()
         };
     let zeron = |mut space: Space| {
         space.repository_id = Some("github.com/zeronsh/zeron".into());
@@ -706,6 +707,7 @@ pub(crate) fn seed(
             parent_chat_id: demo.parent.map(str::to_owned),
             child_kind: demo.delegated.then_some(ChildKind::Subagent),
             sleep: None,
+            ..Default::default()
         };
         doc.upsert_chat(&chat)?;
         if let Some(status) = demo.status {

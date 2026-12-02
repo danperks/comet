@@ -1164,6 +1164,7 @@ mod tests {
             last_seen_at: None,
             room_gen: None,
             sleep: None,
+            ..Default::default()
         }
     }
 
@@ -1202,6 +1203,7 @@ mod tests {
             github_repo: None,
             icon: None,
             created_at: Utc::now(),
+            ..Default::default()
         }
     }
 

@@ -1178,6 +1178,7 @@ impl WorkspaceHost {
             github_repo: None,
             icon: None,
             created_at: Utc::now(),
+            ..Default::default()
         };
         self.mutate(|doc| doc.upsert_space(&space))?;
         Ok(space.id)
@@ -1451,6 +1452,7 @@ impl WorkspaceHost {
                 child_kind: child_kind.filter(|_| parent.is_some()),
                 parent_chat_id: parent,
                 sleep: None,
+                ..Default::default()
             })
         })?;
         Ok(())
@@ -1505,6 +1507,7 @@ impl WorkspaceHost {
                 github_repo: None,
                 icon: None,
                 created_at: Utc::now(),
+                ..Default::default()
             })
         })?;
         Ok(())
@@ -1553,6 +1556,7 @@ impl WorkspaceHost {
                 github_repo: Some(github_repo.to_string()),
                 icon: None,
                 created_at: Utc::now(),
+                ..Default::default()
             })
         })?;
         Ok(())

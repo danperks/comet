@@ -1724,6 +1724,7 @@ mod tests {
             room_gen: None,
             child_kind: None,
             sleep: None,
+            ..Default::default()
         }
     }
 

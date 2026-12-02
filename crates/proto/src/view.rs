@@ -451,6 +451,7 @@ mod project_tests {
             github_repo: None,
             icon: None,
             created_at: DateTime::<Utc>::UNIX_EPOCH + chrono::TimeDelta::minutes(minutes),
+            ..Default::default()
         }
     }
 

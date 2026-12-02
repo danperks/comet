@@ -28,7 +28,7 @@ use chrono::{DateTime, Utc};
 use loro::{ExportMode, LoroDoc, LoroMap, LoroValue, ToJson};
 use serde::{Deserialize, Serialize};
 
-use zeron_proto::{Chat, ChatConfig, Device, Session, SessionStatus, Space};
+use zeron_proto::{Bot, Chat, ChatConfig, Device, Session, SessionStatus, Space};
 
 use crate::schema::DocError;
 
@@ -50,6 +50,10 @@ pub struct WorkspaceState {
     pub spaces: Vec<Space>,
     pub chats: Vec<Chat>,
     pub sessions: Vec<Session>,
+    /// Grok Bots the edge mirrors from the person's Cursor accounts
+    /// (`bots` rows). Absent in state saved before bots existed.
+    #[serde(default)]
+    pub bots: Vec<Bot>,
 }
 
 /// Result of a `delete_space` cascade — the chat ids removed alongside the
@@ -542,6 +546,8 @@ impl WorkspaceDoc {
             spaces: self.read_spaces()?,
             chats: self.read_chats()?,
             sessions: self.read_sessions()?,
+            // (Bots are a registry kind; the legacy doc has none.)
+            bots: Vec::new(),
         })
     }
 
@@ -698,6 +704,21 @@ pub(crate) struct RawSpace {
     icon: Option<serde_json::Value>,
     #[serde(default)]
     created_at: i64,
+    // Cursor Cloud (written by the edge; absent on every other space).
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    cursor_account_slot: Option<String>,
+    #[serde(default)]
+    cursor_account_email: Option<String>,
+    #[serde(default)]
+    cursor_project_id: Option<String>,
+    #[serde(default)]
+    cursor_coordinator_agent_id: Option<String>,
+    #[serde(default)]
+    cursor_url: Option<String>,
+    #[serde(default)]
+    cursor_status: Option<String>,
 }
 
 impl From<RawSpace> for Space {
@@ -718,6 +739,13 @@ impl From<RawSpace> for Space {
             repository_id: raw.repository_id,
             github_repo: raw.github_repo,
             created_at: dt(raw.created_at),
+            provider: raw.provider,
+            cursor_account_slot: raw.cursor_account_slot,
+            cursor_account_email: raw.cursor_account_email,
+            cursor_project_id: raw.cursor_project_id,
+            cursor_coordinator_agent_id: raw.cursor_coordinator_agent_id,
+            cursor_url: raw.cursor_url,
+            cursor_status: raw.cursor_status,
         }
     }
 }
@@ -784,6 +812,93 @@ pub(crate) struct RawChat {
     slept_at: Option<i64>,
     #[serde(default)]
     sleep_woke_at: Option<i64>,
+    // Cursor Cloud (written by the edge; absent on every other chat).
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    cursor_account_slot: Option<String>,
+    #[serde(default)]
+    cursor_agent_id: Option<String>,
+    #[serde(default)]
+    cursor_project_id: Option<String>,
+    #[serde(default)]
+    cursor_role: Option<String>,
+    #[serde(default)]
+    cursor_status: Option<String>,
+    #[serde(default)]
+    cursor_url: Option<String>,
+}
+
+/// A `bots` row (`edge/src/cursor-cloud/rows.ts` `botRow`), epoch-millis
+/// timestamps. The row also carries `kind: "bots"`, which is not read.
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct RawBot {
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    description: Option<String>,
+    #[serde(default)]
+    provider: String,
+    #[serde(default)]
+    device_id: String,
+    #[serde(default)]
+    account_slot: String,
+    #[serde(default)]
+    account_email: Option<String>,
+    #[serde(default)]
+    bot_session_id: String,
+    #[serde(default)]
+    status: String,
+    #[serde(default)]
+    created_at: i64,
+    #[serde(default)]
+    updated_at: i64,
+}
+
+impl From<RawBot> for Bot {
+    fn from(raw: RawBot) -> Self {
+        // A row from an older edge may lack the parts its id spells out.
+        let parsed = zeron_proto::cursor_cloud::parse_bot_id(&raw.id);
+        let slot = if raw.account_slot.is_empty() {
+            parsed.map(|(slot, _)| slot.to_owned()).unwrap_or_default()
+        } else {
+            raw.account_slot
+        };
+        let session = if raw.bot_session_id.is_empty() {
+            parsed
+                .map(|(_, session)| session.to_owned())
+                .unwrap_or_default()
+        } else {
+            raw.bot_session_id
+        };
+        Bot {
+            device_id: if raw.device_id.is_empty() {
+                zeron_proto::cursor_cloud::device_id(&slot)
+            } else {
+                raw.device_id
+            },
+            id: raw.id,
+            name: raw.name,
+            description: raw.description,
+            provider: if raw.provider.is_empty() {
+                zeron_proto::cursor_cloud::BOT_PROVIDER.to_owned()
+            } else {
+                raw.provider
+            },
+            account_slot: slot,
+            account_email: raw.account_email,
+            bot_session_id: session,
+            status: if raw.status.is_empty() {
+                "idle".to_owned()
+            } else {
+                raw.status
+            },
+            created_at: dt(raw.created_at),
+            updated_at: dt(raw.updated_at),
+        }
+    }
 }
 
 /// Decode a chat row's `config` leniently: unknown enum values (a newer
@@ -837,6 +952,13 @@ impl From<RawChat> for Chat {
                 at: dt(raw.slept_at.unwrap_or(until)),
                 woke_at: raw.sleep_woke_at.map(dt),
             }),
+            provider: raw.provider,
+            cursor_account_slot: raw.cursor_account_slot,
+            cursor_agent_id: raw.cursor_agent_id,
+            cursor_project_id: raw.cursor_project_id,
+            cursor_role: raw.cursor_role,
+            cursor_status: raw.cursor_status,
+            cursor_url: raw.cursor_url,
         }
     }
 }
@@ -981,6 +1103,7 @@ mod tests {
             last_seen_at: None,
             room_gen: None,
             sleep: None,
+            ..Default::default()
         }
     }
 
@@ -997,6 +1120,7 @@ mod tests {
             github_repo: None,
             icon: None,
             created_at: ts(1_500),
+            ..Default::default()
         }
     }
 

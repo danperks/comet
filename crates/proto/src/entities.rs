@@ -112,7 +112,7 @@ impl Device {
 /// base cwd. Folders need not be git repos: `git_detected` is stamped by the
 /// owning device (SpacesSync) and gates branch pickers / the diff sidebar on
 /// every device without an RPC.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Space {
     pub id: String,
@@ -154,6 +154,26 @@ pub struct Space {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub icon: Option<SpaceIcon>,
     pub created_at: DateTime<Utc>,
+    /// Set (to [`crate::cursor_cloud::PROVIDER`]) on a space the edge mirrors
+    /// from Cursor Cloud: a Cursor project, or an account's inbox of
+    /// standalone agents. Absent on every ordinary space.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Cursor Cloud: which of the person's Cursor accounts (`k…` slot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_account_slot: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_account_email: Option<String>,
+    /// Cursor Cloud: the project this space mirrors (absent on an inbox).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_project_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_coordinator_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_url: Option<String>,
+    /// Cursor's lifecycle word for the project (`ACTIVE` / `ARCHIVED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_status: Option<String>,
 }
 
 /// A project's own picture: an emoji, or an image its people uploaded (an
@@ -211,6 +231,13 @@ impl SpaceIcon {
 }
 
 impl Space {
+    /// Whether this space mirrors Cursor Cloud (a project or an inbox): no
+    /// engine hosts it, the edge does.
+    pub fn is_cursor_cloud(&self) -> bool {
+        self.provider.as_deref() == Some(crate::cursor_cloud::PROVIDER)
+            || crate::cursor_cloud::is_cursor_cloud_device(&self.device_id)
+    }
+
     /// Name override, else basename(path), else the path itself.
     /// Lives here (proto) so UI and engine agree on the derivation.
     pub fn display_name(&self) -> &str {
@@ -262,7 +289,7 @@ pub struct ConversationSourceContext {
     pub observed_at: DateTime<Utc>,
 }
 
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Chat {
     pub id: String,
@@ -357,6 +384,58 @@ pub struct Chat {
     /// peers.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sleep: Option<ChatSleep>,
+    /// Set (to [`crate::cursor_cloud::PROVIDER`]) on a chat the edge mirrors
+    /// from a Cursor Cloud agent. Absent on every ordinary chat.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider: Option<String>,
+    /// Cursor Cloud: which of the person's Cursor accounts (`k…` slot).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_account_slot: Option<String>,
+    /// Cursor Cloud: the agent's id (what the edge's agent routes take).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_agent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_project_id: Option<String>,
+    /// `coordinator` or `worker` for a project's agents; absent otherwise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_role: Option<String>,
+    /// Cursor's lifecycle word for the agent (`ACTIVE` / `IDLE` / `ARCHIVED`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cursor_url: Option<String>,
+}
+
+/// A Grok Bot session the edge mirrors from a Cursor account (`bots` row,
+/// `cursor-bot:<slot>:<sessionId>`): a first-class entity, not a chat.
+/// Written only by the edge (`edge/src/cursor-cloud/rows.ts`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Bot {
+    /// `cursor-bot:<slot>:<sessionId>`.
+    pub id: String,
+    pub name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub description: Option<String>,
+    /// [`crate::cursor_cloud::BOT_PROVIDER`].
+    pub provider: String,
+    /// The virtual host, `cursor-cloud:<slot>`.
+    pub device_id: String,
+    pub account_slot: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub account_email: Option<String>,
+    /// Cursor's numeric session id, as the edge's bot routes take it.
+    pub bot_session_id: String,
+    /// `idle` or `running`, as the edge last saw the bot's turn.
+    pub status: String,
+    pub created_at: DateTime<Utc>,
+    pub updated_at: DateTime<Utc>,
+}
+
+impl Bot {
+    pub fn is_running(&self) -> bool {
+        self.status == "running"
+    }
 }
 
 /// A chat put to sleep ([`Chat::sleep`]).
@@ -461,6 +540,12 @@ impl Chat {
     /// True when this chat syncs over the chat2 dumb relay.
     pub fn on_chat2(&self) -> bool {
         self.room_gen.unwrap_or(1) >= 2
+    }
+
+    /// True when the chat mirrors a Cursor Cloud agent: the edge hosts it
+    /// (`/cursor-cloud/…`), no chat2 room or device serves it.
+    pub fn is_cursor_cloud(&self) -> bool {
+        crate::cursor_cloud::is_cursor_cloud_device(&self.device_id)
     }
 }
 

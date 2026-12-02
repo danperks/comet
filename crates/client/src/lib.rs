@@ -34,6 +34,7 @@ pub mod cloud;
 mod cloud_stage;
 pub mod config;
 pub mod connectivity;
+pub mod cursor_cloud;
 mod demo;
 pub mod error;
 pub mod events;

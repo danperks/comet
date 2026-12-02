@@ -76,6 +76,7 @@ fn chat(id: &str, archived: bool) -> Chat {
         parent_chat_id: None,
         child_kind: None,
         sleep: None,
+        ..Default::default()
     }
 }
 

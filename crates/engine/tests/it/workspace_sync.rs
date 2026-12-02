@@ -741,6 +741,7 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 github_repo: None,
                 icon: None,
                 created_at: now,
+                ..Default::default()
             })
             .unwrap();
         legacy
@@ -768,6 +769,7 @@ async fn legacy_workspace_doc_migrates_instantly_on_first_boot() {
                 space_id: Some("space-legacy".into()),
                 last_seen_at: Some(now),
                 sleep: None,
+                ..Default::default()
             })
             .unwrap();
         legacy

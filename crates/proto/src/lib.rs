@@ -17,6 +17,7 @@ pub mod cloud;
 pub mod device_paths;
 pub mod chat_search;
 pub mod computer_use;
+pub mod cursor_cloud;
 pub mod density;
 pub mod entities;
 pub mod annotation;

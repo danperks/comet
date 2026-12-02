@@ -9,6 +9,8 @@
 //!   `from`/`to`, `host_offline` bounces) — port of zeron-rpc's test fake;
 //! - `GET /chat2/{chat}/rows?after=` → the plain-HTTPS tail pull (state,
 //!   rows after the cursor, rowsDone), counted per chat;
+//! - `/cursor-cloud/{org}/…` → scripted Cursor Cloud HTTP + SSE routes
+//!   ([`cursor_mock`], reached as [`MockEdge::cursor`]);
 //! - anything else (other plain HTTP pulls, nudges) is refused, which the
 //!   client must tolerate (it falls back to the sockets).
 //!
@@ -24,6 +26,9 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+#[path = "cursor_mock.rs"]
+pub mod cursor_mock;
 
 use futures::{SinkExt, StreamExt};
 use serde_json::json;
@@ -126,6 +131,8 @@ struct RelayState {
 
 pub struct MockEdge {
     pub registry: MockRegistryServer,
+    /// The `/cursor-cloud/{org}/…` routes, scripted per test.
+    pub cursor: cursor_mock::CursorMock,
     port: u16,
     shared: Arc<Shared>,
     task: tokio::task::JoinHandle<()>,
@@ -166,6 +173,8 @@ impl MockEdge {
             stored: Mutex::new(HashMap::new()),
         });
         let accept_shared = shared.clone();
+        let cursor = cursor_mock::CursorMock::default();
+        let accept_cursor = cursor.clone();
         let task = tokio::spawn(async move {
             loop {
                 let Ok((mut stream, _)) = listener.accept().await else {
@@ -173,7 +182,16 @@ impl MockEdge {
                 };
                 let shared = accept_shared.clone();
                 let registry_url = registry_url.clone();
+                let cursor = accept_cursor.clone();
                 tokio::spawn(async move {
+                    // Cursor Cloud's HTTP + SSE routes.
+                    let mut line = [0u8; 64];
+                    if let Ok(n) = stream.peek(&mut line).await
+                        && String::from_utf8_lossy(&line[..n]).contains(" /cursor-cloud/")
+                    {
+                        cursor.serve(stream).await;
+                        return;
+                    }
                     // Count what a client sends the edge. A `HEAD /` is the preview's local
                     // port discovery finding this listener on localhost, not a dial.
                     let mut peek = [0u8; 5];
@@ -338,6 +356,7 @@ impl MockEdge {
         });
         Self {
             registry,
+            cursor,
             port,
             shared,
             task,

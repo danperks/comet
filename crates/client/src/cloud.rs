@@ -589,6 +589,7 @@ impl Client {
             github_repo: Some(repo_full_name.to_owned()),
             icon: None,
             created_at: Utc::now(),
+            ..Default::default()
         };
         let id = space.id.clone();
         self.inner.registry_write(|doc| doc.upsert_space(&space))?;
@@ -700,6 +701,7 @@ impl Client {
             parent_chat_id: None,
             child_kind: None,
             sleep: None,
+            ..Default::default()
         };
         self.inner.registry_write(|doc| doc.upsert_chat(&chat))?;
         Ok(chat_id)
@@ -842,7 +844,7 @@ impl Client {
 
 /// The edge's `{error, message}` body, as text a person can act on (the
 /// desktop engine's wording, `cloud_client::edge_error`).
-fn edge_error(status: u16, body: &[u8], what: &str) -> ClientError {
+pub(crate) fn edge_error(status: u16, body: &[u8], what: &str) -> ClientError {
     #[derive(Deserialize)]
     struct EdgeErrorBody {
         #[serde(default)]

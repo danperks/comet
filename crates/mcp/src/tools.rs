@@ -1624,6 +1624,7 @@ impl Tools {
                 last_seen_at: None,
                 room_gen: None,
                 sleep: None,
+                ..Default::default()
             };
             let reply_mode = match args.reply.as_deref().map(str::trim).filter(|r| !r.is_empty()) {
                 Some(raw) => Some(

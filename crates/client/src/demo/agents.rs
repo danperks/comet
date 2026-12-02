@@ -516,6 +516,7 @@ impl DemoAgents {
             parent_chat_id: None,
             child_kind: None,
             sleep: None,
+            ..Default::default()
         };
         let row = AgentRow {
             id: id.clone(),
