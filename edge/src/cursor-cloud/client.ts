@@ -36,6 +36,21 @@ type Json = Record<string, unknown>;
 type Query = Record<string, string | number | boolean | undefined>;
 
 const MAX_ERROR_MESSAGE = 300;
+const GENERIC_BRACKET_MESSAGE = /^\[[^\]]+\](?:\s+Error)?$/i;
+
+const extractDetail = (details: unknown): string | undefined => {
+  if (!Array.isArray(details)) return undefined;
+  for (const item of details) {
+    if (typeof item !== "object" || item === null) continue;
+    const debug = (item as { debug?: unknown }).debug;
+    if (typeof debug !== "object" || debug === null) continue;
+    const inner = (debug as { details?: unknown }).details;
+    if (typeof inner !== "object" || inner === null) continue;
+    const detail = (inner as { detail?: unknown }).detail;
+    if (typeof detail === "string" && detail.trim() !== "") return detail;
+  }
+  return undefined;
+};
 
 export class CursorClient {
   private readonly apiKey: string;
@@ -51,7 +66,16 @@ export class CursorClient {
   }
 
   // ── identity & catalog ───────────────────────────────────────────────────
-  me = (): Promise<Json> => this.call("GET", "/v0/me");
+  me = async (): Promise<Json> => {
+    try {
+      return await this.call("GET", "/v1/me");
+    } catch (e) {
+      if (e instanceof CursorApiError && e.code !== "cursor_key_rejected" && (e.status === 403 || e.status === 404)) {
+        return this.call("GET", "/v0/me");
+      }
+      throw e;
+    }
+  };
   models = (): Promise<unknown> => this.call("GET", "/v1/models");
   environments = (): Promise<unknown> => this.call("GET", "/v1/environments");
 
@@ -158,10 +182,16 @@ export class CursorClient {
     let message = "";
     let code = "";
     try {
-      const body = (await res.json()) as { error?: unknown; message?: unknown; code?: unknown };
-      const nested = typeof body.error === "object" && body.error !== null ? (body.error as { message?: unknown; code?: unknown }) : undefined;
-      message = [nested?.message, body.message, typeof body.error === "string" ? body.error : undefined].find((m) => typeof m === "string") as string ?? "";
-      code = [nested?.code, body.code].find((c) => typeof c === "string") as string ?? "";
+      const raw = (await res.json()) as unknown;
+      if (typeof raw === "object" && raw !== null) {
+        const body = raw as { error?: unknown; message?: unknown; code?: unknown; details?: unknown };
+        const nested = typeof body.error === "object" && body.error !== null ? (body.error as { message?: unknown; code?: unknown }) : undefined;
+        const topMessage = [nested?.message, body.message].find((m) => typeof m === "string") as string | undefined;
+        const detail = extractDetail(body.details);
+        const topGeneric = !topMessage || topMessage.trim() === "" || GENERIC_BRACKET_MESSAGE.test(topMessage.trim());
+        message = (topGeneric && detail) || topMessage || (typeof body.error === "string" ? body.error : "") || "";
+        code = ([nested?.code, body.code].find((c) => typeof c === "string") as string) ?? "";
+      }
     } catch {
       /* not JSON */
     }

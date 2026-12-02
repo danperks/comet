@@ -54,7 +54,7 @@ const world = async (extra: Json = {}) => {
 };
 
 describe("accounts", () => {
-  it("adds keys (validated by /v0/me), several per user, never returning one", async () => {
+  it("adds keys (validated by /v1/me), several per user, never returning one", async () => {
     const u = newUser("cc");
     const [k1, k2] = [newKey(), newKey()];
     const a = await ok(await cc(u, "POST", "/accounts", { apiKey: k1, label: "Personal" }), 201);
@@ -71,9 +71,9 @@ describe("accounts", () => {
       expect(JSON.stringify(a)).not.toContain(secret);
       expect(JSON.stringify(b)).not.toContain(secret);
     }
-    // /v0/me was called with Basic base64(key:).
+    // /v1/me was called with Basic base64(key:).
     const calls = (await fake.state(k1)).calls;
-    expect(calls[0]).toMatchObject({ method: "GET", path: "/v0/me", authorization: `Basic ${btoa(`${k1}:`)}` });
+    expect(calls[0]).toMatchObject({ method: "GET", path: "/v1/me", authorization: `Basic ${btoa(`${k1}:`)}` });
   });
 
   it("deduplicates by key, updating the label", async () => {
@@ -97,10 +97,20 @@ describe("accounts", () => {
     expect((await ok(await cc(u, "GET", "/accounts"))).accounts).toEqual([]);
   });
 
+  it("falls back to /v0/me when /v1/me returns 403 or 404", async () => {
+    const u = newUser("cc");
+    const key = newKey();
+    await fake.fail(key, "/v1/me", 403);
+    const added = await ok(await cc(u, "POST", "/accounts", { apiKey: key }), 201);
+    expect(added.account.apiKeyName).toContain("key-");
+    const meCalls = (await fake.state(key)).calls.filter((c) => c.path.endsWith("/me"));
+    expect(meCalls.map((c) => c.path)).toEqual(["/v1/me", "/v0/me"]);
+  });
+
   it("relays a Cursor outage while adding without creating a slot", async () => {
     const u = newUser("cc");
     const key = newKey();
-    await fake.fail(key, "/v0/me", 500);
+    await fake.fail(key, "/v1/me", 500);
     expect((await ok(await cc(u, "POST", "/accounts", { apiKey: key }), 502)).error).toBe("upstream_error");
     expect((await ok(await cc(u, "GET", "/accounts"))).accounts).toEqual([]);
   });

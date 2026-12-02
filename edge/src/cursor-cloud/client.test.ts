@@ -15,11 +15,34 @@ const recorder = (respond: (url: URL, init: RequestInit) => Response) => {
 const ok = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status });
 
 describe("CursorClient", () => {
-  it("authenticates with Basic base64(key:) and targets the base URL", async () => {
+  it("authenticates with Basic base64(key:) and targets /v1/me first", async () => {
     const { calls, client } = recorder(() => ok({ apiKeyName: "k" }));
-    await client.me();
-    expect(calls[0]!.url.toString()).toBe("https://cursor.test/v0/me");
+    expect(await client.me()).toEqual({ apiKeyName: "k" });
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.url.toString()).toBe("https://cursor.test/v1/me");
     expect(calls[0]!.headers.get("authorization")).toBe(`Basic ${btoa(`${KEY}:`)}`);
+  });
+
+  it("falls back from /v1/me to /v0/me on 404 or 403, but never on 401 or 5xx", async () => {
+    for (const status of [404, 403]) {
+      const { calls, client } = recorder((url) =>
+        url.pathname === "/v1/me"
+          ? ok({ code: status === 403 ? "permission_denied" : "not_found", message: "[permission_denied] Error" }, status)
+          : ok({ apiKeyName: "legacy-key", userEmail: "a@b.c" })
+      );
+      expect(await client.me()).toEqual({ apiKeyName: "legacy-key", userEmail: "a@b.c" });
+      expect(calls.map((c) => c.url.pathname)).toEqual(["/v1/me", "/v0/me"]);
+    }
+
+    const rejected = recorder(() => ok({ error: "unauthorized", message: "bad key" }, 401));
+    const err401 = (await rejected.client.me().catch((e) => e)) as CursorApiError;
+    expect([err401.status, err401.code]).toEqual([403, "cursor_key_rejected"]);
+    expect(rejected.calls.map((c) => c.url.pathname)).toEqual(["/v1/me"]);
+
+    const outage = recorder(() => ok({ error: "boom" }, 500));
+    const err500 = (await outage.client.me().catch((e) => e)) as CursorApiError;
+    expect([err500.status, err500.code]).toEqual([502, "upstream_error"]);
+    expect(outage.calls.map((c) => c.url.pathname)).toEqual(["/v1/me"]);
   });
 
   it("covers every endpoint with the right method, path, query and body", async () => {
@@ -101,6 +124,41 @@ describe("CursorClient", () => {
     expect((await run(500, "boom")).status).toBe(502);
     expect((await run(500, "boom")).code).toBe("upstream_error");
     expect((await run(409, { message: "x".repeat(1000) })).message.length).toBe(300);
+
+    // Cursor Connect/aiserver 403 permission_denied envelope: extract & scrub details[].debug.details.detail.
+    const denied = await run(403, {
+      code: "permission_denied",
+      message: "[permission_denied] Error",
+      details: [
+        {
+          type: "aiserver.v1.ErrorDetails",
+          debug: {
+            error: "ERROR_NOT_HIGH_ENOUGH_PERMISSIONS",
+            details: {
+              title: "Access Denied",
+              detail: `Service tokens are not permitted for ${KEY} (${btoa(`${KEY}:`)})`
+            }
+          }
+        }
+      ]
+    });
+    expect([denied.status, denied.code]).toEqual([403, "permission_denied"]);
+    expect(denied.message).toBe("Service tokens are not permitted for [redacted] ([redacted])");
+
+    // Also prefers nested detail when top-level message is missing, capped at MAX_ERROR_MESSAGE.
+    const missingMsg = await run(403, {
+      code: "permission_denied",
+      details: [{ debug: { details: { detail: "d".repeat(500) } } }]
+    });
+    expect(missingMsg.message).toBe("d".repeat(300));
+
+    // Keeps a specific top-level message rather than replacing it with nested detail.
+    const specificMsg = await run(403, {
+      code: "permission_denied",
+      message: "Specific top-level error",
+      details: [{ debug: { details: { detail: "Nested detail" } } }]
+    });
+    expect(specificMsg.message).toBe("Specific top-level error");
   });
 
   it("reports transport failures without the key, and non-JSON bodies as upstream_invalid", async () => {

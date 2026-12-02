@@ -109,7 +109,7 @@ export const createCursorFake = () => async (request: Request): Promise<Response
   const m = (re: RegExp) => path.match(re);
   const method = request.method;
 
-  if (method === "GET" && path === "/v0/me") {
+  if (method === "GET" && (path === "/v1/me" || path === "/v0/me")) {
     return reply(200, { apiKeyName: `key-${key.slice(-6)}`, userEmail: a.email, createdAt: iso(1_690_000_000_000) });
   }
   if (method === "GET" && path === "/v1/models") {

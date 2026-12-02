@@ -378,7 +378,7 @@ export class CursorCloudAccount extends DurableObject<Env> {
     if (already) return dedupe(already);
     if (this.slots().length >= MAX_SLOTS) throw bad("too_many_accounts", `At most ${MAX_SLOTS} Cursor accounts.`, 409);
 
-    // The key must work: GET /v0/me, which also names its owner.
+    // The key must work: GET /v1/me (with /v0/me fallback), which also names its owner.
     const client = new CursorClient({ apiKey, baseUrl: this.env.CURSOR_API_BASE_URL });
     let identity;
     try {
