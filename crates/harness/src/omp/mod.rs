@@ -131,6 +131,7 @@ impl OmpHarness {
             cwd,
             mcp,
             extra_mcp,
+            defer_tools: false,
             run_env,
         })
     }

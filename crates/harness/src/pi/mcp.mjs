@@ -3,6 +3,7 @@ import { readFileSync, unlinkSync } from "node:fs";
 import { createInterface } from "node:readline";
 
 const CONFIG_FILE = null;
+const DEFER_TOOLS = true;
 
 const ALLOWED_ENV_EXACT = new Set([
   "PATH",
@@ -105,17 +106,39 @@ export function loadPrivateConfig(configPath, unlinkFn = unlinkSync) {
 
 const privateConfig = CONFIG_FILE ? loadPrivateConfig(CONFIG_FILE) : null;
 
-export function createExtension(config) {
+function canUseToolSearch(pi) {
+  if (
+    typeof pi.getAllTools !== "function" ||
+    typeof pi.getActiveTools !== "function" ||
+    typeof pi.setActiveTools !== "function"
+  ) {
+    return false;
+  }
+  const allTools = pi.getAllTools();
+  if (!Array.isArray(allTools)) return false;
+  return allTools.some(
+    tool =>
+      tool?.name === "tool_search" &&
+      (tool.reachesTools === undefined ||
+        typeof tool.reachesTools === "function" ||
+        tool.reachesTools === true)
+  );
+}
+
+export function createExtension(config, options = {}) {
+  const deferRequested = options.deferTools ?? DEFER_TOOLS;
   return function (pi) {
     if (!config) {
       throw new Error("Zeron MCP bridge has no configuration");
     }
-    let child, lines, nextId = 0;
+    const section = `zeron_mcp_${config.name.replace(/[^A-Za-z0-9_]/g, "_")}`;
+    let child, lines, nextId = 0, deferredHint = "";
   const pending = new Map();
   function fail(error) {
     for (const request of [...pending.values()]) request.reject(error);
   }
   function close() {
+    deferredHint = "";
     fail(new Error("Zeron MCP connection closed"));
     lines?.close();
     child?.kill();
@@ -157,6 +180,7 @@ export function createExtension(config) {
     });
   }
   const registeredTools = new Set();
+  const registeredDefinitions = new Map();
   const activeCatalog = new Map();
   const retiredTools = new Set();
   let syncInFlight = null;
@@ -188,17 +212,33 @@ export function createExtension(config) {
   }
 
   function applyTools(tools) {
+    const deferEnabled = deferRequested && canUseToolSearch(pi);
+    const serverLabel = config.name === "zeron" ? "Zeron" : config.name;
+    const namespace = {
+      name: config.name,
+      description: `${serverLabel} MCP tools`,
+    };
     const nextNames = new Set();
     const nextCatalog = new Map();
+    const nextDirectNames = new Set();
+    let deferredCount = 0;
     for (const tool of tools) {
       if (!tool || typeof tool.name !== "string" || !tool.name) continue;
       const fullName = `${config.name}_${tool.name}`;
+      const isDirect = config.name === "zeron" && tool.name === "wait_on_background";
+      const deferTool = deferEnabled && !isDirect;
+      if (isDirect) nextDirectNames.add(fullName);
+      if (deferTool) deferredCount++;
       nextNames.add(fullName);
       nextCatalog.set(fullName, tool.name);
-      pi.registerTool({
-        name: fullName, label: `${config.name === "zeron" ? "Zeron" : config.name}: ${tool.name}`,
+      const definition = {
+        name: fullName, label: `${serverLabel}: ${tool.name}`,
         description: tool.description, parameters: tool.inputSchema,
-        loadMode: "essential",
+        ...(deferEnabled
+          ? isDirect
+            ? {exposure: "direct"}
+            : {exposure: "deferred", namespace}
+          : {loadMode: "essential"}),
         async execute(_id, args, signal) {
           if (!activeCatalog.has(fullName)) {
             throw new Error(`Zeron tool "${tool.name}" is no longer available`);
@@ -207,16 +247,26 @@ export function createExtension(config) {
           if (result.isError) throw new Error(result.content?.filter(c => c.type === "text").map(c => c.text).join("\n") || "Zeron tool failed");
           return {content: result.content, details: result.structuredContent ?? {}};
         },
-      });
+      };
+      pi.registerTool(definition);
+      registeredDefinitions.set(fullName, definition);
     }
     activeCatalog.clear();
     for (const [k, v] of nextCatalog) activeCatalog.set(k, v);
+    deferredHint =
+      deferEnabled && deferredCount > 0
+        ? `${config.name}_* MCP tools (${deferredCount}) are deferred; use \`tool_search\` to discover and load them.`
+        : "";
 
     const toDeactivate = new Set();
     const toReactivate = new Set();
     for (const name of nextNames) {
       if (retiredTools.has(name)) {
-        toReactivate.add(name);
+        if (!deferEnabled || nextDirectNames.has(name)) {
+          toReactivate.add(name);
+        } else {
+          retiredTools.delete(name);
+        }
       }
     }
     for (const prev of [...registeredTools]) {
@@ -224,15 +274,23 @@ export function createExtension(config) {
         if (typeof pi.unregisterTool === "function") {
           pi.unregisterTool(prev);
           registeredTools.delete(prev);
+          registeredDefinitions.delete(prev);
           retiredTools.delete(prev);
         } else {
+          const prevDef = registeredDefinitions.get(prev);
+          if (prevDef && prevDef.exposure === "deferred") {
+            const hidden = {...prevDef, exposure: "hidden"};
+            pi.registerTool(hidden);
+            registeredDefinitions.set(prev, hidden);
+          }
           toDeactivate.add(prev);
           retiredTools.add(prev);
         }
       }
     }
+    const activateToolSearch = deferEnabled && deferredCount > 0;
     if (
-      (toDeactivate.size > 0 || toReactivate.size > 0) &&
+      (toDeactivate.size > 0 || toReactivate.size > 0 || activateToolSearch) &&
       typeof pi.getActiveTools === "function" &&
       typeof pi.setActiveTools === "function"
     ) {
@@ -242,7 +300,15 @@ export function createExtension(config) {
         for (const name of toReactivate) {
           if (!nextActive.includes(name)) nextActive.push(name);
         }
-        pi.setActiveTools(nextActive);
+        if (activateToolSearch && !nextActive.includes("tool_search")) {
+          nextActive.push("tool_search");
+        }
+        const changed =
+          nextActive.length !== current.length ||
+          nextActive.some((name, index) => name !== current[index]);
+        if (changed) {
+          pi.setActiveTools(nextActive);
+        }
         for (const name of toReactivate) retiredTools.delete(name);
       }
     }
@@ -268,6 +334,15 @@ export function createExtension(config) {
     })();
     return syncInFlight;
   }
+  pi.on("before_agent_start", event => {
+    if (event?.systemPromptOptions) {
+      const sections = (event.systemPromptOptions.sections ??= {});
+      if (deferredHint) sections[section] = deferredHint;
+      else delete sections[section];
+    } else if (deferredHint) {
+      return {systemPrompt: `${event.systemPrompt}\n\n<${section}>\n${deferredHint}\n</${section}>`};
+    }
+  });
   pi.on("session_start", async () => {
     close();
     child = spawn(config.command, config.args, {

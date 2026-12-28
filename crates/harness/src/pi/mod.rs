@@ -169,6 +169,7 @@ impl PiHarness {
             cwd,
             mcp,
             extra_mcp,
+            defer_tools: true,
             run_env,
         })
     }
@@ -182,6 +183,7 @@ pub(crate) struct Launch<'a> {
     pub cwd: &'a Path,
     pub mcp: Option<&'a zeron_proto::McpServer>,
     pub extra_mcp: &'a [zeron_proto::McpServer],
+    pub defer_tools: bool,
     pub run_env: &'a std::collections::BTreeMap<String, String>,
 }
 pub(crate) fn spawn(launch: Launch<'_>) -> Result<Process, HarnessError> {
@@ -201,7 +203,8 @@ pub(crate) fn spawn(launch: Launch<'_>) -> Result<Process, HarnessError> {
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
-    let scratch = self::mcp::configure_all(&mut cmd, launch.mcp, launch.extra_mcp)?;
+    let scratch =
+        self::mcp::configure_all(&mut cmd, launch.mcp, launch.extra_mcp, launch.defer_tools)?;
     let child = crate::process::spawn_agent(&mut cmd).map_err(|e| {
         crate::executable::spawn_error(e, Some(launch.cwd), || {
             crate::executable::binary_hint(launch.exe)

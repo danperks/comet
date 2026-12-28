@@ -4,6 +4,7 @@ use std::path::Path;
 use crate::{HarnessError, process::Command, scratch::ScratchDir};
 
 const CONFIG_FILE_SENTINEL: &str = "const CONFIG_FILE = null;";
+const DEFER_TOOLS_SENTINEL: &str = "const DEFER_TOOLS = true;";
 
 fn write_private_file(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     let mut opts = std::fs::OpenOptions::new();
@@ -22,6 +23,7 @@ fn write_attachment(
     scratch: &ScratchDir,
     index: usize,
     config: &zeron_proto::McpServer,
+    defer_tools: bool,
 ) -> Result<std::path::PathBuf, HarnessError> {
     let suffix = if index == 0 {
         String::new()
@@ -36,11 +38,18 @@ fn write_attachment(
         .expect("serializable config path");
     let template = include_str!("mcp.mjs");
     debug_assert!(template.contains(CONFIG_FILE_SENTINEL));
-    let source = template.replacen(
-        CONFIG_FILE_SENTINEL,
-        &format!("const CONFIG_FILE = {config_path_literal};"),
-        1,
-    );
+    debug_assert!(template.contains(DEFER_TOOLS_SENTINEL));
+    let source = template
+        .replacen(
+            CONFIG_FILE_SENTINEL,
+            &format!("const CONFIG_FILE = {config_path_literal};"),
+            1,
+        )
+        .replacen(
+            DEFER_TOOLS_SENTINEL,
+            &format!("const DEFER_TOOLS = {defer_tools};"),
+            1,
+        );
     let extension = scratch.path().join(format!("zeron-mcp{suffix}.mjs"));
     write_private_file(&extension, source.as_bytes())?;
     Ok(extension)
@@ -50,6 +59,7 @@ pub(super) fn configure_all(
     cmd: &mut Command,
     mcp: Option<&zeron_proto::McpServer>,
     extras: &[zeron_proto::McpServer],
+    defer_tools: bool,
 ) -> Result<Option<ScratchDir>, HarnessError> {
     let mut servers = mcp.into_iter().chain(extras).peekable();
     if servers.peek().is_none() {
@@ -57,7 +67,7 @@ pub(super) fn configure_all(
     }
     let scratch = ScratchDir::new("pi-mcp")?;
     for (index, config) in servers.enumerate() {
-        let extension = write_attachment(&scratch, index, config)?;
+        let extension = write_attachment(&scratch, index, config, defer_tools)?;
         cmd.arg("--extension").arg(extension);
     }
     Ok(Some(scratch))
@@ -73,6 +83,10 @@ mod tests {
         assert!(
             include_str!("mcp.mjs").contains(CONFIG_FILE_SENTINEL),
             "the bridge defines the private CONFIG_FILE sentinel"
+        );
+        assert!(
+            include_str!("mcp.mjs").contains(DEFER_TOOLS_SENTINEL),
+            "the bridge defines the DEFER_TOOLS sentinel"
         );
         assert!(
             !include_str!("mcp.mjs").contains("ZERON_PI_MCP"),
@@ -97,7 +111,7 @@ mod tests {
             http: None,
         };
         let mut cmd = Command::new("pi");
-        let scratch = configure_all(&mut cmd, Some(&zeron), std::slice::from_ref(&extra))
+        let scratch = configure_all(&mut cmd, Some(&zeron), std::slice::from_ref(&extra), true)
             .unwrap()
             .expect("two servers");
         let args: Vec<String> = cmd
@@ -129,16 +143,26 @@ mod tests {
         let ext0 = std::fs::read_to_string(scratch.path().join("zeron-mcp.mjs")).unwrap();
         let ext1 = std::fs::read_to_string(scratch.path().join("zeron-mcp-1.mjs")).unwrap();
         assert!(ext0.contains("zeron-mcp.json"));
+        assert!(ext0.contains("const DEFER_TOOLS = true;"));
         assert!(!ext0.contains("zeron-mcp-1.json"));
         assert!(!ext0.contains("tok-zeron-secret"));
         assert!(!ext0.contains("tok-linear-secret"));
         assert!(ext1.contains("zeron-mcp-1.json"));
+        assert!(ext1.contains("const DEFER_TOOLS = true;"));
         assert!(!ext1.contains("zeron-mcp.json"));
         assert!(!ext1.contains("tok-zeron-secret"));
         assert!(!ext1.contains("tok-linear-secret"));
 
+        let mut omp_cmd = Command::new("omp");
+        let omp_scratch = configure_all(&mut omp_cmd, Some(&zeron), &[], false)
+            .unwrap()
+            .expect("one server");
+        let omp_ext = std::fs::read_to_string(omp_scratch.path().join("zeron-mcp.mjs")).unwrap();
+        assert!(omp_ext.contains("const DEFER_TOOLS = false;"));
+        assert!(!omp_ext.contains("const DEFER_TOOLS = true;"));
+
         let mut bare = Command::new("pi");
-        assert!(configure_all(&mut bare, None, &[]).unwrap().is_none());
+        assert!(configure_all(&mut bare, None, &[], true).unwrap().is_none());
         assert_eq!(bare.as_std().get_args().count(), 0);
     }
 }
