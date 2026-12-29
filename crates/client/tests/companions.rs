@@ -246,6 +246,51 @@ fn side_chats_start_fresh_or_fork_the_conversation() {
         Some(MessageStatus::Complete),
         "through the latest completed reply"
     );
+
+    // Per-message fork stops at the selected completed assistant reply.
+    let source = client.open_session("chat-veil").unwrap();
+    wait_for("source transcript", Duration::from_secs(5), || {
+        source.snapshot().transcript_len > 0
+    });
+    let source_entries = source.snapshot().transcript_messages();
+    let completed: Vec<&str> = source_entries
+        .iter()
+        .filter(|e| e.role == MessageRole::Assistant && e.status == Some(MessageStatus::Complete))
+        .map(|e| e.id.as_str())
+        .collect();
+    assert!(completed.len() >= 2, "demo chat-veil needs multiple replies");
+    let first_reply = completed[0];
+    let first_user = source_entries
+        .iter()
+        .find(|e| e.role == MessageRole::User)
+        .unwrap()
+        .id
+        .clone();
+
+    assert!(source.composer().host.capabilities.fork_at_message);
+    assert!(
+        block_on(client.fork_side_chat_at("chat-veil", &first_user)).is_err(),
+        "user messages cannot be forked from"
+    );
+    assert!(
+        block_on(client.fork_side_chat_at("chat-veil", "   ")).is_err(),
+        "empty boundary rejected"
+    );
+
+    let fork_at = block_on(client.fork_side_chat_at("chat-veil", first_reply)).unwrap();
+    wait_for("the targeted fork's row", Duration::from_secs(5), || {
+        client.workspace().session(&fork_at).is_some()
+    });
+    let copy_at = client.open_session(&fork_at).unwrap();
+    wait_for("the targeted fork's conversation", Duration::from_secs(5), || {
+        copy_at.snapshot().transcript_len > 0
+    });
+    let copied_at = copy_at.snapshot().transcript_messages();
+    assert_eq!(copied_at.last().unwrap().id, first_reply);
+    assert!(
+        copied_at.len() < entries.len(),
+        "targeted fork should stop earlier than full fork"
+    );
 }
 
 #[test]

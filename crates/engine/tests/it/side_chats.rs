@@ -1163,3 +1163,200 @@ async fn a_side_chat_keeps_its_subagent_tools_when_native_subagents_are_off() {
     );
     core.shutdown().await;
 }
+
+#[tokio::test]
+async fn fork_at_specific_message_copies_through_that_reply_and_its_continuations() {
+    let dir = tempfile::tempdir().unwrap();
+    let core = EngineCore::assemble(
+        dir.path(),
+        Arc::new(HarnessRegistry::new()),
+        HarnessId::Mock,
+        None,
+    )
+    .unwrap();
+    core.workspace
+        .create_chat(
+            "main",
+            None,
+            Some(&core.device_id),
+            None,
+            Some("/tmp".into()),
+        )
+        .unwrap();
+    core.workspace.rename_chat("main", "Multi-turn").unwrap();
+    let source = core.doc_host.open("main").unwrap();
+    source
+        .doc()
+        .push_message(&message(
+            "u1",
+            MessageRole::User,
+            "first question",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    source
+        .doc()
+        .push_message(&message(
+            "a1",
+            MessageRole::Assistant,
+            "first answer",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let mut a1_cont = message(
+        "a1-cont",
+        MessageRole::Assistant,
+        "continued answer",
+        MessageStatus::Complete,
+    );
+    a1_cont.continuation_of = Some("a1".into());
+    source.doc().push_message(&a1_cont).unwrap();
+    source
+        .doc()
+        .push_message(&message(
+            "u2",
+            MessageRole::User,
+            "second question",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    source
+        .doc()
+        .push_message(&message(
+            "a2",
+            MessageRole::Assistant,
+            "streaming reply",
+            MessageStatus::Streaming,
+        ))
+        .unwrap();
+
+    let client = zeron_rpc::memory_client(core.rpc_service());
+
+    // Invalid boundaries fail cleanly.
+    for (chat_id, until) in [
+        ("bad-user", "u1"),
+        ("bad-streaming", "a2"),
+        ("bad-missing", "nope"),
+        ("bad-empty", "   "),
+    ] {
+        assert!(
+            client
+                .call(
+                    methods::FORK_SIDE_CHAT,
+                    serde_json::json!({
+                        "chatId": chat_id,
+                        "sourceChatId": "main",
+                        "untilEntryId": until,
+                        "targetDeviceId": core.device_id,
+                    }),
+                )
+                .await
+                .is_err(),
+            "expected error for {chat_id} ({until})"
+        );
+    }
+
+    // Forking at a1 succeeds even though a later turn (a2) is still streaming,
+    // and includes a1's continuation without copying u2 or a2.
+    let params = serde_json::json!({
+        "chatId": "fork-a1",
+        "sourceChatId": "main",
+        "untilEntryId": "a1",
+        "targetDeviceId": core.device_id,
+    });
+    let fork = client
+        .call_as::<zeron_proto::Chat>(methods::FORK_SIDE_CHAT, params.clone())
+        .await
+        .unwrap();
+    assert_eq!(fork.parent_chat_id.as_deref(), Some("main"));
+    let copied = core
+        .doc_host
+        .open("fork-a1")
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let ids: Vec<&str> = copied.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids, vec!["u1", "a1", "a1-cont", "fork:fork-a1"]);
+
+    // Retrying the same fork id is idempotent.
+    client.call(methods::FORK_SIDE_CHAT, params).await.unwrap();
+    assert_eq!(
+        core.doc_host
+            .open("fork-a1")
+            .unwrap()
+            .doc()
+            .read_entries()
+            .unwrap()
+            .len(),
+        4
+    );
+
+    // An earlier completed reply stays selectable even after later completed
+    // replies exist.
+    source
+        .doc()
+        .push_message(&message(
+            "a3",
+            MessageRole::Assistant,
+            "third complete answer",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    client
+        .call_as::<zeron_proto::Chat>(
+            methods::FORK_SIDE_CHAT,
+            serde_json::json!({
+                "chatId": "fork-a1-later",
+                "sourceChatId": "main",
+                "untilEntryId": "a1",
+                "targetDeviceId": core.device_id,
+            }),
+        )
+        .await
+        .unwrap();
+    let copied_later = core
+        .doc_host
+        .open("fork-a1-later")
+        .unwrap()
+        .doc()
+        .read_entries()
+        .unwrap();
+    let ids_later: Vec<&str> = copied_later.iter().map(|e| e.id.as_str()).collect();
+    assert_eq!(ids_later, vec!["u1", "a1", "a1-cont", "fork:fork-a1-later"]);
+
+    // A complete root whose continuation is still streaming is rejected.
+    source
+        .doc()
+        .push_message(&message(
+            "a4",
+            MessageRole::Assistant,
+            "root complete",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    let mut a4_cont = message(
+        "a4-cont",
+        MessageRole::Assistant,
+        "cont streaming",
+        MessageStatus::Streaming,
+    );
+    a4_cont.continuation_of = Some("a4".into());
+    source.doc().push_message(&a4_cont).unwrap();
+    assert!(
+        client
+            .call(
+                methods::FORK_SIDE_CHAT,
+                serde_json::json!({
+                    "chatId": "bad-cont-streaming",
+                    "sourceChatId": "main",
+                    "untilEntryId": "a4",
+                    "targetDeviceId": core.device_id,
+                }),
+            )
+            .await
+            .is_err()
+    );
+
+    core.shutdown().await;
+}

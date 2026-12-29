@@ -24,6 +24,8 @@ pub mod capability {
 
     /// The host fetches attachment bytes from the edge's store.
     pub const ATTACHMENT_STORE_V1: &str = zeron_proto::capabilities::ATTACHMENT_STORE_V1;
+    /// The host honors `untilEntryId` on `ForkSideChat`.
+    pub const FORK_AT_MESSAGE_V1: &str = zeron_proto::capabilities::FORK_AT_MESSAGE_V1;
 
     /// Every queue capability (demo hosts advertise the full surface).
     pub const ALL_QUEUE: &[&str] = &[

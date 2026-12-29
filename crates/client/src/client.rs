@@ -526,6 +526,7 @@ impl ClientInner {
             provider_switch: has(capability::PROVIDER_SWITCH_V1),
             next_turn_config: has(capability::NEXT_TURN_CONFIG_V1),
             attachment_store: has(capability::ATTACHMENT_STORE_V1),
+            fork_at_message: has(capability::FORK_AT_MESSAGE_V1),
         }
     }
 
@@ -1162,23 +1163,59 @@ impl Client {
     /// (`ForkSideChat`, answered by the source's host, which copies the
     /// conversation). A side chat forks as a sibling, under the same parent.
     pub async fn fork_side_chat(&self, source_id: &str) -> Result<String> {
+        self.fork_side_chat_inner(source_id, None).await
+    }
+
+    /// Fork `source_id` through the completed assistant message `until_entry_id`
+    /// (and its continuations) into a side chat. Refused when the source's host
+    /// does not advertise `fork-at-message-v1`, since older hosts ignore the
+    /// boundary and would fork through the latest reply instead.
+    pub async fn fork_side_chat_at(&self, source_id: &str, until_entry_id: &str) -> Result<String> {
+        let until = until_entry_id.trim();
+        if until.is_empty() {
+            return Err(ClientError::InvalidArgument(
+                "Fork message id cannot be empty".into(),
+            ));
+        }
+        self.fork_side_chat_inner(source_id, Some(until)).await
+    }
+
+    async fn fork_side_chat_inner(
+        &self,
+        source_id: &str,
+        until_entry_id: Option<&str>,
+    ) -> Result<String> {
         let source = self
             .inner
             .workspace
             .chat(source_id)
             .ok_or_else(|| ClientError::NotFound(source_id.to_owned()))?;
+        if until_entry_id.is_some()
+            && !self
+                .inner
+                .host_capabilities(&source.device_id, None)
+                .fork_at_message
+        {
+            return Err(ClientError::Unsupported(
+                capability::FORK_AT_MESSAGE_V1.into(),
+            ));
+        }
         let parent = source.parent_chat_id.clone().unwrap_or_else(|| source.id.clone());
         let chat_id = crate::new_id();
+        let mut params = serde_json::json!({
+            "chatId": chat_id,
+            "sourceChatId": source.id,
+            "parentChatId": parent,
+        });
+        if let Some(until) = until_entry_id {
+            params["untilEntryId"] = serde_json::json!(until);
+        }
         let reply = self
             .inner
             .host_rpc(
                 &source.device_id,
                 zeron_rpc::methods::FORK_SIDE_CHAT,
-                serde_json::json!({
-                    "chatId": chat_id,
-                    "sourceChatId": source.id,
-                    "parentChatId": parent,
-                }),
+                params,
             )
             .await?;
         // The host writes the fork's row; it reaches this device through
