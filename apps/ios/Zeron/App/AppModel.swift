@@ -984,9 +984,16 @@ final class AppModel {
     }
 
     /// Fork `sourceId` into a side chat (its host copies the conversation).
-    func forkSideChat(sourceId: String) async throws -> String {
+    /// When `untilEntryId` is set, the copy stops after that completed
+    /// assistant message (and its continuations).
+    func forkSideChat(sourceId: String, untilEntryId: String? = nil) async throws -> String {
         guard let client else { throw CoreError.Closed }
-        let id = try await client.forkSideChat(sourceId: sourceId)
+        let id: String
+        if let untilEntryId {
+            id = try await client.forkSideChatAt(sourceId: sourceId, untilEntryId: untilEntryId)
+        } else {
+            id = try await client.forkSideChat(sourceId: sourceId)
+        }
         await MainActor.run { refreshWorkspace() }
         return id
     }

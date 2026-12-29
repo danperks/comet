@@ -108,8 +108,14 @@ protocol SessionSource: AnyObject {
     func loadImage(_ reference: String, into view: UIImageView)
     /// An attachment's picture, for opening it full size (an image chip).
     func image(_ reference: String) async -> UIImage?
+    /// Whether this chat's host supports forking from a specific message.
+    var supportsForkAtMessage: Bool { get }
     /// Workspace files for `@` mentions.
     func searchFiles(_ query: String) async -> [FileMatch]
+}
+
+extension SessionSource {
+    var supportsForkAtMessage: Bool { false }
 }
 
 enum QueueAction {

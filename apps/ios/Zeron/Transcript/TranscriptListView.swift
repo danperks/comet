@@ -167,6 +167,11 @@ final class TranscriptListView: UIScrollView, RowViewDelegate, UIScrollViewDeleg
     var proxyHostProvider: (() -> (id: String, name: String)?)?
     /// Open a URL in the in-app proxied browser routed via `deviceId`.
     var onOpenProxiedURL: ((URL, String) -> Void)?
+    /// Fork the chat from the completed assistant message with this entry id.
+    /// Nil hides "Fork from Here" (read-only transcripts).
+    var onForkFromHere: ((String) -> Void)?
+    /// Whether the chat's host supports forking from a specific message.
+    var canForkFromHere: (() -> Bool)?
     var onDistanceFromBottom: ((CGFloat) -> Void)?
     var imageLoader: ((String, UIImageView) -> Void)?
     /// An attachment's picture, for an image chip opened full size.
@@ -982,6 +987,7 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
             ProxiedBrowserURL.isHTTP($0) ? $0 : nil
         }
         let proxyHost = tappedLinkURL != nil ? proxyHostProvider?() : nil
+        let forkState: RowForkState? = (onForkFromHere != nil && canForkFromHere?() != false) ? frame.forkState(index: index) : nil
         return UIContextMenuConfiguration(identifier: NSNumber(value: model.display.key), previewProvider: nil) { [weak self] _ in
             var actions: [UIMenuElement] = []
             if let url = tappedLinkURL, let host = proxyHost, let openProxied = self?.onOpenProxiedURL {
@@ -1005,7 +1011,29 @@ extension TranscriptListView: UIContextMenuInteractionDelegate {
                     self?.presentSelection(selectable)
                 })
             }
+            if let forkAction = Self.forkMenuAction(for: forkState, onFork: { [weak self] entryId in
+                self?.onForkFromHere?(entryId)
+            }) {
+                actions.append(UIMenu(options: .displayInline, children: [forkAction]))
+            }
             return actions.isEmpty ? nil : UIMenu(children: actions)
+        }
+    }
+
+    static func forkMenuAction(for state: RowForkState?, onFork: ((String) -> Void)?) -> UIAction? {
+        guard let state, let onFork else { return nil }
+        switch state {
+        case let .available(entryId):
+            return UIAction(title: "Fork from Here", image: UIImage(systemName: "arrow.triangle.branch")) { _ in
+                onFork(entryId)
+            }
+        case .streaming:
+            return UIAction(
+                title: "Fork from Here",
+                subtitle: "Once the reply has finished",
+                image: UIImage(systemName: "arrow.triangle.branch"),
+                attributes: .disabled
+            ) { _ in }
         }
     }
 

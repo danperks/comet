@@ -47,6 +47,7 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
     private var workspaceToken: AnyObject?
     private let openedAt = CACurrentMediaTime()
     private var reportedOpen = false
+    private var forking = false
 
     init?(app: AppModel, chatId: String) {
         guard let source = app.sessionSource(chatId) else { return nil }
@@ -183,6 +184,15 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
                 browser.modalPresentationStyle = .fullScreen
                 self.present(browser, animated: true)
             }
+        }
+        list.canForkFromHere = { [weak self] in
+            guard let self, !self.isCursorCloud, self.app.client?.agentForChat(chatId: self.chatId) == nil else {
+                return false
+            }
+            return self.source.supportsForkAtMessage
+        }
+        list.onForkFromHere = { [weak self] entryId in
+            self?.fork(untilEntryId: entryId)
         }
         list.onDistanceFromBottom = { [weak self] d in
             guard let self else { return }
@@ -1176,15 +1186,20 @@ final class SessionViewController: UIViewController, UIGestureRecognizerDelegate
         return items
     }
 
-    private func fork() {
+    private func fork(untilEntryId: String? = nil) {
+        guard !forking else { return }
+        forking = true
+        let app = self.app
+        let sourceId = self.chatId
         Toast.show("Forking…", in: view.window)
-        Task { @MainActor in
+        Task { @MainActor [weak self] in
+            defer { self?.forking = false }
             do {
-                let id = try await app.forkSideChat(sourceId: chatId)
+                let id = try await app.forkSideChat(sourceId: sourceId, untilEntryId: untilEntryId)
                 UINotificationFeedbackGenerator().notificationOccurred(.success)
-                openSideChat(id)
+                self?.openSideChat(id)
             } catch {
-                Toast.show(CompanionsViewController.forkError(error), in: view.window)
+                Toast.show(CompanionsViewController.forkError(error), in: self?.view.window)
             }
         }
     }
