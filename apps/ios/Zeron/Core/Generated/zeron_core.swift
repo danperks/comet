@@ -2070,6 +2070,12 @@ public protocol CoreClientProtocol: AnyObject, Sendable {
     func forkSideChat(sourceId: String) async throws  -> String
     
     /**
+     * Fork `source_id` through the completed assistant message `until_entry_id`
+     * (and its continuations) into a side chat. Returns the fork's id.
+     */
+    func forkSideChatAt(sourceId: String, untilEntryId: String) async throws  -> String
+    
+    /**
      * The person's Cursor accounts. An edge without Cursor Cloud errors.
      */
     func cursorCloudAccounts() async throws  -> CursorCloudAccountsInfo
@@ -3916,6 +3922,26 @@ open func forkSideChat(sourceId: String)async throws  -> String  {
 }
     
     /**
+     * Fork `source_id` through the completed assistant message `until_entry_id`
+     * (and its continuations) into a side chat. Returns the fork's id.
+     */
+open func forkSideChatAt(sourceId: String, untilEntryId: String)async throws  -> String  {
+    return
+        try  await uniffiRustCallAsync(
+            rustFutureFunc: {
+                uniffi_zeron_mobile_fn_method_coreclient_fork_side_chat_at(
+                        self.uniffiCloneHandle(),FfiConverterString.lower(sourceId),FfiConverterString.lower(untilEntryId)
+                )
+            },
+            pollFunc: ffi_zeron_mobile_rust_future_poll_rust_buffer,
+            completeFunc: ffi_zeron_mobile_rust_future_complete_rust_buffer,
+            freeFunc: ffi_zeron_mobile_rust_future_free_rust_buffer,
+            liftFunc: FfiConverterString.lift,
+            errorHandler: FfiConverterTypeCoreError_lift
+        )
+}
+    
+    /**
      * The person's Cursor accounts. An edge without Cursor Cloud errors.
      */
 open func cursorCloudAccounts()async throws  -> CursorCloudAccountsInfo  {
@@ -4984,6 +5010,11 @@ public protocol LayoutFrameProtocol: AnyObject, Sendable {
     func display(index: UInt32)  -> RowDisplay?
     
     /**
+     * Whether the message owning `index` can be forked from (context menus).
+     */
+    func forkState(index: UInt32)  -> RowForkState?
+    
+    /**
      * Index of the row containing `y` (clamped).
      */
     func indexAt(y: Float)  -> UInt32?
@@ -5100,6 +5131,19 @@ open func display(index: UInt32) -> RowDisplay?  {
     return try!  FfiConverterOptionTypeRowDisplay.lift(try! rustCall() {
         uniffiCallStatus in
     uniffi_zeron_mobile_fn_method_layoutframe_display(
+            self.uniffiCloneHandle(),
+        FfiConverterUInt32.lower(index),uniffiCallStatus
+    )
+})
+}
+    
+    /**
+     * Whether the message owning `index` can be forked from (context menus).
+     */
+open func forkState(index: UInt32) -> RowForkState?  {
+    return try!  FfiConverterOptionTypeRowForkState.lift(try! rustCall() {
+        uniffiCallStatus in
+    uniffi_zeron_mobile_fn_method_layoutframe_fork_state(
             self.uniffiCloneHandle(),
         FfiConverterUInt32.lower(index),uniffiCallStatus
     )
@@ -15334,6 +15378,10 @@ public struct HostCapabilities: Equatable, Hashable {
      * The host starts the next turn on a provider or model picked mid-turn.
      */
     public var nextTurnConfig: Bool
+    /**
+     * The host honors `untilEntryId` on `ForkSideChat`.
+     */
+    public var forkAtMessage: Bool
 
     // Default memberwise initializers are never public by default, so we
     // declare one manually.
@@ -15349,7 +15397,10 @@ public struct HostCapabilities: Equatable, Hashable {
          */providerSwitch: Bool, 
         /**
          * The host starts the next turn on a provider or model picked mid-turn.
-         */nextTurnConfig: Bool) {
+         */nextTurnConfig: Bool, 
+        /**
+         * The host honors `untilEntryId` on `ForkSideChat`.
+         */forkAtMessage: Bool) {
         self.messageQueue = messageQueue
         self.queueActions = queueActions
         self.queueAttachments = queueAttachments
@@ -15359,6 +15410,7 @@ public struct HostCapabilities: Equatable, Hashable {
         self.midTurnSteering = midTurnSteering
         self.providerSwitch = providerSwitch
         self.nextTurnConfig = nextTurnConfig
+        self.forkAtMessage = forkAtMessage
     }
 
     
@@ -15385,7 +15437,8 @@ public struct FfiConverterTypeHostCapabilities: FfiConverterRustBuffer {
                 queuedAttachments: FfiConverterBool.read(from: &buf), 
                 midTurnSteering: FfiConverterOptionBool.read(from: &buf), 
                 providerSwitch: FfiConverterBool.read(from: &buf), 
-                nextTurnConfig: FfiConverterBool.read(from: &buf)
+                nextTurnConfig: FfiConverterBool.read(from: &buf), 
+                forkAtMessage: FfiConverterBool.read(from: &buf)
         )
     }
 
@@ -15399,6 +15452,7 @@ public struct FfiConverterTypeHostCapabilities: FfiConverterRustBuffer {
         FfiConverterOptionBool.write(value.midTurnSteering, into: &buf)
         FfiConverterBool.write(value.providerSwitch, into: &buf)
         FfiConverterBool.write(value.nextTurnConfig, into: &buf)
+        FfiConverterBool.write(value.forkAtMessage, into: &buf)
     }
 }
 
@@ -25504,6 +25558,84 @@ public func FfiConverterTypeQueueGate_lower(_ value: QueueGate) -> RustBuffer {
 
 
 /**
+ * Whether a transcript row can be forked from (context menus).
+ */
+
+public enum RowForkState: Equatable, Hashable {
+    
+    /**
+     * Completed assistant message; fork through `entry_id`.
+     */
+    case available(entryId: String
+    )
+    /**
+     * Assistant message still streaming; offer disabled with a hint.
+     */
+    case streaming
+
+
+
+
+
+}
+
+#if compiler(>=6)
+extension RowForkState: Sendable {}
+#endif
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public struct FfiConverterTypeRowForkState: FfiConverterRustBuffer {
+    typealias SwiftType = RowForkState
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> RowForkState {
+        let variant: Int32 = try readInt(&buf)
+        switch variant {
+        
+        case 1: return .available(entryId: try FfiConverterString.read(from: &buf)
+        )
+        
+        case 2: return .streaming
+        
+        default: throw UniffiInternalError.unexpectedEnumCase
+        }
+    }
+
+    public static func write(_ value: RowForkState, into buf: inout [UInt8]) {
+        switch value {
+        
+        
+        case let .available(entryId):
+            writeInt(&buf, Int32(1))
+            FfiConverterString.write(entryId, into: &buf)
+            
+        
+        case .streaming:
+            writeInt(&buf, Int32(2))
+        
+        }
+    }
+}
+
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRowForkState_lift(_ buf: RustBuffer) throws -> RowForkState {
+    return try FfiConverterTypeRowForkState.lift(buf)
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
+public func FfiConverterTypeRowForkState_lower(_ value: RowForkState) -> RustBuffer {
+    return FfiConverterTypeRowForkState.lower(value)
+}
+
+
+
+/**
  * Row kinds the painter may style differently (e.g. context menus).
  */
 
@@ -29146,6 +29278,30 @@ fileprivate struct FfiConverterOptionTypeQueueGate: FfiConverterRustBuffer {
 #if swift(>=5.8)
 @_documentation(visibility: private)
 #endif
+fileprivate struct FfiConverterOptionTypeRowForkState: FfiConverterRustBuffer {
+    typealias SwiftType = RowForkState?
+
+    public static func write(_ value: SwiftType, into buf: inout [UInt8]) {
+        guard let value = value else {
+            writeInt(&buf, Int8(0))
+            return
+        }
+        writeInt(&buf, Int8(1))
+        FfiConverterTypeRowForkState.write(value, into: &buf)
+    }
+
+    public static func read(from buf: inout (data: Data, offset: Data.Index)) throws -> SwiftType {
+        switch try readInt(&buf) as Int8 {
+        case 0: return nil
+        case 1: return try FfiConverterTypeRowForkState.read(from: &buf)
+        default: throw UniffiInternalError.unexpectedOptionalTag
+        }
+    }
+}
+
+#if swift(>=5.8)
+@_documentation(visibility: private)
+#endif
 fileprivate struct FfiConverterOptionTypeSendState: FfiConverterRustBuffer {
     typealias SwiftType = SendState?
 
@@ -32114,6 +32270,9 @@ private let initializationResult: InitializationResult = {
     if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat() != 15467) {
         return InitializationResult.apiChecksumMismatch
     }
+    if (uniffi_zeron_mobile_checksum_method_coreclient_fork_side_chat_at() != 10690) {
+        return InitializationResult.apiChecksumMismatch
+    }
     if (uniffi_zeron_mobile_checksum_method_coreclient_cursor_cloud_accounts() != 48141) {
         return InitializationResult.apiChecksumMismatch
     }
@@ -32388,6 +32547,9 @@ private let initializationResult: InitializationResult = {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_display() != 61509) {
+        return InitializationResult.apiChecksumMismatch
+    }
+    if (uniffi_zeron_mobile_checksum_method_layoutframe_fork_state() != 28556) {
         return InitializationResult.apiChecksumMismatch
     }
     if (uniffi_zeron_mobile_checksum_method_layoutframe_index_at() != 7764) {

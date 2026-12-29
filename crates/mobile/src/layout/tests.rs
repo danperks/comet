@@ -2547,5 +2547,89 @@ fn webhook_lines_render_cleanly_under_all_four_density_modes() {
     }
 }
 
+#[test]
+fn fork_state_tracks_completed_and_streaming_assistant_rows() {
+    let mut w = worker(393.0);
+    let make_entry = |id: &str, role: MessageRole, status: Option<MessageStatus>, parts: Vec<MessagePart>| {
+        Arc::new(SessionMessageEntry {
+            id: id.into(),
+            role,
+            parts,
+            created_at: 0,
+            device_id: "d".into(),
+            status,
+            continuation_of: None,
+            duration_ms: None,
+        })
+    };
+    let text_part = |id: &str, text: &str| MessagePart::Text {
+        id: id.into(),
+        text: text.into(),
+    };
+
+    let entries = vec![
+        make_entry("u0", MessageRole::User, Some(MessageStatus::Complete), vec![text_part("t0", "hi")]),
+        make_entry(
+            "a0",
+            MessageRole::Assistant,
+            Some(MessageStatus::Complete),
+            vec![text_part("t1", "First paragraph.\n\nSecond paragraph.")],
+        ),
+        make_entry(
+            "fork:side",
+            MessageRole::System,
+            Some(MessageStatus::Complete),
+            vec![MessagePart::Fork {
+                id: "fork:side".into(),
+                source_chat_id: "src".into(),
+                source_title: "Source".into(),
+            }],
+        ),
+        make_entry("a1", MessageRole::Assistant, Some(MessageStatus::Aborted), vec![text_part("t2", "stopped")]),
+        make_entry("a2", MessageRole::Assistant, Some(MessageStatus::Streaming), vec![text_part("t3", "live")]),
+    ];
+    w.input = TranscriptInput {
+        entries,
+        pending: Vec::new(),
+        working: true,
+        working_since_ms: None,
+        streaming: true,
+        workspace: None,
+    };
+
+    let frame = w.pass();
+    assert_eq!(frame.fork_state(frame.index_of_entry("u0".into()).unwrap()), None);
+    let a0_first = frame.index_of_entry("a0".into()).unwrap();
+    assert_eq!(frame.fork_state(a0_first), Some(RowForkState::Available { entry_id: "a0".into() }));
+    assert_eq!(frame.fork_state(a0_first + 1), Some(RowForkState::Available { entry_id: "a0".into() }));
+    assert_eq!(frame.fork_state(frame.index_of_entry("fork:side".into()).unwrap()), None);
+    assert_eq!(frame.fork_state(frame.index_of_entry("a1".into()).unwrap()), None);
+    assert_eq!(frame.fork_state(frame.index_of_entry("a2".into()).unwrap()), Some(RowForkState::Streaming));
+    assert_eq!(frame.fork_state(frame.row_count() - 1), None, "working row");
+
+    // Flipping streaming -> complete with identical text publishes a new frame
+    // and updates fork_state immediately even though row cores are reused.
+    let before_rev = frame.revision();
+    let settled = make_entry("a2", MessageRole::Assistant, Some(MessageStatus::Complete), vec![text_part("t3", "live")]);
+    w.input.entries[4] = settled;
+    w.input.working = false;
+    w.input.streaming = false;
+    let next = w.pass();
+    assert!(next.revision() > before_rev);
+    assert_eq!(
+        next.fork_state(next.index_of_entry("a2".into()).unwrap()),
+        Some(RowForkState::Available { entry_id: "a2".into() })
+    );
+
+    // Same text, only status flips (working already false): still publishes.
+    let prev_rev = next.revision();
+    let back_to_streaming = make_entry("a2", MessageRole::Assistant, Some(MessageStatus::Streaming), vec![text_part("t3", "live")]);
+    w.input.entries[4] = back_to_streaming;
+    let flipped = w.pass();
+    assert!(flipped.revision() > prev_rev);
+    assert_eq!(flipped.fork_state(flipped.index_of_entry("a2".into()).unwrap()), Some(RowForkState::Streaming));
+}
+
+
 
 

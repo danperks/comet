@@ -102,6 +102,19 @@ impl CoreClient {
             .await
             .map_err(Into::into)
     }
+
+    /// Fork `source_id` through the completed assistant message `until_entry_id`
+    /// (and its continuations) into a side chat. Returns the fork's id.
+    pub async fn fork_side_chat_at(
+        &self,
+        source_id: String,
+        until_entry_id: String,
+    ) -> CoreResult<String> {
+        let client = self.client.clone();
+        zc::runtime::run(async move { client.fork_side_chat_at(&source_id, &until_entry_id).await })
+            .await
+            .map_err(Into::into)
+    }
 }
 
 /// Keeps a subagent transcript followed (see `TranscriptView::attach_subagent`).

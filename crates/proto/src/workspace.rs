@@ -61,6 +61,12 @@ pub mod capabilities {
     /// only while it's on, so not in [`CURRENT`].
     pub const ASYNC_DELEGATION_V1: &str = "async-delegation-v1";
 
+    /// The host honors `untilEntryId` on `ForkSideChat`, copying the source
+    /// transcript through that completed assistant message (and its
+    /// continuations). Older hosts ignore unknown params and fork through
+    /// the latest completed reply instead.
+    pub const FORK_AT_MESSAGE_V1: &str = "fork-at-message-v1";
+
     pub const CURRENT: &[&str] = &[
         COMPOSER_REFERENCES_V1,
         MESSAGE_QUEUE_V1,
@@ -77,6 +83,7 @@ pub mod capabilities {
         UPDATE_ABILITY_V1,
         NEXT_TURN_CONFIG_V1,
         ATTACHMENT_STORE_V1,
+        FORK_AT_MESSAGE_V1,
         crate::voice::remote::CAPABILITY,
     ];
 
@@ -199,6 +206,7 @@ mod tests {
                     "update-ability-v1",
                     "next-turn-config-v1",
                     "attachment-store-v1",
+                    "fork-at-message-v1",
                     "voice-client-media-v1"
                 ],
             })

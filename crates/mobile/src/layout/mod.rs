@@ -152,6 +152,15 @@ impl FrameRow {
     }
 }
 
+/// Whether a transcript row can be forked from (context menus).
+#[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
+pub enum RowForkState {
+    /// Completed assistant message; fork through `entry_id`.
+    Available { entry_id: String },
+    /// Assistant message still streaming; offer disabled with a hint.
+    Streaming,
+}
+
 /// An immutable, fully measured transcript at one width.
 #[derive(uniffi::Object)]
 pub struct LayoutFrame {
@@ -162,6 +171,7 @@ pub struct LayoutFrame {
     total: f32,
     styles: Arc<Vec<StyleDesc>>,
     index: OnceLock<HashMap<u64, u32>>,
+    fork_states: HashMap<Arc<str>, RowForkState>,
     /// Worker time for the pass that produced this frame (µs).
     build_micros: u64,
 }
@@ -285,6 +295,15 @@ impl LayoutFrame {
             .collect();
         Some(parts.join("\n\n"))
     }
+
+    /// Whether the message owning `index` can be forked from (context menus).
+    pub fn fork_state(&self, index: u32) -> Option<RowForkState> {
+        let entry = &self.rows.get(index as usize)?.core.entry_id;
+        if entry.is_empty() {
+            return None;
+        }
+        self.fork_states.get(entry).cloned()
+    }
 }
 
 impl LayoutFrame {
@@ -308,6 +327,7 @@ impl LayoutFrame {
             total: 0.0,
             styles: Arc::new(Vec::new()),
             index: OnceLock::new(),
+            fork_states: HashMap::new(),
             build_micros: 0,
         }
     }
@@ -945,6 +965,22 @@ impl Worker {
             y += height;
         }
         self.heights = live;
+        let fork_states: HashMap<Arc<str>, RowForkState> = self
+            .input
+            .entries
+            .iter()
+            .filter(|e| !e.id.is_empty() && e.role == MessageRole::Assistant)
+            .filter_map(|e| {
+                let state = match e.status {
+                    Some(MessageStatus::Complete) => RowForkState::Available {
+                        entry_id: e.id.clone(),
+                    },
+                    Some(MessageStatus::Streaming) => RowForkState::Streaming,
+                    _ => return None,
+                };
+                Some((Arc::from(e.id.as_str()), state))
+            })
+            .collect();
         // Bottom breathing room below the last row.
         let total = y + px.v(16.0);
         let unchanged = {
@@ -954,6 +990,7 @@ impl Worker {
                 && prev.scale == self.typo.scale
                 && prev.total == total
                 && prev.styles.len() == self.typo.table().len()
+                && prev.fork_states == fork_states
                 && prev.rows.len() == rows.len()
                 && prev.rows.iter().zip(&rows).all(|(a, b)| {
                     Arc::ptr_eq(&a.core, &b.core)
@@ -976,6 +1013,7 @@ impl Worker {
             total,
             styles: Arc::new(self.typo.table().to_vec()),
             index: OnceLock::new(),
+            fork_states,
             build_micros: started.elapsed().as_micros() as u64,
         });
         *self.shared.frame.lock().unwrap() = frame.clone();

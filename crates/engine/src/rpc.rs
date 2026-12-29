@@ -4195,6 +4195,10 @@ impl RpcService for EngineRpc {
                     /// side chat's parent so the copy lists as a sibling.
                     #[serde(default)]
                     parent_chat_id: Option<String>,
+                    /// Fork through this completed assistant message (and its
+                    /// continuations) instead of the latest completed reply.
+                    #[serde(default)]
+                    until_entry_id: Option<String>,
                 }
                 let p: ForkParams = parse_params(params)?;
                 let parent_chat_id = p
@@ -4228,17 +4232,56 @@ impl RpcService for EngineRpc {
                     .doc()
                     .read_entries()
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                let boundary = entries
-                    .iter()
-                    .rposition(|entry| {
-                        entry.role == zeron_doc::MessageRole::Assistant
-                            && entry.status == Some(zeron_doc::MessageStatus::Complete)
-                    })
-                    .ok_or_else(|| {
-                        RpcError::Failed(
-                            "Wait for a completed response before starting a side chat".into(),
-                        )
-                    })?;
+                let selected: Vec<&zeron_doc::SessionMessageEntry> =
+                    if let Some(until) = p.until_entry_id.as_deref() {
+                        let until = until.trim();
+                        if until.is_empty() {
+                            return Err(RpcError::Failed(
+                                "Fork message id cannot be empty".into(),
+                            ));
+                        }
+                        let pos = entries
+                            .iter()
+                            .position(|entry| entry.id == until)
+                            .ok_or_else(|| {
+                                RpcError::Failed("Message to fork from no longer exists".into())
+                            })?;
+                        let target = &entries[pos];
+                        let continuation_streaming = entries.iter().skip(pos + 1).any(|entry| {
+                            entry.continuation_of.as_deref() == Some(until)
+                                && entry.status == Some(zeron_doc::MessageStatus::Streaming)
+                        });
+                        if target.role != zeron_doc::MessageRole::Assistant
+                            || target.status != Some(zeron_doc::MessageStatus::Complete)
+                            || continuation_streaming
+                        {
+                            return Err(RpcError::Failed(
+                                "Fork requires a completed assistant response".into(),
+                            ));
+                        }
+                        entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(idx, entry)| {
+                                *idx <= pos || entry.continuation_of.as_deref() == Some(until)
+                            })
+                            .map(|(_, entry)| entry)
+                            .collect()
+                    } else {
+                        let boundary = entries
+                            .iter()
+                            .rposition(|entry| {
+                                entry.role == zeron_doc::MessageRole::Assistant
+                                    && entry.status == Some(zeron_doc::MessageStatus::Complete)
+                            })
+                            .ok_or_else(|| {
+                                RpcError::Failed(
+                                    "Wait for a completed response before starting a side chat"
+                                        .into(),
+                                )
+                            })?;
+                        entries[..=boundary].iter().collect()
+                    };
                 let mut chat = source.clone();
                 chat.id = p.chat_id;
                 chat.parent_chat_id = Some(parent_chat_id);
@@ -4258,8 +4301,8 @@ impl RpcService for EngineRpc {
                     .doc()
                     .read_entries()
                     .map_err(|e| RpcError::Failed(e.to_string()))?;
-                for entry in entries[..=boundary]
-                    .iter()
+                for entry in selected
+                    .into_iter()
                     .filter(|entry| !existing.iter().any(|e| e.id == entry.id))
                 {
                     let mut entry = entry.clone();

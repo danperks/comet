@@ -258,6 +258,8 @@ pub struct HostCapabilities {
     /// The host fetches attachment bytes from the edge's store, so a send to
     /// it needn't reach it directly.
     pub attachment_store: bool,
+    /// The host honors `untilEntryId` on `ForkSideChat`.
+    pub fork_at_message: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

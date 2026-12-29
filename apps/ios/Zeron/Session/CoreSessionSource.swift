@@ -20,6 +20,7 @@ final class CoreSessionSource: SessionSource {
     private var canSwitchProvider = false
     private var hostSwitchesProviders = false
     private var hostParksPicks = false
+    private var hostForksAtMessage = false
     private var turnRunning = false
     private var sendPending = false
     /// A provider or model picked while a turn ran, waiting on the chat row
@@ -74,12 +75,15 @@ final class CoreSessionSource: SessionSource {
 
     func firstUnread() -> FirstUnread? { handle.firstUnread() }
 
+    var supportsForkAtMessage: Bool { hostForksAtMessage }
+
     private func refresh() {
         let c = handle.composer()
         let row = app?.row(chatId)
         hostDevice = c.host.deviceId
         hostSwitchesProviders = c.host.capabilities.providerSwitch
         hostParksPicks = c.host.capabilities.nextTurnConfig
+        hostForksAtMessage = c.host.capabilities.forkAtMessage
         turnRunning = c.live.turnRunning
         // A message still on its way starts a turn on the current provider:
         // a pick now is for the one after, like a pick mid-turn.

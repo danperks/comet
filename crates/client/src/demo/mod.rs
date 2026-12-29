@@ -83,8 +83,8 @@ pub(crate) struct DemoHost {
     rng: Mutex<Rng>,
     cancel: Mutex<Option<CancellationToken>>,
     terminals: terminal::DemoTerminals,
-    /// Forked side chats → the chat they copy.
-    forks: Mutex<HashMap<String, String>>,
+    /// Forked side chats → (source chat id, optional boundary entry id).
+    forks: Mutex<HashMap<String, (String, Option<String>)>>,
     agents: Arc<agents::DemoAgents>,
 }
 
@@ -225,13 +225,26 @@ impl DemoHost {
         let fork_of = lock(&self.forks).get(chat_id).cloned();
         let entries = match (chat_id, self.options.transcript_scale.turns()) {
             _ if fork_of.is_some() => {
-                let source = fork_of.unwrap_or_default();
-                // Through the latest completed reply, like the engine's fork.
+                let (source, until_entry_id) = fork_of.unwrap_or_default();
                 let mut entries = transcripts::fixture(&source, &host, last);
-                while entries.last().is_some_and(|e| {
-                    e.role != MessageRole::Assistant || e.status != Some(MessageStatus::Complete)
-                }) {
-                    entries.pop();
+                if let Some(until) = until_entry_id {
+                    if let Some(pos) = entries.iter().position(|e| e.id == until) {
+                        entries = entries
+                            .into_iter()
+                            .enumerate()
+                            .filter(|(idx, e)| {
+                                *idx <= pos || e.continuation_of.as_deref() == Some(until.as_str())
+                            })
+                            .map(|(_, e)| e)
+                            .collect();
+                    }
+                } else {
+                    // Through the latest completed reply, like the engine's fork.
+                    while entries.last().is_some_and(|e| {
+                        e.role != MessageRole::Assistant || e.status != Some(MessageStatus::Complete)
+                    }) {
+                        entries.pop();
+                    }
                 }
                 entries
             }
@@ -985,11 +998,41 @@ impl DemoHost {
                     .as_str()
                     .unwrap_or(source_id)
                     .to_owned();
+                let until_entry_id = match params.get("untilEntryId").filter(|v| !v.is_null()) {
+                    Some(value) => {
+                        let until = value.as_str().unwrap_or_default().trim();
+                        if until.is_empty() {
+                            return Err(ClientError::HostError(
+                                "Fork message id cannot be empty".into(),
+                            ));
+                        }
+                        let host = self.host_of(client, source_id);
+                        let entries = transcripts::fixture(source_id, &host, now_ms());
+                        let pos = entries.iter().position(|e| e.id == until).ok_or_else(|| {
+                            ClientError::HostError("Message to fork from no longer exists".into())
+                        })?;
+                        let target = &entries[pos];
+                        let continuation_streaming = entries.iter().skip(pos + 1).any(|e| {
+                            e.continuation_of.as_deref() == Some(until)
+                                && e.status == Some(MessageStatus::Streaming)
+                        });
+                        if target.role != MessageRole::Assistant
+                            || target.status != Some(MessageStatus::Complete)
+                            || continuation_streaming
+                        {
+                            return Err(ClientError::HostError(
+                                "Fork requires a completed assistant response".into(),
+                            ));
+                        }
+                        Some(until.to_owned())
+                    }
+                    None => None,
+                };
                 let mut chat = client
                     .workspace
                     .chat(source_id)
                     .ok_or_else(|| ClientError::HostError("Source chat no longer exists".into()))?;
-                lock(&self.forks).insert(chat_id.clone(), source_id.to_owned());
+                lock(&self.forks).insert(chat_id.clone(), (source_id.to_owned(), until_entry_id));
                 chat.title = chat.title.map(|t| format!("Fork of {t}"));
                 chat.id = chat_id;
                 chat.parent_chat_id = Some(parent);
